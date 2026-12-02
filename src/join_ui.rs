@@ -341,6 +341,9 @@ impl Editor {
         let Some(j) = &self.cloud.join else { return };
         let icon = self.cloud.icon(j.universe);
         let place_id = j.place;
+        let universe_id = j.universe;
+        let place_name = j.name.clone();
+        let experience_name = j.experience.clone();
         let version = j.version;
         let as_copy = j.as_copy;
         let stage_elapsed = j.stage_started.elapsed();
@@ -377,6 +380,7 @@ impl Editor {
         let mut cancel = false;
         let mut retry = false;
         let mut open_local_copy = false;
+        let mut recover_project = false;
         let mut toggle_log = false;
         let mut copy_log = false;
         egui::Modal::new(egui::Id::new("join_modal"))
@@ -661,34 +665,60 @@ impl Editor {
 
                 // Footer.
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Elapsed {}", secs(j.elapsed()))).size(12.0).color(theme::TEXT_DIM));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if j.error.is_some() { "Close" } else { "Cancel" };
-                        if ui.add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0))).clicked() {
-                            cancel = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(format!("Elapsed {}", secs(j.elapsed())))
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    if show_local_copy {
+                        let recover_btn = egui::Button::new(
+                            RichText::new("Recover Project…")
+                                .size(12.5)
+                                .strong()
+                                .color(pal.text_on_accent),
+                        )
+                        .fill(pal.accent)
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(124.0, 26.0));
+                        if ui
+                            .add(recover_btn)
+                            .on_hover_text(
+                                "Open the local copy and launch Project Recovery to unstick Team Create or save elsewhere",
+                            )
+                            .clicked()
+                        {
+                            recover_project = true;
                         }
-                        if show_retry {
-                            ui.add_space(8.0);
-                            if ui
-                                .add(egui::Button::new("Retry").min_size(egui::vec2(72.0, 26.0)))
-                                .on_hover_text("Cancel this stalled or failed attempt and try opening again")
-                                .clicked()
-                            {
-                                retry = true;
-                            }
+                        if ui
+                            .add(egui::Button::new("Open Local Copy").min_size(egui::vec2(118.0, 26.0)))
+                            .on_hover_text("Download and open a local copy without waiting for Team Create")
+                            .clicked()
+                        {
+                            open_local_copy = true;
                         }
-                        if show_local_copy {
-                            ui.add_space(8.0);
-                            if ui
-                                .add(egui::Button::new("Open Local Copy").min_size(egui::vec2(118.0, 26.0)))
-                                .on_hover_text("Download and open a local copy without waiting for Team Create")
-                                .clicked()
-                            {
-                                open_local_copy = true;
-                            }
+                    }
+                    if show_retry {
+                        if ui
+                            .add(egui::Button::new("Retry").min_size(egui::vec2(72.0, 26.0)))
+                            .on_hover_text("Cancel this stalled or failed attempt and try opening again")
+                            .clicked()
+                        {
+                            retry = true;
                         }
-                    });
+                    }
+                    let label = if j.error.is_some() { "Close" } else { "Cancel" };
+                    if ui
+                        .add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0)))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
                 });
             });
         if j.error.is_none() || copied_recently {
@@ -707,7 +737,16 @@ impl Editor {
                 j.log_open = !j.log_open;
             }
         }
-        if retry {
+        if recover_project {
+            self.cancel_join();
+            self.cloud.begin_pending_recovery(
+                place_id,
+                universe_id,
+                place_name,
+                experience_name,
+            );
+            self.open_cloud(place_id, None, true);
+        } else if retry {
             self.cancel_join();
             self.open_cloud(place_id, version, as_copy);
         } else if open_local_copy {
@@ -726,6 +765,7 @@ impl Editor {
             self.cloud.drop_live();
         }
         self.cloud.cancel_open();
+        self.cloud.cancel_pending_recovery();
         if !failed {
             self.info("Cancelled opening the place");
         }
@@ -753,5 +793,26 @@ mod tests {
         assert!(!report.contains("DO-NOT-SHARE-THIS"), "cookie leaked in report: {report}");
         assert!(!report.contains("secretvalue"), "secret leaked in report: {report}");
         assert!(report.contains("<redacted>"), "{report}");
+    }
+
+    #[test]
+    fn join_progress_captures_metadata_for_project_recovery() {
+        let mut jp = JoinProgress::new(555001).with_open_options(None, false);
+        jp.found(777002, "Main Place", "My Experience");
+        jp.stage(JoinStage::Matchmaking);
+        jp.fail("Matchmaking timed out".into());
+
+        let mut cloud = crate::cloud_ui::CloudUi::new();
+        cloud.begin_pending_recovery(jp.place, jp.universe, jp.name.clone(), jp.experience.clone());
+        let rec = cloud.recovery.as_ref().expect("pending recovery recorded");
+        assert_eq!(rec.place_id, 555001);
+        assert_eq!(rec.universe_id, 777002);
+        assert_eq!(rec.name, "Main Place");
+        assert_eq!(rec.experience, "My Experience");
+        assert!(!rec.open);
+        assert!(!cloud.has_modal_open());
+
+        cloud.cancel_pending_recovery();
+        assert!(cloud.recovery.is_none());
     }
 }

@@ -203,6 +203,16 @@ enum Msg {
         universe_id: u64,
         result: Result<bool, String>,
     },
+    TeamCreateDisabledForRecovery {
+        universe_id: u64,
+        place_id: u64,
+        result: Result<bool, String>,
+    },
+    TeamCreateReset {
+        universe_id: u64,
+        place_id: u64,
+        result: Result<(), String>,
+    },
     CollaboratorsLoaded {
         universe_id: u64,
         result: Result<Vec<UniverseCollaborator>, String>,
@@ -240,6 +250,64 @@ pub struct PublishedBanner {
     pub place_id: u64,
     pub place_name: String,
     pub version: Option<u64>,
+}
+
+/// Workflow state for recovering a Team Create place from its local copy when
+/// Roblox's backend server is wedged or unreachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRecovery {
+    pub place_id: u64,
+    pub universe_id: u64,
+    pub name: String,
+    pub experience: String,
+    /// `false` while waiting for the local copy to finish loading; `true` once
+    /// the Project Recovery modal should be shown.
+    pub open: bool,
+    /// Keeps a freshly-opened recovery modal alive across the single
+    /// `set_document` reset that installs the downloaded local copy.
+    pub(crate) preserve_next_doc_reset: bool,
+    /// Active background operation label (disables actions while `Some`).
+    pub busy: Option<String>,
+    /// Status feedback banner inside the modal: `(is_success, message)`.
+    pub feedback: Option<(bool, String)>,
+}
+
+impl ProjectRecovery {
+    pub fn pending(place_id: u64, universe_id: u64, name: String, experience: String) -> Self {
+        Self {
+            place_id,
+            universe_id,
+            name,
+            experience,
+            open: false,
+            preserve_next_doc_reset: true,
+            busy: None,
+            feedback: None,
+        }
+    }
+
+    pub fn from_origin(origin: &CloudOrigin) -> Self {
+        Self {
+            place_id: origin.place_id,
+            universe_id: origin.universe_id,
+            name: origin.name.clone(),
+            experience: origin.experience.clone(),
+            open: true,
+            preserve_next_doc_reset: false,
+            busy: None,
+            feedback: None,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.name.is_empty() {
+            self.name.clone()
+        } else if !self.experience.is_empty() {
+            self.experience.clone()
+        } else {
+            format!("Place {}", self.place_id)
+        }
+    }
 }
 
 /// Burst debounce window before auto-opening the Team Create Sync Warning Dialog.
@@ -477,6 +545,10 @@ pub struct CloudUi {
     live: Option<LiveView>,
     /// The opening / joining dialog (src/join_ui.rs).
     pub join: Option<crate::join_ui::JoinProgress>,
+    /// Project Recovery workflow state for stuck Team Create places.
+    pub recovery: Option<ProjectRecovery>,
+    /// Document ID for which the subtle local-copy recovery banner was dismissed.
+    recovery_banner_dismissed_doc: Option<u64>,
     /// Monotonic generation counter for `start_open` workers so a slow
     /// cancelled worker can never swallow or overwrite a newer open attempt.
     open_gen: u64,
@@ -652,6 +724,118 @@ fn stale_open_generation_does_not_swallow_active_open_result() {
     assert_ne!(ui.active_open_gen, Some(1));
 }
 
+#[cfg(test)]
+#[test]
+fn project_recovery_pending_opens_on_matching_place_and_survives_single_doc_reset() {
+    let mut ui = CloudUi::new();
+    ui.begin_pending_recovery(1001, 0, String::new(), String::new());
+    assert!(ui.recovery.is_some());
+    assert!(!ui.has_modal_open(), "pending recovery must not open modal until local copy loads");
+
+    let matching_origin = CloudOrigin {
+        universe_id: 2002,
+        place_id: 1001,
+        version: 12,
+        name: "RoomsOfLocust".into(),
+        experience: "Locust Experience".into(),
+        root_place_id: 1001,
+        creator_id: 7,
+        creator_type: rustudio_account::CreatorKind::User,
+        creator_name: "dev".into(),
+        team_create: Some(true),
+        local_copy: true,
+    };
+    assert!(ui.on_place_opened_for_recovery(&matching_origin));
+    assert!(ui.has_modal_open());
+    let rec = ui.recovery.as_ref().unwrap();
+    assert!(rec.open);
+    assert_eq!(rec.universe_id, 2002);
+    assert_eq!(rec.name, "RoomsOfLocust");
+    assert_eq!(rec.experience, "Locust Experience");
+
+    // First document reset installs the downloaded local copy -> modal stays open.
+    ui.on_document_reset_recovery();
+    assert!(ui.recovery.as_ref().is_some_and(|r| r.open));
+
+    // Subsequent document switch clears the recovery modal cleanly.
+    ui.on_document_reset_recovery();
+    assert!(ui.recovery.is_none());
+    assert!(!ui.has_modal_open());
+}
+
+#[cfg(test)]
+#[test]
+fn project_recovery_clears_on_mismatch_or_cancel_and_handles_tc_results() {
+    let mut ui = CloudUi::new();
+    ui.begin_pending_recovery(1001, 2002, "Main".into(), "Exp".into());
+
+    // Opening an unrelated place clears pending recovery.
+    let other_origin = CloudOrigin {
+        universe_id: 9999,
+        place_id: 8888,
+        version: 1,
+        name: "Other".into(),
+        experience: "Other Exp".into(),
+        root_place_id: 8888,
+        creator_id: 1,
+        creator_type: rustudio_account::CreatorKind::User,
+        creator_name: "dev".into(),
+        team_create: Some(false),
+        local_copy: false,
+    };
+    assert!(!ui.on_place_opened_for_recovery(&other_origin));
+    assert!(ui.recovery.is_none());
+
+    // Open recovery directly from a local-copy origin and test Disable TC result handling.
+    let tc_origin = CloudOrigin {
+        universe_id: 2002,
+        place_id: 1001,
+        version: 5,
+        name: "RoomsOfLocust".into(),
+        experience: "Locust Exp".into(),
+        root_place_id: 1001,
+        creator_id: 1,
+        creator_type: rustudio_account::CreatorKind::User,
+        creator_name: "dev".into(),
+        team_create: Some(true),
+        local_copy: true,
+    };
+    ui.open_recovery_from_origin(&tc_origin);
+    ui.recovery.as_mut().unwrap().busy = Some("Disabling…".into());
+
+    // Error keeps modal open, clears busy, and records error feedback.
+    let err = ui.apply_team_create_disabled_for_recovery(2002, 1001, Err("HTTP 403".into()));
+    assert!(err.is_err());
+    let rec = ui.recovery.as_ref().unwrap();
+    assert!(rec.busy.is_none());
+    assert!(rec.feedback.as_ref().is_some_and(|(ok, msg)| !ok && msg.contains("HTTP 403")));
+
+    // Success updates CloudUi status to team_create = Some(false) and clears busy.
+    ui.recovery.as_mut().unwrap().busy = Some("Disabling…".into());
+    let ok = ui.apply_team_create_disabled_for_recovery(2002, 1001, Ok(false));
+    assert_eq!(ok, Ok(false));
+    assert_eq!(
+        ui.status.as_ref().map(|(u, s)| (*u, s.enabled)),
+        Some((2002, Some(false)))
+    );
+    assert!(ui.recovery.as_ref().unwrap().busy.is_none());
+
+    // Test TeamCreateReset error vs success.
+    ui.recovery.as_mut().unwrap().busy = Some("Resetting…".into());
+    let reset_err = ui.apply_team_create_reset(2002, 1001, Err("timeout".into()));
+    assert!(reset_err.is_err());
+    assert!(ui.recovery.as_ref().is_some_and(|r| r.busy.is_none()));
+
+    ui.recovery.as_mut().unwrap().busy = Some("Resetting…".into());
+    let reset_ok = ui.apply_team_create_reset(2002, 1001, Ok(()));
+    assert_eq!(reset_ok, Ok(()));
+    assert_eq!(
+        ui.status.as_ref().map(|(u, s)| (*u, s.enabled)),
+        Some((2002, Some(true)))
+    );
+    assert!(ui.recovery.is_none(), "successful reset closes recovery modal");
+}
+
 impl CloudUi {
     /// Whether any cloud window or blocking modal dialog is currently open.
     pub fn has_modal_open(&self) -> bool {
@@ -666,6 +850,7 @@ impl CloudUi {
             || self.confirm_revert.is_some()
             || self.sync_dialog.is_some()
             || self.join.is_some()
+            || self.recovery.as_ref().is_some_and(|r| r.open)
     }
 
     pub fn new() -> Self {
@@ -705,6 +890,8 @@ impl CloudUi {
             open_error: None,
             live: None,
             join: None,
+            recovery: None,
+            recovery_banner_dismissed_doc: None,
             open_gen: 0,
             active_open_gen: None,
             live_origin: None,
@@ -863,6 +1050,8 @@ impl CloudUi {
         self.versions.clear();
         self.versions_of = None;
         self.confirm_revert = None;
+        self.recovery = None;
+        self.recovery_banner_dismissed_doc = None;
         self.exp_settings = ExperienceSettingsState::default();
         self.collab_manage = CollabManageState {
             invite_edit: true,
@@ -943,6 +1132,161 @@ impl CloudUi {
     /// Opens still waiting on their worker are ignored when they answer.
     pub fn cancel_open(&mut self) {
         self.active_open_gen = None;
+    }
+
+    /// Records a pending Project Recovery session that will automatically open
+    /// the recovery modal as soon as the local copy of `place_id` finishes loading.
+    pub fn begin_pending_recovery(
+        &mut self,
+        place_id: u64,
+        universe_id: u64,
+        name: String,
+        experience: String,
+    ) {
+        self.recovery = Some(ProjectRecovery::pending(
+            place_id,
+            universe_id,
+            name,
+            experience,
+        ));
+    }
+
+    /// Opens the Project Recovery modal immediately for an already-open cloud document.
+    pub fn open_recovery_from_origin(&mut self, origin: &CloudOrigin) {
+        self.recovery = Some(ProjectRecovery::from_origin(origin));
+    }
+
+    /// Closes the Project Recovery modal and clears its state.
+    pub fn close_recovery(&mut self) {
+        self.recovery = None;
+    }
+
+    /// Clears a pending recovery that has not yet opened its modal (e.g., if
+    /// the local-copy download was cancelled or failed).
+    pub fn cancel_pending_recovery(&mut self) {
+        if self.recovery.as_ref().is_some_and(|r| !r.open) {
+            self.recovery = None;
+        }
+    }
+
+    /// Transitions a matching pending recovery into the open modal state when
+    /// `Msg::Opened` delivers the local copy, backfilling any missing metadata.
+    pub fn on_place_opened_for_recovery(&mut self, origin: &CloudOrigin) -> bool {
+        let Some(rec) = self.recovery.as_mut() else {
+            return false;
+        };
+        if !rec.open && rec.place_id == origin.place_id {
+            if rec.universe_id == 0 {
+                rec.universe_id = origin.universe_id;
+            }
+            if rec.name.is_empty() {
+                rec.name = origin.name.clone();
+            }
+            if rec.experience.is_empty() {
+                rec.experience = origin.experience.clone();
+            }
+            rec.open = true;
+            return true;
+        }
+        if rec.place_id != origin.place_id {
+            self.recovery = None;
+        }
+        false
+    }
+
+    /// Called when the editor switches documents: preserves a freshly-triggered
+    /// recovery across the single `set_document` call that installs its local
+    /// copy, and clears recovery on any subsequent document switch.
+    pub fn on_document_reset_recovery(&mut self) {
+        if let Some(rec) = self.recovery.as_mut() {
+            if rec.preserve_next_doc_reset {
+                rec.preserve_next_doc_reset = false;
+            } else {
+                self.recovery = None;
+            }
+        }
+        self.recovery_banner_dismissed_doc = None;
+    }
+
+    /// Applies the result of disabling Team Create for Project Recovery.
+    pub fn apply_team_create_disabled_for_recovery(
+        &mut self,
+        universe_id: u64,
+        place_id: u64,
+        result: Result<bool, String>,
+    ) -> Result<bool, String> {
+        if let Some(rec) = self.recovery.as_mut().filter(|r| r.place_id == place_id) {
+            rec.busy = None;
+        }
+        match result {
+            Ok(enabled) => {
+                let st = self
+                    .status
+                    .take()
+                    .filter(|(u, _)| *u == universe_id)
+                    .map(|(_, mut s)| {
+                        s.enabled = Some(enabled);
+                        s
+                    })
+                    .unwrap_or_else(|| TeamCreateStatus {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    });
+                self.status = Some((universe_id, st));
+                if let Some(rec) = self.recovery.as_mut().filter(|r| r.place_id == place_id) {
+                    rec.feedback = Some((
+                        true,
+                        "Team Create disabled on Roblox. Saving recovered place…".into(),
+                    ));
+                }
+                Ok(enabled)
+            }
+            Err(e) => {
+                if let Some(rec) = self.recovery.as_mut().filter(|r| r.place_id == place_id) {
+                    rec.feedback = Some((false, format!("Could not disable Team Create: {e}")));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Applies the result of resetting Team Create (Off -> On) for Project Recovery.
+    pub fn apply_team_create_reset(
+        &mut self,
+        universe_id: u64,
+        place_id: u64,
+        result: Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(rec) = self.recovery.as_mut().filter(|r| r.place_id == place_id) {
+            rec.busy = None;
+        }
+        match result {
+            Ok(()) => {
+                let st = self
+                    .status
+                    .take()
+                    .filter(|(u, _)| *u == universe_id)
+                    .map(|(_, mut s)| {
+                        s.enabled = Some(true);
+                        s
+                    })
+                    .unwrap_or_else(|| TeamCreateStatus {
+                        enabled: Some(true),
+                        ..Default::default()
+                    });
+                self.status = Some((universe_id, st));
+                if self.recovery.as_ref().is_some_and(|r| r.place_id == place_id) {
+                    self.recovery = None;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(rec) = self.recovery.as_mut().filter(|r| r.place_id == place_id) {
+                    rec.feedback = Some((false, e.clone()));
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn request_experience_icons(&mut self, client: Option<rustudio_core::assets::SharedClient>, ids: Vec<u64>) {
@@ -1506,6 +1850,7 @@ impl Editor {
                 Msg::Opened(_, o) => {
                     self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
+                    self.cloud.on_place_opened_for_recovery(&o.origin);
                     self.cloud.opened = Some(*o);
                     self.cloud.join = None;
                 }
@@ -1528,6 +1873,7 @@ impl Editor {
                 Msg::OpenFailed(_, e) => {
                     self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
+                    self.cloud.cancel_pending_recovery();
                     if let Some(j) = self.cloud.join.as_mut() {
                         j.fail(e.clone());
                     }
@@ -1726,6 +2072,71 @@ impl Editor {
                         Err(e) => {
                             self.cloud.collab_manage.feedback = Some((false, e.clone()));
                             self.error(e);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::TeamCreateDisabledForRecovery { universe_id, place_id, result } => {
+                    match self.cloud.apply_team_create_disabled_for_recovery(universe_id, place_id, result) {
+                        Ok(_) => {
+                            if let Some(o) = self
+                                .game
+                                .doc
+                                .cloud
+                                .as_mut()
+                                .filter(|o| o.place_id == place_id || o.universe_id == universe_id)
+                            {
+                                o.local_copy = false;
+                                o.team_create = Some(false);
+                                if let Some(stripped) = self.game.doc.title.strip_suffix(" (local copy)") {
+                                    self.game.doc.title = stripped.to_string();
+                                }
+                            }
+                            for tab in &mut self.open_places {
+                                if let Some(o) = tab
+                                    .cloud_origin
+                                    .as_mut()
+                                    .filter(|o| o.place_id == place_id || o.universe_id == universe_id)
+                                {
+                                    o.local_copy = false;
+                                    o.team_create = Some(false);
+                                    tab.is_team_create = false;
+                                }
+                            }
+                            match self.save_linked_cloud(VersionType::Saved, false, false) {
+                                Ok(()) => {
+                                    self.cloud.close_recovery();
+                                    self.info(format!(
+                                        "Disabled Team Create for experience {universe_id}; saving recovered local copy to place {place_id}…"
+                                    ));
+                                }
+                                Err(err) => {
+                                    if let Some(rec) = self.cloud.recovery.as_mut() {
+                                        rec.feedback = Some((
+                                            false,
+                                            format!("Team Create was disabled, but could not start save: {err}"),
+                                        ));
+                                    }
+                                    self.warn(err);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.error(format!("Could not disable Team Create for experience {universe_id}: {e}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Msg::TeamCreateReset { universe_id, place_id, result } => {
+                    match self.cloud.apply_team_create_reset(universe_id, place_id, result) {
+                        Ok(()) => {
+                            self.info(format!(
+                                "Reset Team Create for experience {universe_id}; rejoining live session for place {place_id}…"
+                            ));
+                            self.open_cloud(place_id, None, false);
+                        }
+                        Err(e) => {
+                            self.error(format!("Could not reset Team Create for experience {universe_id}: {e}"));
                         }
                     }
                     ctx.request_repaint();
@@ -3268,6 +3679,7 @@ impl Editor {
         self.cloud.confirm_copy_save = None;
         self.cloud.published_banner = None;
         self.cloud.sync_dialog = None;
+        self.cloud.on_document_reset_recovery();
     }
 
     pub fn cloud_windows(&mut self, ctx: &egui::Context) {
@@ -3283,6 +3695,8 @@ impl Editor {
         self.revert_version_modal(ctx);
         self.sync_warning_modal(ctx);
         self.join_modal(ctx);
+        self.project_recovery_modal(ctx);
+        self.local_copy_recovery_banner(ctx);
     }
 
     fn live_collaborators_window(&mut self, ctx: &egui::Context) {
@@ -4092,12 +4506,20 @@ impl Editor {
         }
     }
 
+    /// Opens the Project Recovery modal for the currently open cloud document.
+    pub fn open_project_recovery_for_current_doc(&mut self) {
+        if let Some(origin) = self.game.doc.cloud.clone() {
+            self.cloud.open_recovery_from_origin(&origin);
+        }
+    }
+
     /// Save to Roblox for a local copy of a Team Create place: only when
-    /// the person says so.
+    /// the person says so, with direct access to Project Recovery.
     fn copy_save_modal(&mut self, ctx: &egui::Context) {
         let Some(vt) = self.cloud.confirm_copy_save else { return };
         let exp = self.game.doc.cloud.as_ref().map(|o| o.experience.clone()).unwrap_or_default();
-        let mut pick: Option<bool> = None;
+        let pal = theme::current();
+        let mut pick: Option<u8> = None; // 0 = cancel, 1 = save anyway, 2 = recover project
         let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.0).clamp(260.0, 460.0);
         let max_h = (screen.height() - 110.0).max(100.0);
@@ -4113,30 +4535,54 @@ impl Editor {
                         "Team Create is on for {exp}: others may be editing it live. {} this copy replaces the server copy with yours (Roblox's version is checked first).",
                         if vt == VersionType::Published { "Publishing" } else { "Saving" }
                     ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "If Team Create is stuck on Roblox's server, use Project Recovery to disable or reset Team Create, publish as a new experience, or save a .rbxl backup.",
+                        )
+                        .small()
+                        .color(pal.text_muted),
+                    );
                 });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                let recover_btn = egui::Button::new(
+                    RichText::new("Recover Project…").strong().color(pal.text_on_accent),
+                )
+                .fill(pal.accent);
+                if ui
+                    .add(recover_btn)
+                    .on_hover_text("Open Project Recovery tools for this Team Create local copy")
+                    .clicked()
+                {
+                    pick = Some(2);
+                }
                 let label = if vt == VersionType::Published { "Publish to Roblox anyway" } else { "Save to Roblox anyway" };
                 if ui.button(label).clicked() {
-                    pick = Some(true);
+                    pick = Some(1);
                 }
                 if ui.button("Cancel").clicked() {
-                    pick = Some(false);
+                    pick = Some(0);
                 }
             });
         });
-        if let Some(go) = pick {
+        if let Some(choice) = pick {
             self.cloud.confirm_copy_save = None;
-            if go {
-                self.save_cloud(vt, false);
+            match choice {
+                1 => self.save_cloud(vt, false),
+                2 => self.open_project_recovery_for_current_doc(),
+                _ => {}
             }
         }
     }
 
     fn save_error_modal(&mut self, ctx: &egui::Context) {
         let Some(e) = self.cloud.save_error.clone() else { return };
+        let is_local_copy = self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy);
+        let pal = theme::current();
         let mut close = false;
         let mut save_as = false;
+        let mut recover = false;
         let screen = ctx.content_rect();
         let max_w = (screen.width() - 32.0).clamp(260.0, 460.0);
         let max_h = (screen.height() - 110.0).max(100.0);
@@ -4152,6 +4598,15 @@ impl Editor {
                 });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                if is_local_copy {
+                    let btn = egui::Button::new(
+                        RichText::new("Recover Project…").strong().color(pal.text_on_accent),
+                    )
+                    .fill(pal.accent);
+                    if ui.add(btn).clicked() {
+                        recover = true;
+                    }
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -4160,11 +4615,458 @@ impl Editor {
                 }
             });
         });
-        if close || save_as {
+        if close || save_as || recover {
             self.cloud.save_error = None;
         }
-        if save_as {
+        if recover {
+            self.open_project_recovery_for_current_doc();
+        } else if save_as {
             self.save_as();
+        }
+    }
+
+    /// Modal offering 1-tap recovery actions when a Team Create place is stuck
+    /// on Roblox's backend and the user has opened its local copy.
+    fn project_recovery_modal(&mut self, ctx: &egui::Context) {
+        let Some(rec) = self.cloud.recovery.as_ref().filter(|r| r.open).cloned() else {
+            return;
+        };
+        let pal = theme::current();
+        let busy = rec.busy.is_some();
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 32.0).clamp(280.0, 480.0);
+        let max_h = (screen.height() - 130.0).clamp(180.0, 560.0);
+        let mut action: Option<u8> = None; // 0=close, 1=disable+save, 2=reset+rejoin, 3=publish_new, 4=save_local
+
+        egui::Modal::new(egui::Id::new("project_recovery_modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(18.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(max_w);
+                if !busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    action = Some(0);
+                }
+                ui.label(
+                    RichText::new("Project Recovery")
+                        .strong()
+                        .size(16.0)
+                        .color(pal.text),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "Your Team Create server on Roblox appears stuck or unreachable. Recover this local copy using one of the options below:",
+                    )
+                    .size(12.5)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(10.0);
+
+                // Place summary card
+                egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border_subtle))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let title = rec.display_name();
+                        ui.label(RichText::new(&title).strong().size(13.5).color(pal.text));
+                        if !rec.experience.is_empty() && rec.experience != title {
+                            ui.label(
+                                RichText::new(&rec.experience)
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                        }
+                        let universe_str = if rec.universe_id > 0 {
+                            rec.universe_id.to_string()
+                        } else {
+                            "Unknown".to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Place ID: {}  ·  Universe ID: {}",
+                                rec.place_id, universe_str
+                            ))
+                            .size(11.5)
+                            .color(pal.text_dim),
+                        );
+                    });
+
+                // Live busy spinner or feedback banner
+                if let Some(status) = &rec.busy {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(pal.accent_soft)
+                        .stroke(egui::Stroke::new(1.0, pal.accent))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0).color(pal.accent));
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status).size(12.5).color(pal.text),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                } else if let Some((ok, msg)) = &rec.feedback {
+                    ui.add_space(8.0);
+                    let color = if *ok { pal.success } else { pal.danger };
+                    egui::Frame::new()
+                        .fill(pal.card)
+                        .stroke(egui::Stroke::new(1.0, color))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).size(12.0).color(color))
+                                    .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("project_recovery_scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let has_universe = rec.universe_id > 0;
+
+                        // Action 1 (Primary recommended): Disable Team Create & Save Back to Roblox
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.accent))
+                            .corner_radius(6.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Recommended")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                let btn = egui::Button::new(
+                                    RichText::new("Disable Team Create & Save Back to Roblox")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.text_on_accent),
+                                )
+                                .fill(pal.accent)
+                                .corner_radius(4.0)
+                                .min_size(egui::vec2(ui.available_width(), 30.0));
+                                if ui
+                                    .add_enabled(!busy && has_universe, btn)
+                                    .on_disabled_hover_text(if busy {
+                                        "Recovery action in progress…"
+                                    } else {
+                                        "Universe ID is unavailable for this place"
+                                    })
+                                    .clicked()
+                                {
+                                    action = Some(1);
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Turns off the stuck Team Create server on Roblox and uploads this local copy back to the original place so you can edit and save normally.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+
+                        // Action 2: Reset Team Create (Off -> On) & Rejoin
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(6.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let btn = egui::Button::new(
+                                    RichText::new("Reset Team Create (Off → On) & Rejoin")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text),
+                                )
+                                .fill(pal.pill_bg)
+                                .stroke(egui::Stroke::new(1.0, pal.border))
+                                .corner_radius(4.0)
+                                .min_size(egui::vec2(ui.available_width(), 28.0));
+                                if ui
+                                    .add_enabled(!busy && has_universe, btn)
+                                    .on_disabled_hover_text(if busy {
+                                        "Recovery action in progress…"
+                                    } else {
+                                        "Universe ID is unavailable for this place"
+                                    })
+                                    .clicked()
+                                {
+                                    action = Some(2);
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Toggles Team Create off, waits 2 seconds, turns it back on to clear a wedged server allocation, then retries joining live.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+
+                        // Action 3: Publish as New Experience
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(6.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let btn = egui::Button::new(
+                                    RichText::new("Publish as New Experience")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text),
+                                )
+                                .fill(pal.pill_bg)
+                                .stroke(egui::Stroke::new(1.0, pal.border))
+                                .corner_radius(4.0)
+                                .min_size(egui::vec2(ui.available_width(), 28.0));
+                                if ui.add_enabled(!busy, btn).clicked() {
+                                    action = Some(3);
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Opens Publish to Roblox As… so you can publish this local copy into a brand-new working experience.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+
+                        ui.add_space(8.0);
+
+                        // Action 4: Save Local Backup (.rbxl)
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
+                            .corner_radius(6.0)
+                            .inner_margin(10.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let btn = egui::Button::new(
+                                    RichText::new("Save Local Backup (.rbxl)")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text),
+                                )
+                                .fill(pal.pill_bg)
+                                .stroke(egui::Stroke::new(1.0, pal.border))
+                                .corner_radius(4.0)
+                                .min_size(egui::vec2(ui.available_width(), 28.0));
+                                if ui.add_enabled(!busy, btn).clicked() {
+                                    action = Some(4);
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Saves a safe .rbxl backup copy to your device storage immediately.",
+                                        )
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Close").min_size(egui::vec2(76.0, 26.0)))
+                            .clicked()
+                        {
+                            action = Some(0);
+                        }
+                    });
+                });
+            });
+
+        match action {
+            Some(0) => {
+                self.cloud.close_recovery();
+            }
+            Some(1) => {
+                let universe_id = rec.universe_id;
+                let place_id = rec.place_id;
+                if let Some(r) = self.cloud.recovery.as_mut() {
+                    r.busy = Some("Disabling Team Create on Roblox…".into());
+                    r.feedback = None;
+                }
+                let api = self.cloud.factory(self.game.account.shared_client());
+                self.cloud.spawn(api, move |a, tx| {
+                    let result = match a {
+                        Some(a) => a.set_team_create(universe_id, false).map_err(|e| e.to_string()),
+                        None => Err("Sign in to Roblox first.".into()),
+                    };
+                    let _ = tx.send(Msg::TeamCreateDisabledForRecovery {
+                        universe_id,
+                        place_id,
+                        result,
+                    });
+                });
+            }
+            Some(2) => {
+                let universe_id = rec.universe_id;
+                let place_id = rec.place_id;
+                if let Some(r) = self.cloud.recovery.as_mut() {
+                    r.busy = Some("Resetting Team Create (Off → On) on Roblox…".into());
+                    r.feedback = None;
+                }
+                let api = self.cloud.factory(self.game.account.shared_client());
+                self.cloud.spawn(api, move |a, tx| {
+                    let result = match a {
+                        Some(a) => (|| {
+                            a.set_team_create(universe_id, false)
+                                .map_err(|e| format!("Could not disable Team Create: {e}"))?;
+                            std::thread::sleep(std::time::Duration::from_secs(2));
+                            a.set_team_create(universe_id, true).map_err(|e| {
+                                format!("Team Create was disabled, but re-enabling failed: {e}")
+                            })?;
+                            Ok(())
+                        })(),
+                        None => Err("Sign in to Roblox first.".into()),
+                    };
+                    let _ = tx.send(Msg::TeamCreateReset {
+                        universe_id,
+                        place_id,
+                        result,
+                    });
+                });
+            }
+            Some(3) => {
+                self.cloud.close_recovery();
+                self.open_roblox_destination(VersionType::Published);
+            }
+            Some(4) => {
+                self.cloud.close_recovery();
+                self.save_as();
+            }
+            _ => {}
+        }
+    }
+
+    /// Subtle persistent banner shown while editing a local copy of a Team Create
+    /// place so Project Recovery stays one tap away.
+    fn local_copy_recovery_banner(&mut self, ctx: &egui::Context) {
+        if self.start.visible || self.game.play.is_some() || self.cloud.has_modal_open() {
+            return;
+        }
+        let doc_id = self.game.doc.id;
+        if self.cloud.recovery_banner_dismissed_doc == Some(doc_id) {
+            return;
+        }
+        let Some(origin) = self.game.doc.cloud.as_ref().filter(|o| o.local_copy) else {
+            return;
+        };
+        let place_label = if origin.name.is_empty() {
+            format!("Place {}", origin.place_id)
+        } else {
+            origin.name.clone()
+        };
+        let pal = theme::current();
+        let mut open_recovery = false;
+        let mut dismiss = false;
+        let max_w = (ctx.content_rect().width() - 24.0).clamp(240.0, 520.0);
+
+        egui::Area::new(egui::Id::new("local_copy_recovery_banner"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.warning))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                            ui.label(
+                                RichText::new(format!("Local copy of {place_label} (Team Create)"))
+                                    .size(12.0)
+                                    .color(pal.text),
+                            );
+                            let btn = egui::Button::new(
+                                RichText::new("Recover Project…")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(pal.text_on_accent),
+                            )
+                            .fill(pal.accent)
+                            .corner_radius(4.0);
+                            if ui
+                                .add(btn)
+                                .on_hover_text(
+                                    "Open Project Recovery to disable/reset Team Create, publish as a new experience, or save a .rbxl backup",
+                                )
+                                .clicked()
+                            {
+                                open_recovery = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(12.0).color(pal.text_muted))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Dismiss banner (Project Recovery remains available via Save to Roblox or Experience Settings)")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        if open_recovery {
+            self.open_project_recovery_for_current_doc();
+        } else if dismiss {
+            self.cloud.recovery_banner_dismissed_doc = Some(doc_id);
         }
     }
 
@@ -4625,6 +5527,7 @@ impl Editor {
         let mut open = true;
         let mut close_requested = false;
         let mut refresh_tc = false;
+        let mut open_recovery_from_settings = false;
         let mut reload_cfg = false;
         let mut save_basic_info = false;
         let mut save_security_api = false;
@@ -4866,12 +5769,32 @@ impl Editor {
                                                     }
                                                 }
                                                 ui.add_space(4.0);
-                                                if ui
-                                                    .add_enabled(!self.cloud.busy(), egui::Button::new("Check again"))
-                                                    .clicked()
-                                                {
-                                                    refresh_tc = true;
-                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if ui
+                                                        .add_enabled(!self.cloud.busy(), egui::Button::new("Check again"))
+                                                        .clicked()
+                                                    {
+                                                        refresh_tc = true;
+                                                    }
+                                                    if o.local_copy {
+                                                        let pal = theme::current();
+                                                        let btn = egui::Button::new(
+                                                            RichText::new("Recover Project…")
+                                                                .strong()
+                                                                .color(pal.text_on_accent),
+                                                        )
+                                                        .fill(pal.accent);
+                                                        if ui
+                                                            .add(btn)
+                                                            .on_hover_text(
+                                                                "Open Project Recovery tools for this Team Create local copy",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            open_recovery_from_settings = true;
+                                                        }
+                                                    }
+                                                });
                                             } else {
                                                 ui.label(RichText::new("Basic Info").strong().size(14.0));
                                                 ui.add_space(6.0);
@@ -5322,6 +6245,10 @@ impl Editor {
                 )],
                 Some(format!("exp_settings_{prop_name}")),
             );
+        }
+        if open_recovery_from_settings {
+            self.cloud.settings_open = false;
+            self.open_project_recovery_for_current_doc();
         }
         if refresh_tc {
             if let Some(u) = self.game.doc.cloud.as_ref().map(|o| o.universe_id) {

@@ -89,6 +89,9 @@ impl Editor {
             }
             "export_project" => (edit, None),
             "export_obj" | "export_gltf" => (edit && !self.game.scene.parts.is_empty(), None),
+            "export_selection_obj" | "export_selection_glb" => {
+                (edit && !self.game.doc.selection.is_empty() && !self.game.scene.parts.is_empty(), None)
+            }
             "project_settings" => (edit, None),
             "manage_audience" => (self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some(), None),
             "auto_saves" => (edit, None),
@@ -768,6 +771,8 @@ impl Editor {
             }
             "export_obj" => self.export_obj_dialog(),
             "export_gltf" => self.export_gltf_dialog(),
+            "export_selection_obj" => self.export_selection_obj(),
+            "export_selection_glb" => self.export_selection_glb(),
             "manage_audience" => {
                 let universe_id = self
                     .live_team_create_ids()
@@ -2210,6 +2215,70 @@ pub fn indent_luau_source(src: &str, indent_unit: &str, unindent: bool) -> Strin
         joined.push('\n');
     }
     joined
+}
+
+fn selection_export_stem(doc: &rustudio_core::doc::Document, sel: &[rbx_dom_weak::types::Ref]) -> String {
+    let raw = sel
+        .first()
+        .and_then(|&r| doc.dom.get_by_ref(r))
+        .map(|i| i.name.trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("selection");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        "selection".to_string()
+    } else {
+        cleaned
+    }
+}
+
+impl Editor {
+    /// Opens a Save dialog to export only the currently selected instance(s)
+    /// and their descendants as a Wavefront `.obj` (+ `.mtl` + textures).
+    pub fn export_selection_obj(&mut self) {
+        use crate::file_dialog::{Kind, Purpose, Request};
+        let sel = self.game.doc.selection.clone();
+        if sel.is_empty() {
+            self.warn("Select one or more objects to export as .obj.");
+            return;
+        }
+        if !crate::export_3d::selection_has_parts(&self.game.doc, &self.game.scene, &sel) {
+            self.warn("Nothing to export (no 3D parts in selection)");
+            return;
+        }
+        let file = format!("{}.obj", selection_export_stem(&self.game.doc, &sel));
+        let req = Request::export_obj("Export Selection as .obj", &file);
+        self.dialogs.start(Purpose::ExportObj(sel), req, Kind::SaveFile);
+    }
+
+    /// Opens a Save dialog to export only the currently selected instance(s)
+    /// and their descendants as a glTF 2.0 `.glb` (or `.gltf`).
+    pub fn export_selection_glb(&mut self) {
+        use crate::file_dialog::{Kind, Purpose, Request};
+        let sel = self.game.doc.selection.clone();
+        if sel.is_empty() {
+            self.warn("Select one or more objects to export as .glb.");
+            return;
+        }
+        if !crate::export_3d::selection_has_parts(&self.game.doc, &self.game.scene, &sel) {
+            self.warn("Nothing to export (no 3D parts in selection)");
+            return;
+        }
+        let file = format!("{}.glb", selection_export_stem(&self.game.doc, &sel));
+        let req = Request::export_glb("Export Selection as .glb", &file);
+        self.dialogs.start(Purpose::ExportGltf(sel), req, Kind::SaveFile);
+    }
 }
 
 #[cfg(test)]

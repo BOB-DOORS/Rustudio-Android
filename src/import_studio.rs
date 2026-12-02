@@ -2375,4 +2375,42 @@ mod tests {
             assert!(!clip.bones.is_empty(), "clip {} has no bones", clip.name);
         }
     }
+
+    #[test]
+    fn ascii_fbx_and_obj_textures_normalize_cleanly() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let ascii_fbx = format!(
+            "; FBX 7.4.0 project file\n\
+Objects: {{\n\
+    Geometry: 10, \"Geometry::Box\", \"Mesh\" {{\n\
+        Vertices: *9 {{ a: 0,0,0,100,0,0,0,100,0 }}\n\
+        PolygonVertexIndex: *3 {{ a: 0,1,-3 }}\n\
+    }}\n\
+    Model: 20, \"Model::Box\", \"Mesh\" {{}}\n\
+    Material: 30, \"Material::Mat\", \"\" {{}}\n\
+    Texture: 40, \"Texture::Tex\", \"\" {{ RelativeFilename: \"tex.png\" }}\n\
+    Video: 50, \"Video::Vid\", \"Clip\" {{\n\
+        RelativeFilename: \"tex.png\"\n\
+        Content: \"{png_b64}\"\n\
+    }}\n\
+}}\n\
+Connections: {{\n\
+    C: \"OO\", 10, 20\n\
+    C: \"OO\", 20, 0\n\
+    C: \"OO\", 30, 20\n\
+    C: \"OP\", 40, 30, \"DiffuseColor\"\n\
+    C: \"OO\", 50, 40\n\
+}}\n"
+        );
+        let nodes = rustudio_core::fbx::import(ascii_fbx.as_bytes()).expect("import ASCII FBX");
+        let (name, raw_tex) = nodes[0].texture.clone().expect("embedded ASCII FBX texture");
+        let ((w, h), norm) = normalize_image_bytes(Path::new(&name), raw_tex).expect("normalize FBX PNG");
+        assert_eq!((w, h), (1, 1));
+        assert!(norm.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let obj = "\u{feff}mtllib missing.mtl\r\nv 0 0 0\r\nv 1 0 0\r\nv 0 1 0\r\nf -3 -2 -1\r\n";
+        let parts = rustudio_core::mesh::parse_obj_scene(obj.as_bytes(), None).expect("parse BOM OBJ");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].mesh.positions.len(), 3);
+    }
 }

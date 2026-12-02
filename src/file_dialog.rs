@@ -60,9 +60,9 @@ pub enum Purpose {
     ImportAudio,
     /// File > Import Script (.luau, .lua, .txt).
     ImportScript,
-    /// File > Export as .obj (the selection when the dialog opened).
+    /// File > Export as .obj or Explorer Save / Export > Export Selection as .obj (the selection when the dialog opened).
     ExportObj(Vec<Ref>),
-    /// File > Export as glTF (the selection when the dialog opened).
+    /// File > Export as glTF or Explorer Save / Export > Export Selection as .glb (the selection when the dialog opened).
     ExportGltf(Vec<Ref>),
     /// Studio Settings > Themes > Import XML Theme File.
     ImportXmlTheme,
@@ -110,6 +110,22 @@ impl Request {
     pub fn set_title(mut self, title: &str) -> Self {
         self.title = Some(title.to_string());
         self
+    }
+
+    /// Standard Save dialog request for exporting Wavefront `.obj` (+ `.mtl`).
+    pub fn export_obj(title: &str, file_name: &str) -> Self {
+        Self::new()
+            .set_title(title)
+            .add_filter("Wavefront OBJ", &["obj"])
+            .set_file_name(file_name)
+    }
+
+    /// Standard Save dialog request for exporting glTF 2.0 `.glb` / `.gltf`.
+    pub fn export_glb(title: &str, file_name: &str) -> Self {
+        Self::new()
+            .set_title(title)
+            .add_filter("glTF Binary / JSON", &["glb", "gltf"])
+            .set_file_name(file_name)
     }
 
     /// Whether `path`'s extension passes the filters (no filters: anything).

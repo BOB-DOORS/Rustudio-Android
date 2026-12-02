@@ -135,13 +135,22 @@ fn hull_sizes(words: &[u8], nbits: usize, hulls: usize) -> Result<Vec<usize>, St
     Ok(out)
 }
 
-/// The outward face planes of a convex point set (parry's hull).
+/// The outward face planes of a convex point set (parry's hull), safely sanitized.
 fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
+    let points: Vec<Vec3> = points
+        .into_iter()
+        .filter(|p| p.is_finite())
+        .map(|p| Vec3::new(if p.x == 0.0 { 0.0 } else { p.x }, if p.y == 0.0 { 0.0 } else { p.y }, if p.z == 0.0 { 0.0 } else { p.z }))
+        .collect();
     if points.len() < 4 {
         return None;
     }
     let pts: Vec<_> = points.iter().map(|p| rapier3d::prelude::Vector::new(p.x, p.y, p.z)).collect();
-    let (verts, faces) = rapier3d::parry::transformation::convex_hull(&pts);
+    let Ok(Ok((verts, faces))) = rustudio_core::crash::recoverable(|| {
+        rapier3d::parry::transformation::try_convex_hull(&pts)
+    }) else {
+        return None;
+    };
     if faces.is_empty() {
         return None;
     }
@@ -323,9 +332,13 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
     let mut out: Vec<SharedShape> = p
         .hulls
         .iter()
-        .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
+        .filter_map(|h| crate::collision::safe_convex_hull(&h.points.iter().map(|q| v(*q)).collect::<Vec<_>>()))
         .collect();
-    out.extend(p.tris.iter().map(|t| SharedShape::triangle(v(t[0]), v(t[1]), v(t[2]))));
+    out.extend(p.tris.iter().filter_map(|t| {
+        let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
+        let area2 = (b - a).cross(c - a).length_squared();
+        (area2.is_finite() && area2 > 1e-14).then(|| SharedShape::triangle(a, b, c))
+    }));
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
     if reg.shapes.len() > 4096 {
@@ -482,19 +495,29 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         return s.clone();
     }
     let p = pieces(id)?;
+    let scale = crate::collision::sanitize_size(scale);
     let v = |q: &Vec3| Vector::new(q.x * scale.x, q.y * scale.y, q.z * scale.z);
     let solid: Vec<&Hull> = p.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).collect();
-    let shape = if touch_only {
-        let all: Vec<Vector> = solid.iter().flat_map(|h| h.points.iter().map(v)).collect();
-        SharedShape::convex_hull(&all)
+    let hull_src: Vec<&Hull> = if !solid.is_empty() {
+        solid
     } else {
-        let mut parts: Vec<(Pose, SharedShape)> = solid
+        p.hulls.iter().filter(|h| h.points.len() >= 3).collect()
+    };
+    let shape = if touch_only {
+        let all: Vec<Vector> = hull_src.iter().flat_map(|h| h.points.iter().map(v)).collect();
+        crate::collision::safe_convex_hull(&all)
+    } else {
+        let mut parts: Vec<(Pose, SharedShape)> = hull_src
             .iter()
-            .filter_map(|h| SharedShape::convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
+            .filter_map(|h| crate::collision::safe_convex_hull(&h.points.iter().map(v).collect::<Vec<_>>()))
             .map(|s| (Pose::IDENTITY, s))
             .collect();
         if fixed {
-            parts.extend(p.tris.iter().map(|t| (Pose::IDENTITY, SharedShape::triangle(v(&t[0]), v(&t[1]), v(&t[2])))));
+            parts.extend(p.tris.iter().filter_map(|t| {
+                let (a, b, c) = (v(&t[0]), v(&t[1]), v(&t[2]));
+                let area2 = (b - a).cross(c - a).length_squared();
+                (area2.is_finite() && area2 > 1e-14).then(|| (Pose::IDENTITY, SharedShape::triangle(a, b, c)))
+            }));
         }
         match parts.len() {
             0 => None,

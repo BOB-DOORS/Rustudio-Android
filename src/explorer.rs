@@ -1010,6 +1010,7 @@ impl Editor {
                 ui.close();
             }
             ui.separator();
+            let has_scene_parts = !self.game.scene.parts.is_empty();
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
@@ -1017,6 +1018,15 @@ impl Editor {
                 }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
+                    ui.close();
+                }
+                ui.separator();
+                if item(ui, "Export Selection as .obj…", has_scene_parts) {
+                    actions.push(RowAction::ExportSelectionObj);
+                    ui.close();
+                }
+                if item(ui, "Export Selection as .glb…", has_scene_parts) {
+                    actions.push(RowAction::ExportSelectionGlb);
                     ui.close();
                 }
             });
@@ -1102,6 +1112,8 @@ impl Editor {
                 self.insert_from_file_into(Some(parent));
             }
             RowAction::SaveSelection => self.save_selection(),
+            RowAction::ExportSelectionObj => self.export_selection_obj(),
+            RowAction::ExportSelectionGlb => self.export_selection_glb(),
             RowAction::SaveSelectionToRoblox => {
                 let refs = self.game.doc.selection.clone();
                 if refs.is_empty() {
@@ -1251,6 +1263,8 @@ enum RowAction {
     GroupFolder,
     SaveSelection,
     SaveSelectionToRoblox,
+    ExportSelectionObj,
+    ExportSelectionGlb,
     Action(&'static str),
     SelectChildren(Ref),
     OpenScript(Ref),

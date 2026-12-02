@@ -67,7 +67,7 @@ impl Node {
     pub(crate) fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
         self.kids.iter().filter(move |k| k.name == name)
     }
-    /// Properties70 entries: name → values after the 4 header fields.
+    /// Properties70 (and legacy Properties60) entries: name → value properties.
     pub(crate) fn props70(&self) -> HashMap<String, Vec<Prop>> {
         let mut out = HashMap::new();
         if let Some(p) = self.child("Properties70") {
@@ -80,14 +80,49 @@ impl Node {
                 }
             }
         }
+        if let Some(p) = self.child("Properties60") {
+            for e in p.children("Property") {
+                if let Some(Prop::Str(n)) = e.props.first() {
+                    let key = String::from_utf8_lossy(n).into_owned();
+                    out.entry(key)
+                        .or_insert_with(|| e.props.iter().skip(3).cloned().collect());
+                }
+            }
+        }
         out
     }
 }
 
 const MAGIC: &[u8] = b"Kaydara FBX Binary  \0";
 
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn looks_like_ascii_fbx(bytes: &[u8]) -> bool {
+    let body = strip_utf8_bom(bytes);
+    let head = &body[..body.len().min(4096)];
+    let trimmed = head
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &head[i..])
+        .unwrap_or(&[]);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(b"; FBX") || trimmed.starts_with(b"FBXHeaderExtension:") {
+        return true;
+    }
+    if let Ok(text) = std::str::from_utf8(trimmed) {
+        text.contains("FBXHeaderExtension:")
+            || (text.contains("Objects:") && (text.contains("Geometry:") || text.contains("Model:")))
+    } else {
+        false
+    }
+}
+
 pub fn is_fbx(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC) || bytes.starts_with(b"; FBX")
+    bytes.starts_with(MAGIC) || looks_like_ascii_fbx(bytes)
 }
 
 struct Reader<'a> {
@@ -121,14 +156,21 @@ impl Reader<'_> {
         }
         let record_start = o;
         let (end, nprops, mut o) = if self.wide {
-            (self.u64(o)? as usize, self.u64(o + 8)? as usize, o + 24)
+            let end = usize::try_from(self.u64(o)?).map_err(|_| "FBX: offset overflow".to_string())?;
+            let nprops = usize::try_from(self.u64(o + 8)?).map_err(|_| "FBX: property count overflow".to_string())?;
+            let _prop_list_len = self.u64(o + 16)?;
+            (end, nprops, o + 24)
         } else {
-            (self.u32(o)? as usize, self.u32(o + 4)? as usize, o + 12)
+            let end = self.u32(o)? as usize;
+            let nprops = self.u32(o + 4)? as usize;
+            let _prop_list_len = self.u32(o + 8)?;
+            (end, nprops, o + 12)
         };
         let name_len = *self.b.get(o).ok_or("FBX: truncated")? as usize;
         o += 1;
         if end == 0 {
-            return Ok((None, o + name_len));
+            let next = o.checked_add(name_len).ok_or("FBX: bad null record")?;
+            return Ok((None, next));
         }
         if end > self.b.len() || end <= record_start || end < o {
             return Err("FBX: node runs past the end of the file".into());
@@ -197,7 +239,7 @@ impl Reader<'_> {
                     4 + n,
                 )
             }
-            b'f' | b'd' | b'l' | b'i' | b'b' => {
+            b'f' | b'd' | b'l' | b'i' | b'b' | b'c' => {
                 let count = self.u32(o)? as usize;
                 let enc = self.u32(o + 4)?;
                 let clen = self.u32(o + 8)? as usize;
@@ -262,33 +304,316 @@ impl Reader<'_> {
     }
 }
 
-/// Parses a binary FBX file into its top-level nodes.
-pub fn parse(bytes: &[u8]) -> Result<(u32, Vec<Node>), String> {
-    if bytes.starts_with(b"; FBX") {
-        return Err("ASCII FBX files aren't supported (export as binary FBX)".into());
+struct AsciiParser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AsciiParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            s,
+            b: s.as_bytes(),
+            pos: 0,
+        }
     }
-    if !bytes.starts_with(MAGIC) || bytes.len() < 27 {
-        return Err("not an FBX file".into());
+
+    fn skip_ws_and_comments(&mut self) {
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            if c.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if c == b';' {
+                while self.pos < self.b.len() && self.b[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
     }
-    let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
-    let r = Reader {
-        b: bytes,
-        wide: version >= 7500,
-    };
-    let mut o = 27;
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+
+    fn parse_quoted_string(&mut self) -> Result<Vec<u8>, String> {
+        if self.peek() != Some(b'"') {
+            return Err("ASCII FBX: expected '\"'".into());
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            self.pos += 1;
+            if c == b'"' {
+                return Ok(out);
+            }
+            if c == b'\\' && self.pos < self.b.len() && self.b[self.pos] == b'"' {
+                out.push(b'"');
+                self.pos += 1;
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_token(&mut self) -> &'a str {
+        let start = self.pos;
+        while self.pos < self.b.len() {
+            let c = self.b[self.pos];
+            if c.is_ascii_whitespace()
+                || matches!(c, b',' | b'{' | b'}' | b':' | b';' | b'"')
+            {
+                break;
+            }
+            self.pos += 1;
+        }
+        &self.s[start..self.pos]
+    }
+
+    fn parse_numeric_array(&mut self) -> Prop {
+        let mut ints: Vec<i64> = Vec::new();
+        let mut floats: Option<Vec<f64>> = None;
+        loop {
+            self.skip_ws_and_comments();
+            let Some(c) = self.peek() else { break };
+            if c == b'}' || c == b'{' {
+                break;
+            }
+            let saved = self.pos;
+            let tok = self.parse_token();
+            if tok.is_empty() {
+                break;
+            }
+            let after_tok = self.pos;
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b':') {
+                self.pos = saved;
+                break;
+            }
+            self.pos = after_tok;
+
+            let is_float_tok = tok.contains('.') || tok.contains('e') || tok.contains('E');
+            if let Some(fv) = floats.as_mut() {
+                let v = tok.parse::<f64>().unwrap_or(0.0);
+                fv.push(if v.is_finite() { v } else { 0.0 });
+            } else if !is_float_tok {
+                if let Ok(iv) = tok.parse::<i64>() {
+                    ints.push(iv);
+                } else if let Ok(fv_val) = tok.parse::<f64>() {
+                    let mut fv: Vec<f64> = ints.iter().map(|&x| x as f64).collect();
+                    fv.push(if fv_val.is_finite() { fv_val } else { 0.0 });
+                    floats = Some(fv);
+                } else {
+                    self.pos = saved;
+                    break;
+                }
+            } else {
+                let v = tok.parse::<f64>().unwrap_or(0.0);
+                let mut fv: Vec<f64> = ints.iter().map(|&x| x as f64).collect();
+                fv.push(if v.is_finite() { v } else { 0.0 });
+                floats = Some(fv);
+            }
+
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(fv) = floats {
+            Prop::Floats(fv)
+        } else {
+            Prop::Ints(ints)
+        }
+    }
+
+    fn parse_prop_value(&mut self) -> Result<Option<Prop>, String> {
+        self.skip_ws_and_comments();
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        if c == b'{' || c == b'}' {
+            return Ok(None);
+        }
+        if c == b'"' {
+            return Ok(Some(Prop::Str(self.parse_quoted_string()?)));
+        }
+        let saved = self.pos;
+        let tok = self.parse_token();
+        if tok.is_empty() {
+            return Ok(None);
+        }
+        let after_tok = self.pos;
+        self.skip_ws_and_comments();
+        if self.peek() == Some(b':') {
+            self.pos = saved;
+            return Ok(None);
+        }
+        self.pos = after_tok;
+        if let Some(rest) = tok.strip_prefix('*') {
+            if let Ok(n) = rest.parse::<i64>() {
+                return Ok(Some(Prop::Int(n)));
+            }
+        }
+        let is_float_tok = tok.contains('.') || tok.contains('e') || tok.contains('E');
+        if !is_float_tok {
+            if let Ok(iv) = tok.parse::<i64>() {
+                return Ok(Some(Prop::Int(iv)));
+            }
+        }
+        if let Ok(fv) = tok.parse::<f64>() {
+            return Ok(Some(Prop::Float(if fv.is_finite() { fv } else { 0.0 })));
+        }
+        Ok(Some(Prop::Str(tok.as_bytes().to_vec())))
+    }
+
+    fn parse_node(&mut self, depth: usize) -> Result<Option<Node>, String> {
+        if depth > 64 {
+            return Err("FBX: nodes nested too deeply".into());
+        }
+        self.skip_ws_and_comments();
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        if c == b'}' {
+            return Ok(None);
+        }
+        let start_pos = self.pos;
+        let name = self.parse_token().to_string();
+        if name.is_empty() {
+            self.pos += 1;
+            return self.parse_node(depth);
+        }
+        self.skip_ws_and_comments();
+        if self.peek() != Some(b':') {
+            if self.pos == start_pos {
+                self.pos += 1;
+            }
+            return self.parse_node(depth);
+        }
+        self.pos += 1; // consume ':'
+
+        let mut props = Vec::new();
+        let mut array_hint = false;
+
+        if name == "a" {
+            props.push(self.parse_numeric_array());
+        } else {
+            loop {
+                self.skip_ws_and_comments();
+                let Some(ch) = self.peek() else { break };
+                if ch == b'{' || ch == b'}' {
+                    break;
+                }
+                if ch == b'*' {
+                    let _ = self.parse_token();
+                    array_hint = true;
+                    break;
+                }
+                let Some(val) = self.parse_prop_value()? else {
+                    break;
+                };
+                props.push(val);
+                self.skip_ws_and_comments();
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.skip_ws_and_comments();
+        let mut kids = Vec::new();
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            loop {
+                self.skip_ws_and_comments();
+                match self.peek() {
+                    None => break,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => {
+                        let before = self.pos;
+                        if let Some(child) = self.parse_node(depth + 1)? {
+                            kids.push(child);
+                        }
+                        if self.pos <= before {
+                            self.pos = before + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collapse ASCII FBX 7.x `*N { a: ... }` array nodes into Prop::Floats/Ints.
+        if (array_hint || props.is_empty()) && kids.len() == 1 && kids[0].name == "a" {
+            let a_node = kids.pop().unwrap();
+            props = a_node.props;
+        }
+
+        Ok(Some(Node { name, props, kids }))
+    }
+}
+
+fn parse_ascii(bytes: &[u8]) -> Result<(u32, Vec<Node>), String> {
+    let text = String::from_utf8_lossy(strip_utf8_bom(bytes));
+    let mut parser = AsciiParser::new(&text);
     let mut top = Vec::new();
-    while o + 13 < bytes.len() {
-        let (n, next) = r.node(o, 0)?;
-        if next <= o {
-            return Err("FBX: node did not advance".into());
-        }
-        match n {
-            Some(n) => top.push(n),
-            None => break,
-        }
-        o = next;
+    while let Some(node) = parser.parse_node(0)? {
+        top.push(node);
     }
+    if top.is_empty() {
+        return Err("ASCII FBX: no nodes found".into());
+    }
+    let version = top
+        .iter()
+        .find(|n| n.name == "FBXHeaderExtension")
+        .and_then(|h| h.child("FBXVersion"))
+        .and_then(|v| v.props.first()?.as_i64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(7400);
     Ok((version, top))
+}
+
+/// Parses a binary (v7100–v7700+) or ASCII FBX file into its top-level nodes.
+pub fn parse(bytes: &[u8]) -> Result<(u32, Vec<Node>), String> {
+    if bytes.starts_with(MAGIC) {
+        if bytes.len() < 27 {
+            return Err("not an FBX file".into());
+        }
+        let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
+        let r = Reader {
+            b: bytes,
+            wide: version >= 7500,
+        };
+        let sentinel_len = if r.wide { 25 } else { 13 };
+        let mut o = 27;
+        let mut top = Vec::new();
+        while o + sentinel_len <= bytes.len() {
+            let (n, next) = r.node(o, 0)?;
+            if next <= o {
+                return Err("FBX: node did not advance".into());
+            }
+            match n {
+                Some(n) => top.push(n),
+                None => break,
+            }
+            o = next;
+        }
+        return Ok((version, top));
+    }
+    if looks_like_ascii_fbx(bytes) {
+        return parse_ascii(bytes);
+    }
+    Err("not an FBX file".into())
 }
 
 /// Triangle geometry in Roblox space (studs), de-indexed, UVs top-left origin.
@@ -342,11 +667,15 @@ pub struct ImportNode {
 }
 
 pub(crate) fn vec3_prop(p: &HashMap<String, Vec<Prop>>, name: &str, default: DVec3) -> DVec3 {
+    let clean = |v: Option<f64>, d: f64| match v {
+        Some(x) if x.is_finite() => x,
+        _ => d,
+    };
     match p.get(name) {
         Some(v) if v.len() >= 3 => DVec3::new(
-            v[0].as_f64().unwrap_or(default.x),
-            v[1].as_f64().unwrap_or(default.y),
-            v[2].as_f64().unwrap_or(default.z),
+            clean(v[0].as_f64(), default.x),
+            clean(v[1].as_f64(), default.y),
+            clean(v[2].as_f64(), default.z),
         ),
         _ => default,
     }
@@ -413,15 +742,25 @@ pub(crate) fn geometric_matrix(p: &HashMap<String, Vec<Prop>>) -> DMat4 {
 }
 
 fn floats(n: Option<&Node>) -> Vec<f64> {
-    match n.and_then(|n| n.props.first()) {
-        Some(Prop::Floats(v)) => v.clone(),
+    let Some(node) = n else {
+        return Vec::new();
+    };
+    match node.props.as_slice() {
+        [Prop::Floats(v), ..] => v.clone(),
+        [Prop::Ints(v), ..] => v.iter().map(|&i| i as f64).collect(),
+        props if !props.is_empty() => props.iter().filter_map(|p| p.as_f64()).collect(),
         _ => Vec::new(),
     }
 }
 
 fn ints(n: Option<&Node>) -> Vec<i64> {
-    match n.and_then(|n| n.props.first()) {
-        Some(Prop::Ints(v)) => v.clone(),
+    let Some(node) = n else {
+        return Vec::new();
+    };
+    match node.props.as_slice() {
+        [Prop::Ints(v), ..] => v.clone(),
+        [Prop::Floats(v), ..] => v.iter().map(|&f| f as i64).collect(),
+        props if !props.is_empty() => props.iter().filter_map(|p| p.as_i64()).collect(),
         _ => Vec::new(),
     }
 }
@@ -444,7 +783,7 @@ fn layer_value(
 ) -> Option<usize> {
     let i = match mapping {
         "ByPolygonVertex" => corner,
-        "ByVertice" | "ByVertex" => vertex,
+        "ByControlPoint" | "ByVertice" | "ByVertex" => vertex,
         "ByPolygon" => polygon,
         "AllSame" => 0,
         _ => corner,
@@ -462,14 +801,23 @@ fn layer_value(
 fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>, Vec<usize>) {
     let verts = floats(g.child("Vertices"));
     let poly = ints(g.child("PolygonVertexIndex"));
-    let nl = g.child("LayerElementNormal");
+    if verts.len() < 3 || poly.len() < 3 {
+        return (Geometry::default(), Vec::new(), Vec::new());
+    }
+    let nl = g
+        .children("LayerElementNormal")
+        .find(|l| !floats(l.child("Normals")).is_empty())
+        .or_else(|| g.child("LayerElementNormal"));
     let (n_map, n_ref) = (
         text(nl.and_then(|l| l.child("MappingInformationType"))),
         text(nl.and_then(|l| l.child("ReferenceInformationType"))),
     );
     let normals = floats(nl.and_then(|l| l.child("Normals")));
     let n_index = ints(nl.and_then(|l| l.child("NormalsIndex")));
-    let ul = g.child("LayerElementUV");
+    let ul = g
+        .children("LayerElementUV")
+        .find(|l| !floats(l.child("UV")).is_empty())
+        .or_else(|| g.child("LayerElementUV"));
     let (u_map, u_ref) = (
         text(ul.and_then(|l| l.child("MappingInformationType"))),
         text(ul.and_then(|l| l.child("ReferenceInformationType"))),
@@ -479,31 +827,34 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>, Ve
     let ml = g.child("LayerElementMaterial");
     let m_map = text(ml.and_then(|l| l.child("MappingInformationType")));
     let m_vals = ints(ml.and_then(|l| l.child("Materials")));
-    let nm = m.inverse().transpose();
-    let flip_winding = m.determinant() < 0.0;
-    let pos = |v: usize| -> Option<Vec3> {
-        let p = DVec3::new(
-            *verts.get(v * 3)?,
-            *verts.get(v * 3 + 1)?,
-            *verts.get(v * 3 + 2)?,
-        );
-        Some(m.transform_point3(p).as_vec3())
+    let det = m.determinant();
+    let nm = if det.is_finite() && det.abs() > 1e-12 {
+        m.inverse().transpose()
+    } else {
+        DMat4::IDENTITY
     };
+    let flip_winding = det.is_finite() && det < 0.0;
+    let sanitize_f64 = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let pos = |v: usize| -> Option<Vec3> {
+        let base = v.checked_mul(3)?;
+        let x = sanitize_f64(*verts.get(base)?);
+        let y = sanitize_f64(*verts.get(base + 1)?);
+        let z = sanitize_f64(*verts.get(base + 2)?);
+        let p = m.transform_point3(DVec3::new(x, y, z)).as_vec3();
+        Some(if p.is_finite() { p } else { Vec3::ZERO })
+    };
+
     let mut out = Geometry::default();
     let mut corner_cp: Vec<usize> = Vec::new();
     let mut corner_mat: Vec<usize> = Vec::new();
-    let mut face: Vec<(usize, usize)> = Vec::new(); // (vertex, corner)
-    let mut polygon = 0;
-    for (corner, raw) in poly.iter().enumerate() {
-        let last = *raw < 0;
-        let v = if last {
-            (-raw - 1) as usize
-        } else {
-            *raw as usize
-        };
-        face.push((v, corner));
-        if !last {
-            continue;
+    let mut explicit_normals: Vec<Option<Vec3>> = Vec::new();
+    let mut flat_normals: Vec<Vec3> = Vec::new();
+    let mut smooth_accum: HashMap<usize, Vec3> = HashMap::new();
+    let mut any_missing_normal = false;
+
+    let mut emit_face = |face: &[(usize, usize)], polygon: usize| {
+        if face.len() < 3 {
+            return;
         }
         let mat_idx = match m_map.as_str() {
             "ByPolygon" => m_vals.get(polygon).copied().unwrap_or(0).max(0) as usize,
@@ -521,37 +872,95 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>, Ve
             } else {
                 [face[0], face[k], face[k + 1]]
             };
-            let ps: Option<Vec<Vec3>> = tri.iter().map(|(v, _)| pos(*v)).collect();
-            let Some(ps) = ps else { continue };
-            let flat = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
-            for (j, (v, c)) in tri.iter().enumerate() {
+            let (Some(p0), Some(p1), Some(p2)) = (pos(tri[0].0), pos(tri[1].0), pos(tri[2].0))
+            else {
+                continue;
+            };
+            let ps = [p0, p1, p2];
+            let area_normal = (ps[1] - ps[0]).cross(ps[2] - ps[0]);
+            let flat = area_normal.try_normalize().unwrap_or(Vec3::Y);
+            let mut tri_missing = false;
+            for (j, &(v, c)) in tri.iter().enumerate() {
                 out.positions.push(ps[j]);
-                corner_cp.push(*v);
+                corner_cp.push(v);
                 corner_mat.push(mat_idx);
-                let n = layer_value(&n_map, &n_ref, &n_index, *c, *v, polygon)
+                let explicit = layer_value(&n_map, &n_ref, &n_index, c, v, polygon)
                     .and_then(|i| {
-                        Some(DVec3::new(
-                            *normals.get(i * 3)?,
-                            *normals.get(i * 3 + 1)?,
-                            *normals.get(i * 3 + 2)?,
-                        ))
-                    })
-                    .map(|n| nm.transform_vector3(n).as_vec3().normalize_or_zero())
-                    .unwrap_or(flat);
-                out.normals.push(n);
-                let uv = layer_value(&u_map, &u_ref, &u_index, *c, *v, polygon)
+                        let base = i.checked_mul(3)?;
+                        let nx = *normals.get(base)?;
+                        let ny = *normals.get(base + 1)?;
+                        let nz = *normals.get(base + 2)?;
+                        if !nx.is_finite() || !ny.is_finite() || !nz.is_finite() {
+                            return None;
+                        }
+                        let tv = nm.transform_vector3(DVec3::new(nx, ny, nz)).as_vec3();
+                        tv.try_normalize()
+                    });
+                if explicit.is_none() {
+                    tri_missing = true;
+                    any_missing_normal = true;
+                }
+                explicit_normals.push(explicit);
+                flat_normals.push(flat);
+                let uv = layer_value(&u_map, &u_ref, &u_index, c, v, polygon)
                     .and_then(|i| {
+                        let base = i.checked_mul(2)?;
+                        let u = *uvs.get(base)? as f32;
+                        let v_coord = 1.0 - *uvs.get(base + 1)? as f32;
                         Some(Vec2::new(
-                            *uvs.get(i * 2)? as f32,
-                            1.0 - *uvs.get(i * 2 + 1)? as f32,
+                            if u.is_finite() { u } else { 0.0 },
+                            if v_coord.is_finite() { v_coord } else { 0.0 },
                         ))
                     })
                     .unwrap_or(Vec2::ZERO);
                 out.uvs.push(uv);
             }
+            if tri_missing && area_normal.is_finite() && area_normal.length_squared() > 1e-12 {
+                for &(v, _) in &tri {
+                    *smooth_accum.entry(v).or_insert(Vec3::ZERO) += area_normal;
+                }
+            }
         }
+    };
+
+    let mut face: Vec<(usize, usize)> = Vec::new(); // (vertex, corner)
+    let mut polygon = 0usize;
+    for (corner, &raw) in poly.iter().enumerate() {
+        let last = raw < 0;
+        let v = if last {
+            (!raw) as usize
+        } else {
+            raw as usize
+        };
+        face.push((v, corner));
+        if !last {
+            continue;
+        }
+        emit_face(&face, polygon);
         face.clear();
         polygon += 1;
+    }
+    if face.len() >= 3 {
+        emit_face(&face, polygon);
+    }
+
+    out.normals.reserve(explicit_normals.len());
+    for i in 0..explicit_normals.len() {
+        let n = if let Some(en) = explicit_normals[i] {
+            en
+        } else if any_missing_normal {
+            smooth_accum
+                .get(&corner_cp[i])
+                .and_then(|v| v.try_normalize())
+                .unwrap_or(flat_normals[i])
+        } else {
+            flat_normals[i]
+        };
+        out.normals.push(if n.is_finite() && n.length_squared() > 1e-12 {
+            n
+        } else {
+            Vec3::Y
+        });
     }
     (out, corner_cp, corner_mat)
 }
@@ -578,12 +987,97 @@ fn mat4_to_rot_pos(m: DMat4) -> (glam::Mat3, Vec3) {
     (rot, pos)
 }
 
+fn looks_like_image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"DDS ")
+}
+
+fn decode_fbx_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in input {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn extract_embedded_content(content_node: &Node) -> Option<Vec<u8>> {
+    if let Some(Prop::Raw(bytes)) = content_node.props.first() {
+        if !bytes.is_empty() {
+            if !looks_like_image_magic(bytes) && bytes.len() >= 16 {
+                if let Some(decoded) = decode_fbx_base64(bytes) {
+                    if looks_like_image_magic(&decoded) {
+                        return Some(decoded);
+                    }
+                }
+            }
+            return Some(bytes.clone());
+        }
+    }
+    let mut str_joined = Vec::new();
+    for p in &content_node.props {
+        if let Prop::Str(s) = p {
+            str_joined.extend_from_slice(s);
+        }
+    }
+    if !str_joined.is_empty() {
+        if looks_like_image_magic(&str_joined) {
+            return Some(str_joined);
+        }
+        if let Some(decoded) = decode_fbx_base64(&str_joined) {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+fn find_file_case_insensitive(dir: &std::path::Path, basename: &str) -> Option<std::path::PathBuf> {
+    let exact = dir.join(basename);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if s.eq_ignore_ascii_case(basename) {
+                let p = entry.path();
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn safe_fbx_external_texture(base_dir: &std::path::Path, raw: &str) -> Option<(String, Vec<u8>)> {
-    let trimmed = raw.trim().trim_matches('"');
+    let unquoted = raw.trim().trim_matches('"').trim_matches('\'');
+    let trimmed = unquoted.strip_prefix("file://").unwrap_or(unquoted);
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    let normalized = trimmed.replace('\\', "/");
+    let normalized = trimmed.replace('\\', "/").replace("%20", " ");
     let canon_base = base_dir.canonicalize().ok();
     let try_read = |candidate: std::path::PathBuf, label: &str| -> Option<(String, Vec<u8>)> {
         if !candidate.is_file() {
@@ -604,6 +1098,7 @@ fn safe_fbx_external_texture(base_dir: &std::path::Path, raw: &str) -> Option<(S
     // 1. Direct safe relative path under base_dir.
     let rel_path = std::path::Path::new(&normalized);
     let is_safe_rel = !rel_path.is_absolute()
+        && !(normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
         && rel_path.components().all(|c| {
             matches!(
                 c,
@@ -616,17 +1111,25 @@ fn safe_fbx_external_texture(base_dir: &std::path::Path, raw: &str) -> Option<(S
         }
     }
 
-    // 2. Fallback: look up just the basename in base_dir, *.fbm/, or textures/.
+    // 2. Fallback: look up just the basename (exact or case-insensitive) in base_dir,
+    //    common texture subdirectories, or sibling *.fbm/ folders.
     let basename = normalized.rsplit('/').next().filter(|s| !s.is_empty())?;
     if basename == "." || basename == ".." || basename.contains('/') {
         return None;
     }
-    if let Some(hit) = try_read(base_dir.join(basename), basename) {
-        return Some(hit);
-    }
-    for sub in ["textures", "Textures"] {
-        if let Some(hit) = try_read(base_dir.join(sub).join(basename), basename) {
+    if let Some(cand) = find_file_case_insensitive(base_dir, basename) {
+        if let Some(hit) = try_read(cand, basename) {
             return Some(hit);
+        }
+    }
+    for sub in ["textures", "Textures", "tex", "maps", "images", "Images"] {
+        let sub_dir = base_dir.join(sub);
+        if sub_dir.is_dir() {
+            if let Some(cand) = find_file_case_insensitive(&sub_dir, basename) {
+                if let Some(hit) = try_read(cand, basename) {
+                    return Some(hit);
+                }
+            }
         }
     }
     if let Ok(rd) = std::fs::read_dir(base_dir) {
@@ -637,8 +1140,10 @@ fn safe_fbx_external_texture(base_dir: &std::path::Path, raw: &str) -> Option<(S
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("fbm"))
             {
-                if let Some(hit) = try_read(p.join(basename), basename) {
-                    return Some(hit);
+                if let Some(cand) = find_file_case_insensitive(&p, basename) {
+                    if let Some(hit) = try_read(cand, basename) {
+                        return Some(hit);
+                    }
                 }
             }
         }
@@ -670,7 +1175,7 @@ fn resolve_fbx_texture_node(
     if node.name != "Texture" {
         return None;
     }
-    // 1. Embedded Video.Content.
+    // 1. Embedded Video.Content (raw bytes or base64-encoded PNG/JPEG/TGA/BMP/WEBP).
     let mut video_paths: Vec<String> = Vec::new();
     for v in children
         .get(&tex_id)
@@ -681,11 +1186,9 @@ fn resolve_fbx_texture_node(
         let vn = by_id[v];
         let v_rel = text(vn.child("RelativeFilename"));
         let v_file = text(vn.child("FileName"));
-        if let Some(Prop::Raw(bytes)) = vn.child("Content").and_then(|c| c.props.first()) {
-            if !bytes.is_empty() {
-                let label = if !v_rel.is_empty() { v_rel } else { v_file };
-                return Some((label, bytes.clone()));
-            }
+        if let Some(bytes) = vn.child("Content").and_then(extract_embedded_content) {
+            let label = if !v_rel.is_empty() { v_rel } else { v_file };
+            return Some((label, bytes));
         }
         if !v_rel.is_empty() {
             video_paths.push(v_rel);
@@ -693,6 +1196,12 @@ fn resolve_fbx_texture_node(
         if !v_file.is_empty() {
             video_paths.push(v_file);
         }
+    }
+    if let Some(bytes) = node.child("Content").and_then(extract_embedded_content) {
+        let t_rel = text(node.child("RelativeFilename"));
+        let t_file = text(node.child("FileName"));
+        let label = if !t_rel.is_empty() { t_rel } else { t_file };
+        return Some((label, bytes));
     }
     // 2. External relative/sibling/.fbm texture lookup when base_dir is provided.
     if let Some(dir) = base_dir {
@@ -820,6 +1329,7 @@ pub fn import_with_base_dir(
     let unit = global_props
         .get("UnitScaleFactor")
         .and_then(|v| v.first()?.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0);
     let up_axis = global_props
         .get("UpAxis")
@@ -842,21 +1352,42 @@ pub fn import_with_base_dir(
         * DMat4::from_scale(DVec3::splat(unit / 100.0));
 
     let mut by_id: HashMap<i64, &Node> = HashMap::new();
+    let mut name_to_id: HashMap<String, i64> = HashMap::new();
+    let mut next_synth_id: i64 = 1_000_000_000;
     for o in &objects.kids {
         if let Some(id) = o.props.first().and_then(|p| p.as_i64()) {
             by_id.insert(id, o);
+            if let Some(raw_name) = o.props.get(1).and_then(|p| p.as_str()) {
+                name_to_id
+                    .entry(String::from_utf8_lossy(raw_name).into_owned())
+                    .or_insert(id);
+            }
+        } else if let Some(raw_name) = o.props.first().and_then(|p| p.as_str()) {
+            let id = next_synth_id;
+            next_synth_id += 1;
+            by_id.insert(id, o);
+            name_to_id.insert(String::from_utf8_lossy(raw_name).into_owned(), id);
         }
     }
+    let resolve_conn_id = |p: Option<&Prop>| -> Option<i64> {
+        let prop = p?;
+        if let Some(id) = prop.as_i64() {
+            return Some(id);
+        }
+        let s = String::from_utf8_lossy(prop.as_str()?);
+        if s == "Model::Scene" || s == "Scene" || s.is_empty() {
+            return Some(0);
+        }
+        name_to_id.get(s.as_ref()).copied()
+    };
     // Object-object and object-property links: child → parent, parent → children, and OP property names.
     let mut parent: HashMap<i64, i64> = HashMap::new();
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut op_children: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
     if let Some(c) = find("Connections") {
-        for l in c.children("C") {
-            let (Some(a), Some(b)) = (
-                l.props.get(1).and_then(|p| p.as_i64()),
-                l.props.get(2).and_then(|p| p.as_i64()),
-            ) else {
+        for l in c.kids.iter().filter(|k| k.name == "C" || k.name == "Connect") {
+            let (Some(a), Some(b)) = (resolve_conn_id(l.props.get(1)), resolve_conn_id(l.props.get(2)))
+            else {
                 continue;
             };
             parent.entry(a).or_insert(b);
@@ -873,9 +1404,18 @@ pub fn import_with_base_dir(
     }
     let is = |id: i64, class: &str| by_id.get(&id).is_some_and(|n| n.name == class);
     let obj_name = |n: &Node| -> String {
-        let raw = n.props.get(1).and_then(|p| p.as_str()).unwrap_or_default();
+        let raw = if n.props.first().and_then(|p| p.as_i64()).is_some() {
+            n.props.get(1).and_then(|p| p.as_str()).unwrap_or_default()
+        } else {
+            n.props.first().and_then(|p| p.as_str()).unwrap_or_default()
+        };
         let s = raw.split(|b| *b == 0).next().unwrap_or_default();
-        String::from_utf8_lossy(s).into_owned()
+        let text = String::from_utf8_lossy(s);
+        if let Some((_, tail)) = text.split_once("::") {
+            tail.to_string()
+        } else {
+            text.into_owned()
+        }
     };
 
     // Precompute world transforms for all Model nodes so bone bind poses can
@@ -1095,7 +1635,8 @@ pub fn import_with_base_dir(
     }
 
     let mut out = Vec::new();
-    // Depth-first from the root (id 0) through Model nodes.
+    // Depth-first from the root (id 0) through Model nodes; if no Models are explicitly
+    // linked to 0, fall back to any top-level Model with no Model parent.
     let mut stack: Vec<(i64, Option<usize>, DMat4)> = children
         .get(&0)
         .map(|v| {
@@ -1106,6 +1647,20 @@ pub fn import_with_base_dir(
                 .collect()
         })
         .unwrap_or_default();
+    if stack.is_empty() {
+        let mut roots: Vec<i64> = by_id
+            .iter()
+            .filter(|&(&id, n)| {
+                n.name == "Model"
+                    && !parent.get(&id).is_some_and(|p| *p != 0 && is(*p, "Model"))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        roots.sort_unstable();
+        for id in roots.into_iter().rev() {
+            stack.push((id, None, DMat4::IDENTITY));
+        }
+    }
     let mut visited: HashSet<i64> = HashSet::new();
     while let Some((id, up, parent_m)) = stack.pop() {
         if !visited.insert(id) {
@@ -1132,6 +1687,17 @@ pub fn import_with_base_dir(
                 combined_geo.uvs.extend(g_part.uvs);
                 combined_mats.extend(mat_indices);
                 geo_chunks.push((*g_id, cp_indices));
+            }
+        }
+        // Legacy FBX 6.x ASCII embeds Vertices/PolygonVertexIndex directly inside Model.
+        if combined_geo.positions.is_empty() && node.child("Vertices").is_some() {
+            let (g_part, cp_indices, mat_indices) = geometry_with_control_points(node, xform);
+            if !g_part.positions.is_empty() {
+                combined_geo.positions.extend(g_part.positions);
+                combined_geo.normals.extend(g_part.normals);
+                combined_geo.uvs.extend(g_part.uvs);
+                combined_mats.extend(mat_indices);
+                geo_chunks.push((id, cp_indices));
             }
         }
 
@@ -1435,6 +2001,35 @@ pub fn import_with_base_dir(
         for k in kids.iter().rev().filter(|k| is(**k, "Model")) {
             if !visited.contains(k) {
                 stack.push((*k, Some(me), world));
+            }
+        }
+    }
+    // Fallback for geometry-only FBX files with no Model nodes connected.
+    if !out.iter().any(|n| n.mesh.as_ref().is_some_and(|g| !g.positions.is_empty())) {
+        let mut orphan_geos: Vec<i64> = by_id
+            .iter()
+            .filter(|(_, n)| n.name == "Geometry")
+            .map(|(&id, _)| id)
+            .collect();
+        orphan_geos.sort_unstable();
+        for g_id in orphan_geos {
+            let g_node = by_id[&g_id];
+            let (g_part, _, _) = geometry_with_control_points(g_node, to_roblox);
+            if !g_part.positions.is_empty() {
+                let name = obj_name(g_node);
+                out.push(ImportNode {
+                    name: if name.is_empty() { "Mesh".into() } else { name },
+                    parent: None,
+                    mesh: Some(g_part),
+                    color: None,
+                    texture: None,
+                    normal_texture: None,
+                    roughness_texture: None,
+                    metalness_texture: None,
+                    emissive_texture: None,
+                    is_bone: false,
+                    skin: None,
+                });
             }
         }
     }
@@ -1832,7 +2427,7 @@ mod tests {
         let mut model_bytes = Vec::new();
         write_node(
             "Model",
-            &[Prop::Int(1), Prop::Str(b"Empty Model".to_vec()), Prop::Str(b"Null".to_vec())],
+            &[Prop::Int(1), Prop::Str(b"Empty\x00\x01Model".to_vec()), Prop::Str(b"Null".to_vec())],
             &[],
             &mut model_bytes,
         );
@@ -2399,5 +2994,359 @@ mod tests {
         // Child inherits Lcl (100, 0, 0) ONLY -> Roblox (-1, 0, 0), NOT Geometric (0, 500, 0)
         let c0 = child_node.mesh.as_ref().unwrap().positions[0];
         assert!((c0 - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4, "child c0={c0}");
+    }
+
+    #[test]
+    fn fbx_64bit_v7500_header_parses_cleanly() {
+        fn write_64(node: &TestNode, out: &mut Vec<u8>) {
+            let start = out.len();
+            out.extend_from_slice(&[0; 24]);
+            out.push(node.name.len() as u8);
+            out.extend_from_slice(node.name.as_bytes());
+            let props_at = out.len();
+            for p in &node.props {
+                match p {
+                    Prop::Int(i) => {
+                        out.push(b'L');
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    Prop::Float(f) => {
+                        out.push(b'D');
+                        out.extend_from_slice(&f.to_le_bytes());
+                    }
+                    Prop::Str(s) => {
+                        out.push(b'S');
+                        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        out.extend_from_slice(s);
+                    }
+                    Prop::Floats(v) => {
+                        out.push(b'd');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 8) as u32).to_le_bytes());
+                        for f in v {
+                            out.extend_from_slice(&f.to_le_bytes());
+                        }
+                    }
+                    Prop::Ints(v) => {
+                        out.push(b'i');
+                        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out.extend_from_slice(&((v.len() * 4) as u32).to_le_bytes());
+                        for i in v {
+                            out.extend_from_slice(&(*i as i32).to_le_bytes());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let prop_len = (out.len() - props_at) as u64;
+            for k in &node.kids {
+                write_64(k, out);
+            }
+            if !node.kids.is_empty() {
+                out.extend_from_slice(&[0; 25]);
+            }
+            let end = out.len() as u64;
+            out[start..start + 8].copy_from_slice(&end.to_le_bytes());
+            out[start + 8..start + 16].copy_from_slice(&(node.props.len() as u64).to_le_bytes());
+            out[start + 16..start + 24].copy_from_slice(&prop_len.to_le_bytes());
+        }
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let top = [
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("Tri64", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("Tri64Model", "Model"), s("Mesh")], vec![]),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                ],
+            ),
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&[0x1a, 0x00]);
+        bytes.extend_from_slice(&7500u32.to_le_bytes());
+        for t in &top {
+            write_64(t, &mut bytes);
+        }
+        bytes.extend_from_slice(&[0; 25]);
+        let (ver, _) = parse(&bytes).expect("parse v7500 64-bit binary FBX");
+        assert_eq!(ver, 7500);
+        let nodes = import(&bytes).expect("import v7500 FBX");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "Tri64Model");
+        assert_eq!(nodes[0].mesh.as_ref().unwrap().positions.len(), 3);
+    }
+
+    #[test]
+    fn ascii_fbx_parses_geometry_uvs_normals_and_base64_texture() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let ascii = format!(
+            "\u{feff}; FBX 7.4.0 project file
+FBXHeaderExtension: {{
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}}
+GlobalSettings: {{
+    Properties70: {{
+        P: \"UnitScaleFactor\", \"double\", \"Number\", \"\", 1
+    }}
+}}
+Objects: {{
+    Geometry: 10, \"Geometry::AsciiQuad\", \"Mesh\" {{
+        Vertices: *12 {{
+            a: 0,0,0,100,0,0,100,100,0,0,100,0
+        }}
+        PolygonVertexIndex: *4 {{
+            a: 0,1,2,-4
+        }}
+        LayerElementNormal: 0 {{
+            MappingInformationType: \"ByControlPoint\"
+            ReferenceInformationType: \"Direct\"
+            Normals: *12 {{
+                a: 0,0,1,0,0,1,0,0,1,0,0,1
+            }}
+        }}
+        LayerElementUV: 0 {{
+            MappingInformationType: \"ByPolygonVertex\"
+            ReferenceInformationType: \"IndexToDirect\"
+            UV: *8 {{
+                a: 0,0,1,0,1,1,0,1
+            }}
+            UVIndex: *4 {{
+                a: 0,1,2,3
+            }}
+        }}
+    }}
+    Model: 20, \"Model::AsciiMesh\", \"Mesh\" {{
+        Properties70: {{
+            P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\", 0, 0, 0
+        }}
+    }}
+    Material: 30, \"Material::AsciiMat\", \"\" {{
+        Properties70: {{
+            P: \"DiffuseColor\", \"Color\", \"\", \"A\", 0.5, 0.6, 0.7
+        }}
+    }}
+    Texture: 40, \"Texture::DiffTex\", \"\" {{
+        RelativeFilename: \"albedo.png\"
+    }}
+    Video: 50, \"Video::DiffVid\", \"Clip\" {{
+        RelativeFilename: \"albedo.png\"
+        Content: \"{png_b64}\"
+    }}
+}}
+Connections: {{
+    C: \"OO\", 10, 20
+    C: \"OO\", 20, 0
+    C: \"OO\", 30, 20
+    C: \"OP\", 40, 30, \"DiffuseColor\"
+    C: \"OO\", 50, 40
+}}
+"
+        );
+        assert!(is_fbx(ascii.as_bytes()));
+        let nodes = import(ascii.as_bytes()).expect("import ASCII FBX");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "AsciiMesh");
+        let g = nodes[0].mesh.as_ref().unwrap();
+        assert_eq!(g.positions.len(), 6, "quad triangulates to 2 triangles");
+        assert!(g.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4));
+        assert_eq!(g.uvs[1], Vec2::new(1.0, 1.0));
+        let (tex_name, tex_bytes) = nodes[0].texture.as_ref().expect("decoded base64 texture");
+        assert_eq!(tex_name, "albedo.png");
+        assert!(tex_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn fbx_malformed_missing_normals_ngon_nan_and_corrupt_submesh_survives() {
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let fbx = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("NgonGeo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn(
+                                "Vertices",
+                                vec![Prop::Floats(vec![
+                                    0.0, 0.0, 0.0,
+                                    100.0, 0.0, 0.0,
+                                    150.0, 100.0, 0.0,
+                                    50.0, 150.0, f64::NAN,
+                                    -50.0, 100.0, f64::INFINITY,
+                                ])],
+                                vec![],
+                            ),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, 2, 3, -5])], vec![]),
+                            tn(
+                                "LayerElementUV",
+                                vec![Prop::Int(0)],
+                                vec![
+                                    tn("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
+                                    tn("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                                    tn("UV", vec![Prop::Floats(vec![0.0, 0.0, 1.0, 1.0])], vec![]),
+                                    tn("UVIndex", vec![Prop::Ints(vec![0, 999, -1, 1, 5000])], vec![]),
+                                ],
+                            ),
+                        ],
+                    ),
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(11), cn("CorruptGeo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, -1])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("GoodNgon", "Model"), s("Mesh")], vec![]),
+                    tn("Model", vec![Prop::Int(21), cn("CorruptSub", "Model"), s("Mesh")], vec![]),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(11), Prop::Int(21)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(21), Prop::Int(0)], vec![]),
+                ],
+            ),
+        ]);
+        let nodes = import(&fbx).expect("import hardened n-gon FBX");
+        let good = nodes.iter().find(|n| n.name == "GoodNgon").unwrap();
+        let g = good.mesh.as_ref().unwrap();
+        assert_eq!(g.positions.len(), 9, "pentagon triangulates to 3 triangles (9 corners)");
+        assert!(g.positions.iter().all(|p| p.is_finite()), "NaN/Inf coordinates must be sanitized");
+        assert!(
+            g.normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4),
+            "missing normals must be auto-computed as unit vectors"
+        );
+        assert!(g.uvs.iter().all(|uv| uv.is_finite()));
+        let corrupt = nodes.iter().find(|n| n.name == "CorruptSub").unwrap();
+        assert!(corrupt.mesh.is_none(), "corrupt sub-mesh must be skipped cleanly");
+    }
+
+    #[test]
+    fn fbx_external_windows_path_and_raw_base64_texture() {
+        let dir = std::env::temp_dir().join(format!("rustudio_fbx_tex_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Textures")).unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_DATA".to_vec();
+        std::fs::write(dir.join("Textures/Wood_Albedo.png"), &png_bytes).unwrap();
+
+        let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+        let cn = |name: &str, class: &str| {
+            Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+        };
+        let fbx = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("Geo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("Mesh", "Model"), s("Mesh")], vec![]),
+                    tn("Material", vec![Prop::Int(30), cn("Mat", "Material"), s("")], vec![]),
+                    tn(
+                        "Texture",
+                        vec![Prop::Int(40), cn("Tex", "Texture"), s("")],
+                        vec![tn("FileName", vec![s(r"C:\Users\Artist\Desktop\wood_albedo.PNG")], vec![])],
+                    ),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(30), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OP"), Prop::Int(40), Prop::Int(30), s("DiffuseColor")], vec![]),
+                ],
+            ),
+        ]);
+        let nodes = import_with_base_dir(&fbx, Some(&dir)).expect("import FBX with Windows external path");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            nodes[0].texture.as_ref().map(|(_, b)| b.as_slice()),
+            Some(png_bytes.as_slice())
+        );
+
+        // Also verify base64-encoded PNG stored inside binary Video.Content Prop::Raw.
+        let png_b64 = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".to_vec();
+        let fbx_b64 = pack_test_fbx(&[
+            tn(
+                "Objects",
+                vec![],
+                vec![
+                    tn(
+                        "Geometry",
+                        vec![Prop::Int(10), cn("Geo", "Geometry"), s("Mesh")],
+                        vec![
+                            tn("Vertices", vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])], vec![]),
+                            tn("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                        ],
+                    ),
+                    tn("Model", vec![Prop::Int(20), cn("Mesh", "Model"), s("Mesh")], vec![]),
+                    tn("Material", vec![Prop::Int(30), cn("Mat", "Material"), s("")], vec![]),
+                    tn("Texture", vec![Prop::Int(40), cn("Tex", "Texture"), s("")], vec![]),
+                    tn(
+                        "Video",
+                        vec![Prop::Int(50), cn("Vid", "Video"), s("Clip")],
+                        vec![
+                            tn("RelativeFilename", vec![s("embedded.png")], vec![]),
+                            tn("Content", vec![Prop::Raw(png_b64)], vec![]),
+                        ],
+                    ),
+                ],
+            ),
+            tn(
+                "Connections",
+                vec![],
+                vec![
+                    tn("C", vec![s("OO"), Prop::Int(20), Prop::Int(0)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(10), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(30), Prop::Int(20)], vec![]),
+                    tn("C", vec![s("OP"), Prop::Int(40), Prop::Int(30), s("DiffuseColor")], vec![]),
+                    tn("C", vec![s("OO"), Prop::Int(50), Prop::Int(40)], vec![]),
+                ],
+            ),
+        ]);
+        let nodes_b64 = import(&fbx_b64).expect("import FBX with base64-in-Raw Video.Content");
+        let (_, decoded) = nodes_b64[0].texture.as_ref().expect("decoded raw base64 PNG");
+        assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

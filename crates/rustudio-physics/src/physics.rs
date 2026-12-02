@@ -221,11 +221,10 @@ fn head_mesh_mass(d: &Document, r: Ref, class: &str, s: Vec3, rho: f32) -> Optio
     if !has_humanoid {
         return None;
     }
-    let id = match d.prop(r, "MeshId") {
-        Some(Variant::ContentId(c)) => c.as_str().to_string(),
-        Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-        _ => return None,
-    };
+    let id = mesh_id_prop(d, r);
+    if id.is_empty() {
+        return None;
+    }
     let fid = enum_u32(d.prop(r, "CollisionFidelity")).unwrap_or(crate::collision::FIDELITY_DEFAULT);
     thread_local! {
         static CACHE: std::cell::RefCell<HashMap<(String, [u32; 3], u32), (f32, Vec3, Vec3)>> = Default::default();
@@ -323,6 +322,22 @@ struct Sig {
     massless: bool,
 }
 
+/// Resolves a MeshPart's mesh asset URI from `MeshId` or its newer `MeshContent` twin.
+fn mesh_id_prop(doc: &Document, r: Ref) -> String {
+    for key in ["MeshId", "MeshContent"] {
+        let s = match doc.prop(r, key) {
+            Some(Variant::ContentId(c)) => c.as_str().trim().to_string(),
+            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").trim().to_string(),
+            Some(Variant::String(s)) => s.trim().to_string(),
+            _ => String::new(),
+        };
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    String::new()
+}
+
 fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let class = doc.class_of(r)?;
     let xf = xform_of(doc, r)?;
@@ -346,12 +361,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let mut pieces = 0;
     let mut piece_scale = Vec3::ONE;
     let (mesh, fidelity) = if class == "MeshPart" {
-        let id = match doc.prop(r, "MeshId") {
-            Some(Variant::ContentId(c)) => c.as_str().to_string(),
-            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-            Some(Variant::String(s)) => s,
-            _ => String::new(),
-        };
+        let id = mesh_id_prop(doc, r);
         let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
             .unwrap_or(crate::collision::FIDELITY_DEFAULT);
         // A moving MeshPart collides as Studio's physics does: with the
@@ -463,6 +473,39 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
 
 fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
+
+    if sig.fidelity == col::FIDELITY_HULL {
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+                .or_else(|| col::hull_shape(id, sig.size))
+                .map(|s| (s, false)),
+            Lookup::Pending => col::hull_shape(id, sig.size).map(|s| (s, true)),
+            Lookup::Unavailable => {
+                if col::is_missing(id, col::FIDELITY_HULL) {
+                    None
+                } else {
+                    col::hull_shape(id, sig.size).map(|s| (s, false))
+                }
+            }
+        };
+    }
+
+    // Anchored PreciseConvexDecomposition uses the exact sanitized triangle mesh
+    // so hollow rooms, arches, tunnels, caves, and imported high-poly static meshes
+    // are walkable with zero invisible walls and no background VHACD stall.
+    if sig.fidelity == col::FIDELITY_PRECISE && sig.anchored {
+        if let Some(tri) = col::trimesh(id, sig.size) {
+            return Some((tri, false));
+        }
+        // Trigger a missing-state check if mesh bytes haven't arrived yet; otherwise
+        // fall back to convex hull when all triangles were degenerate.
+        let _ = col::hulls(id, col::FIDELITY_HULL);
+        if col::is_missing(id, col::FIDELITY_HULL) {
+            return None;
+        }
+        return col::hull_shape(id, sig.size).map(|s| (s, false));
+    }
+
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
     let found = if rbx_dom_weak::deterministic() {
@@ -470,16 +513,32 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     } else {
         col::hulls(id, sig.fidelity)
     };
+    let fallback_shape = || {
+        if sig.anchored {
+            col::trimesh(id, sig.size).or_else(|| col::hull_shape(id, sig.size))
+        } else {
+            col::hull_shape(id, sig.size)
+        }
+    };
     match found {
-        Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
-        Lookup::Unavailable => None,
+        Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+            .or_else(fallback_shape)
+            .map(|s| (s, false)),
+        Lookup::Unavailable => {
+            if col::is_missing(id, sig.fidelity) {
+                None
+            } else {
+                fallback_shape().map(|s| (s, false))
+            }
+        }
         Lookup::Pending => {
             let interim = if sig.anchored {
-                col::trimesh(id, sig.size)
+                col::trimesh(id, sig.size).or_else(|| col::hull_shape(id, sig.size))
             } else {
                 match col::hulls(id, col::FIDELITY_HULL) {
-                    Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size),
-                    _ => None,
+                    Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size)
+                        .or_else(|| col::hull_shape(id, sig.size)),
+                    _ => col::hull_shape(id, sig.size),
                 }
             };
             interim.map(|s| (s, true))
@@ -574,7 +633,23 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
             [1.0, 1.0, -1.0],
         ]))
         .unwrap_or_else(|| rp::ColliderBuilder::cuboid(h.x, h.y, h.z)),
-        _ => rp::ColliderBuilder::cuboid(h.x, h.y, h.z),
+        _ => {
+            if let Some(id) = sig.mesh.as_deref() {
+                if sig.fidelity != crate::collision::FIDELITY_BOX {
+                    let check_fid = if sig.fidelity == crate::collision::FIDELITY_PRECISE && sig.anchored {
+                        crate::collision::FIDELITY_HULL
+                    } else {
+                        sig.fidelity
+                    };
+                    if crate::collision::is_missing(id, check_fid)
+                        || matches!(crate::collision::hulls(id, check_fid), crate::collision::Lookup::Pending)
+                    {
+                        pending = true;
+                    }
+                }
+            }
+            rp::ColliderBuilder::cuboid(h.x, h.y, h.z)
+        }
     };
     // An off-centre union (GeometryService keeps the main part's CFrame):
     // its shape (mesh or Box fidelity) sits where its geometry is.
@@ -1865,7 +1940,12 @@ impl Physics {
                 let (xf, sig) = &info[r];
                 let (b, offset, pending) = collider(sig);
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
-                    self.mesh_pending.insert(*r, (m, sig.fidelity));
+                    let poll_fid = if sig.fidelity == crate::collision::FIDELITY_PRECISE && sig.anchored {
+                        crate::collision::FIDELITY_HULL
+                    } else {
+                        sig.fidelity
+                    };
+                    self.mesh_pending.insert(*r, (m, poll_fid));
                 }
                 let b = b.collision_groups(self.part_groups(doc, *r));
                 // Where the client has it (follow_client): only the
@@ -2258,10 +2338,9 @@ impl Physics {
                 .mesh_pending
                 .iter()
                 .filter(|(_, (id, fid))| {
-                    !matches!(
-                        crate::collision::hulls(id, *fid),
-                        crate::collision::Lookup::Pending
-                    )
+                    let lk = crate::collision::hulls(id, *fid);
+                    !matches!(lk, crate::collision::Lookup::Pending)
+                        && !crate::collision::is_missing(id, *fid)
                 })
                 .map(|(r, _)| *r)
                 .collect();
@@ -2281,6 +2360,7 @@ impl Physics {
                     | "Size"
                     | "Shape"
                     | "MeshId"
+                    | "MeshContent"
                     | "CollisionFidelity"
                     | "SolidMeshHolder"
                     | "MeshData2"
@@ -6390,6 +6470,180 @@ mod tests {
         run(&mut physics, &mut doc, 240);
         let boxed_y = pos_of(&doc, ball).y;
         assert!((boxed_y - 9.01).abs() < 0.2, "changed fidelity must rebuild: {boxed_y}");
+    }
+
+    /// Builds a hollow rectangular arch OBJ: two pillars (x in [0,1] and [3,4], y in [0,3])
+    /// topped by a lintel (x in [0,4], y in [2,3]), z in [0,1]. The opening x in (1,3), y in (0,2)
+    /// is completely hollow.
+    fn hollow_arch_obj() -> String {
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        let mut add_box = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let v = [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ];
+            for p in v {
+                obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
+            }
+            let faces = [
+                [0, 2, 1], [0, 3, 2], // -z
+                [4, 5, 6], [4, 6, 7], // +z
+                [0, 1, 5], [0, 5, 4], // -y
+                [3, 7, 6], [3, 6, 2], // +y
+                [0, 4, 7], [0, 7, 3], // -x
+                [1, 2, 6], [1, 6, 5], // +x
+            ];
+            for f in faces {
+                obj += &format!("f {} {} {}\n", vi + f[0], vi + f[1], vi + f[2]);
+            }
+            vi += 8;
+        };
+        add_box(0.0, 0.0, 0.0, 1.0, 2.0, 1.0); // left pillar
+        add_box(3.0, 0.0, 0.0, 4.0, 2.0, 1.0); // right pillar
+        add_box(0.0, 2.0, 0.0, 4.0, 3.0, 1.0); // lintel
+        obj
+    }
+
+    #[test]
+    fn imported_meshpart_all_four_fidelities_and_hollow_arch() {
+        use rapier3d::prelude as rp;
+        use rbx_dom_weak::types::{Content, ContentId, Enum};
+
+        let id = "rbxtemp://rustudio/import/gltf/test_arch_01.obj";
+        rustudio_core::assets::register_generated(id, hollow_arch_obj().into_bytes());
+        std::env::set_var(
+            "RUSTUDIO_CACHE_DIR",
+            std::env::temp_dir().join("rustudio-physics-arch-test"),
+        );
+
+        let size = Vec3::new(12.0, 9.0, 3.0);
+        let pose = rp::Pose::IDENTITY;
+        // Ray straight through the center of the hollow archway (local x=0, y=-1.5) along +Z.
+        let ray_opening = rp::Ray::new(rp::Vector::new(0.0, -1.5, -5.0), rp::Vector::Z);
+        // Ray straight into the solid left pillar (local x=-4.5, y=-1.5) along +Z.
+        let ray_pillar = rp::Ray::new(rp::Vector::new(-4.5, -1.5, -5.0), rp::Vector::Z);
+        // Ray straight into the solid top lintel (local x=0, y=3.0) along +Z.
+        let ray_lintel = rp::Ray::new(rp::Vector::new(0.0, 3.0, -5.0), rp::Vector::Z);
+
+        // 1. Box (2): mesh_shape returns None so collider() builds an exact oriented cuboid.
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mp_box = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_BOX)),
+        );
+        let (_, sig_box) = part_sig(&doc, mp_box).unwrap();
+        assert_eq!(sig_box.fidelity, crate::collision::FIDELITY_BOX);
+        assert!(mesh_shape(&sig_box).is_none());
+        let (cb_box, _, _) = collider(&sig_box);
+        let sh_box = cb_box.build();
+        assert!(sh_box.shape().cast_ray(&pose, &ray_opening, 20.0, true).is_some(), "Box covers opening");
+
+        // 2. Hull (1): convex hull spans across the arch opening and hits both opening and pillar.
+        let mp_hull = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshContent", Variant::Content(Content::from_uri(id)))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_HULL)),
+        );
+        let (_, sig_hull) = part_sig(&doc, mp_hull).unwrap();
+        assert_eq!(sig_hull.mesh.as_deref(), Some(id), "MeshContent must resolve MeshPart mesh id");
+        let (sh_hull, pending_hull) = mesh_shape(&sig_hull).expect("Hull must build shape");
+        assert!(!pending_hull);
+        assert!(sh_hull.cast_ray(&pose, &ray_opening, 20.0, true).is_some(), "Hull bridges opening");
+        assert!(sh_hull.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(), "Hull hits pillar");
+
+        // 3. PreciseConvexDecomposition (3) anchored: exact trimesh leaves opening 100% passable.
+        let mp_precise = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let (_, sig_precise) = part_sig(&doc, mp_precise).unwrap();
+        let (sh_precise, pending_precise) = mesh_shape(&sig_precise).expect("Precise anchored must build shape");
+        assert!(!pending_precise, "Anchored PreciseConvexDecomposition should not stall pending");
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_opening, 20.0, true).is_none(),
+            "Precise anchored arch opening must NOT have an invisible wall"
+        );
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(),
+            "Precise anchored arch pillar must collide"
+        );
+        assert!(
+            sh_precise.cast_ray(&pose, &ray_lintel, 20.0, true).is_some(),
+            "Precise anchored arch lintel must collide"
+        );
+
+        // 4. Default (0) dynamic: convex decomposition preserves opening without panicking.
+        let _ = crate::collision::wait_ready(
+            id,
+            crate::collision::FIDELITY_DEFAULT,
+            std::time::Duration::from_secs(60),
+        );
+        let mp_default = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_DEFAULT)),
+        );
+        let (_, sig_default) = part_sig(&doc, mp_default).unwrap();
+        let (sh_default, _) = mesh_shape(&sig_default).expect("Default dynamic must build shape");
+        assert!(
+            sh_default.cast_ray(&pose, &ray_opening, 20.0, true).is_none(),
+            "Default decomposition arch opening must NOT be blocked"
+        );
+        assert!(
+            sh_default.cast_ray(&pose, &ray_pillar, 20.0, true).is_some(),
+            "Default decomposition arch pillar must collide"
+        );
+    }
+
+    #[test]
+    fn dynamic_thin_and_degenerate_imported_mesh_does_not_panic() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+
+        // Flat thin quad in XY plane (z = 0) with a degenerate zero-area triangle mixed in.
+        let flat_obj = "v -1.0 -1.0 0.0
+v 1.0 -1.0 0.0
+v 1.0 1.0 0.0
+v -1.0 1.0 0.0
+f 1 2 3
+f 1 3 4
+f 1 1 2
+";
+        let id = "rbxtemp://rustudio/import/obj/thin_panel_test.obj";
+        rustudio_core::assets::register_generated(id, flat_obj.as_bytes().to_vec());
+        let _ = crate::collision::wait_ready(
+            id,
+            crate::collision::FIDELITY_PRECISE,
+            std::time::Duration::from_secs(60),
+        );
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("Anchored", false)
+                .with_property("Size", Vector3::new(6.0, 4.0, 0.05))
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("CollisionFidelity", Enum::from_u32(crate::collision::FIDELITY_PRECISE)),
+        );
+        let (_, sig) = part_sig(&doc, mp).unwrap();
+        let (shape, _) = mesh_shape(&sig).expect("Dynamic thin flat mesh must still build a valid collider");
+        assert!(shape.contains_local_point(rapier3d::prelude::Vector::ZERO));
     }
 
     /// A free 2×2×2 part (mass 0.7 × 8 = 5.6) high above the baseplate.

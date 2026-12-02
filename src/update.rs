@@ -675,17 +675,24 @@ fn agent() -> ureq::Agent {
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = rustudio_account::http::retry_idempotent(
+    let (status, bytes) = rustudio_account::http::retry_idempotent(
         None,
-        |_| agent().get(url).call(),
-        |r| Some(r.status().as_u16()),
+        |_| {
+            let mut resp = agent().get(url).call()?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Ok((status, Vec::new()));
+            }
+            let bytes = resp.body_mut().with_config().limit(1 << 30).read_to_vec()?;
+            Ok((status, bytes))
+        },
+        |(status, _)| Some(*status),
     )
     .map_err(|e| format!("{url}: {e}"))?;
-    let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("{url}: HTTP {status}"));
     }
-    resp.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("{url}: {e}"))
+    Ok(bytes)
 }
 
 /// Resumable download with up to 5 attempts, exponential backoff, and HTTP
@@ -715,7 +722,7 @@ fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
                 if !retryable || attempt == MAX_ATTEMPTS {
                     return Err(last_err);
                 }
-                std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
+                std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
                 continue;
             }
         };
@@ -729,7 +736,7 @@ fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
         }
         if rustudio_account::http::is_transient_status(status) && attempt < MAX_ATTEMPTS {
             last_err = format!("{url}: HTTP {status}");
-            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
+            std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
             continue;
         }
         if status != 200 && status != 206 {
@@ -785,7 +792,7 @@ fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
                 last_err
             });
         }
-        std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
+        std::thread::sleep(rustudio_account::http::retry_backoff(attempt - 1));
     }
     Err(last_err)
 }
@@ -1111,5 +1118,90 @@ mod tests {
         assert!(v("v0.3.2") <= v("v0.3.2"));
         // This build's own version parses, whatever its suffix.
         assert!(version_of(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn download_resumes_mid_stream_disconnect_with_range_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let split = payload.len() / 2;
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/app.apk", listener.local_addr().unwrap());
+
+        let server = std::thread::spawn(move || {
+            // Attempt 1: advertise full Content-Length, send first half, then drop socket.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&payload_srv[..split]);
+                drop(stream);
+            }
+            // Attempt 2: expect Range: bytes=<split>- and return 206 Partial Content.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+                let expected_range = format!("range: bytes={split}-");
+                assert!(
+                    req_text.contains(&expected_range),
+                    "expected `{expected_range}` in request: {req_text}"
+                );
+                let rem = &payload_srv[split..];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                    rem.len(),
+                    split,
+                    payload_srv.len() - 1,
+                    payload_srv.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(rem);
+            }
+        });
+
+        let progress = Progress::default();
+        let got = download(&url, &progress).unwrap();
+        server.join().unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(
+            progress.done.load(std::sync::atomic::Ordering::Relaxed),
+            payload.len() as u64
+        );
+    }
+
+    #[test]
+    fn download_fails_immediately_on_404_without_retry() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/missing.apk", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let progress = Progress::default();
+        let err = download(&url, &progress).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("404"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

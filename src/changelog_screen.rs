@@ -408,26 +408,30 @@ fn http_agent() -> ureq::Agent {
 
 fn fetch_release_for_version(current_version: &str) -> Option<ChangelogRelease> {
     let url = std::env::var("RUSTUDIO_CHANGELOG_URL").unwrap_or_else(|_| RELEASES_FEED.into());
-    let mut resp = rustudio_account::http::retry_idempotent(
+    let (status, bytes) = rustudio_account::http::retry_idempotent(
         None,
         |_| {
-            http_agent()
+            let mut resp = http_agent()
                 .get(&url)
                 .header("Accept", "application/vnd.github+json")
-                .call()
+                .call()?;
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Ok((status, Vec::new()));
+            }
+            let bytes = resp
+                .body_mut()
+                .with_config()
+                .limit(4 * 1024 * 1024)
+                .read_to_vec()?;
+            Ok((status, bytes))
         },
-        |r| Some(r.status().as_u16()),
+        |(status, _)| Some(*status),
     )
     .ok()?;
-    if !(200..300).contains(&resp.status().as_u16()) {
+    if !(200..300).contains(&status) {
         return None;
     }
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(4 * 1024 * 1024)
-        .read_to_vec()
-        .ok()?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     find_matching_release(&json, current_version)
 }

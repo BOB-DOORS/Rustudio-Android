@@ -25,6 +25,8 @@ pub struct ExportPart {
     pub color: [f32; 3],
     /// Opacity in `0.0..=1.0`.
     pub alpha: f32,
+    /// Optional resolved diffuse/albedo texture bytes (PNG/JPEG/WebP/etc.).
+    pub diffuse_texture: Option<Vec<u8>>,
 }
 
 /// One bone in a glTF `skins` hierarchy.
@@ -109,19 +111,174 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+fn collect_root_filter(doc: &Document, roots: &[Ref]) -> HashSet<Ref> {
+    let mut filter: HashSet<Ref> = HashSet::new();
+    for &r in roots {
+        filter.insert(r);
+        for d in doc.dom.descendants_of(r) {
+            filter.insert(d.referent());
+        }
+    }
+    filter
+}
+
+/// Returns true if `roots` (or their descendants) contain at least one
+/// exportable 3D world part in `scene`.
+pub fn selection_has_parts(doc: &Document, scene: &Scene, roots: &[Ref]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let filter = collect_root_filter(doc, roots);
+    scene.parts.iter().any(|sp| sp.layer.is_none() && filter.contains(&sp.r))
+}
+
+fn dom_content_uri(doc: &Document, r: Ref, prop: &str) -> Option<String> {
+    use rbx_dom_weak::types::Variant;
+    match doc.prop(r, prop)? {
+        Variant::ContentId(c) => {
+            let s = c.as_str().trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        Variant::Content(c) => {
+            let s = c.as_uri()?.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        Variant::String(s) => {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn load_cached_texture(id: &str, doc_dir: Option<&Path>, depth: u8) -> Option<Vec<u8>> {
+    let id = id.trim();
+    if id.is_empty() || depth > 2 {
+        return None;
+    }
+    let bytes: Vec<u8> = rustudio_core::assets::generated(id)
+        .map(|b| b.to_vec())
+        .or_else(|| match rustudio_core::assets::asset_ref(id) {
+            Some(a) => rustudio_core::assets::local_asset_path(a.id)
+                .and_then(|p| std::fs::read(p).ok())
+                .or_else(|| std::fs::read(rustudio_core::assets::cache_path(a)).ok()),
+            None => rustudio_core::assets::resolve(id, doc_dir)
+                .and_then(|p| std::fs::read(p).ok())
+                .or_else(|| {
+                    let p = Path::new(id);
+                    if p.is_file() {
+                        std::fs::read(p).ok()
+                    } else if let Some(dir) = doc_dir {
+                        let rel = dir.join(p);
+                        rel.is_file().then(|| std::fs::read(rel).ok()).flatten()
+                    } else {
+                        None
+                    }
+                }),
+        })?;
+    if rustudio_core::assets::is_roblox_asset_bytes(&bytes) {
+        if let Some(inner) = rustudio_core::assets::unwrap_decal_uri(&bytes) {
+            if inner != id {
+                return load_cached_texture(&inner, doc_dir, depth + 1);
+            }
+        }
+        return None;
+    }
+    Some(bytes)
+}
+
+fn resolve_part_diffuse_texture(
+    doc: &Document,
+    sp: &rustudio_render::scene::ScenePart,
+    doc_dir: Option<&Path>,
+) -> Option<Vec<u8>> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |uri: String| {
+        if !uri.is_empty() && !candidates.iter().any(|c| c == &uri) {
+            candidates.push(uri);
+        }
+    };
+
+    // 1. Scene-resolved texture (MeshPart.TextureID, SurfaceAppearance.ColorMap, SpecialMesh.TextureId).
+    if let Some(tid) = &sp.texture_id {
+        push_unique(tid.clone());
+    }
+
+    // 2. Direct DOM inspection: SurfaceAppearance.ColorMap, MeshPart.TextureID, SpecialMesh/FileMesh.TextureId.
+    if let Some(inst) = doc.dom.get_by_ref(sp.r) {
+        for &child in inst.children() {
+            if doc.dom.get_by_ref(child).is_some_and(|c| c.class.as_str() == "SurfaceAppearance") {
+                if let Some(u) = dom_content_uri(doc, child, "ColorMap")
+                    .or_else(|| dom_content_uri(doc, child, "ColorMapContent"))
+                {
+                    push_unique(u);
+                }
+            }
+        }
+        if let Some(u) = dom_content_uri(doc, sp.r, "TextureID")
+            .or_else(|| dom_content_uri(doc, sp.r, "TextureContent"))
+        {
+            push_unique(u);
+        }
+        for &child in inst.children() {
+            if doc.dom.get_by_ref(child).is_some_and(|c| matches!(c.class.as_str(), "SpecialMesh" | "FileMesh")) {
+                if let Some(u) = dom_content_uri(doc, child, "TextureId")
+                    .or_else(|| dom_content_uri(doc, child, "TextureContent"))
+                {
+                    push_unique(u);
+                }
+            }
+        }
+    }
+
+    // 3. Decal / Texture children (prefer authored decals over generated base_surface layers).
+    for d in sp.decals.iter().filter(|d| !d.base_surface) {
+        push_unique(d.id.clone());
+    }
+    if let Some(inst) = doc.dom.get_by_ref(sp.r) {
+        for &child in inst.children() {
+            if doc.dom.get_by_ref(child).is_some_and(|c| matches!(c.class.as_str(), "Decal" | "Texture")) {
+                if let Some(u) = dom_content_uri(doc, child, "Texture")
+                    .or_else(|| dom_content_uri(doc, child, "TextureContent"))
+                {
+                    push_unique(u);
+                }
+            }
+        }
+    }
+    for d in sp.decals.iter().filter(|d| d.base_surface) {
+        push_unique(d.id.clone());
+    }
+
+    for uri in candidates {
+        if let Some(bytes) = load_cached_texture(&uri, doc_dir, 0) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Validates and converts raw texture bytes (PNG, JPEG, WebP, BMP, TGA) into valid PNG bytes.
+fn normalize_texture_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let img = image::load_from_memory(bytes).ok()?;
+    const PNG_SIG: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.starts_with(PNG_SIG) {
+        return Some(bytes.to_vec());
+    }
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .ok()?;
+    Some(png_bytes)
+}
+
 /// Collects world-transformed geometry for all `BasePart`s under `roots`
 /// (including `roots` themselves and their descendants), or every 3D world
 /// part in `scene` when `roots` is empty.
 pub fn collect_parts(doc: &Document, scene: &Scene, roots: &[Ref]) -> Vec<ExportPart> {
-    let mut filter: HashSet<Ref> = HashSet::new();
-    if !roots.is_empty() {
-        for &r in roots {
-            filter.insert(r);
-            for d in doc.dom.descendants_of(r) {
-                filter.insert(d.referent());
-            }
-        }
-    }
+    let filter = collect_root_filter(doc, roots);
     let doc_dir = doc.path.as_deref().and_then(Path::parent);
     let mut out = Vec::new();
     for sp in &scene.parts {
@@ -150,6 +307,7 @@ pub fn collect_parts(doc: &Document, scene: &Scene, roots: &[Ref]) -> Vec<Export
         if positions.is_empty() {
             continue;
         }
+        let diffuse_texture = resolve_part_diffuse_texture(doc, sp, doc_dir);
         out.push(ExportPart {
             name,
             positions,
@@ -157,6 +315,7 @@ pub fn collect_parts(doc: &Document, scene: &Scene, roots: &[Ref]) -> Vec<Export
             uvs,
             color: sp.draw.color,
             alpha: sp.draw.alpha.clamp(0.0, 1.0),
+            diffuse_texture,
         });
     }
     out
@@ -404,24 +563,38 @@ fn safe_obj_name(s: &str, idx: usize) -> String {
     }
 }
 
-/// Writes Wavefront `.obj` and a sibling `.mtl` file.
+/// Writes Wavefront `.obj`, a sibling `.mtl` file, and valid `.png` textures
+/// referenced by `map_Kd` next to the `.obj`/`.mtl`.
 pub fn write_obj(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+    let out_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = out_dir {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mtl_path = path.with_extension("mtl");
     let mtl_name = mtl_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("materials.mtl");
+    let tex_stem: String = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            s.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "scene".into());
 
     let mut obj = String::with_capacity(parts.len() * 512);
     let mut mtl = String::with_capacity(parts.len() * 128);
     let _ = writeln!(obj, "# Exported by rustudio");
     let _ = writeln!(obj, "mtllib {mtl_name}");
     let _ = writeln!(mtl, "# Materials exported by rustudio");
+
+    // Deduplicate exported PNG textures by raw bytes so shared textures are written once.
+    let mut written_textures: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut next_tex_idx = 0usize;
 
     let mut base_idx = 1usize;
     for (i, part) in parts.iter().enumerate() {
@@ -453,12 +626,40 @@ pub fn write_obj(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
         }
         base_idx += count;
 
-        let r = linear_to_srgb(part.color[0]);
-        let g = linear_to_srgb(part.color[1]);
-        let bl = linear_to_srgb(part.color[2]);
+        let map_kd_file = part
+            .diffuse_texture
+            .as_deref()
+            .and_then(normalize_texture_to_png)
+            .map(|png_bytes| -> Result<String, String> {
+                if let Some(existing) = written_textures.get(&png_bytes) {
+                    return Ok(existing.clone());
+                }
+                let tex_name = format!("{tex_stem}_tex_{next_tex_idx}.png");
+                next_tex_idx += 1;
+                let tex_path = match out_dir {
+                    Some(dir) => dir.join(&tex_name),
+                    None => std::path::PathBuf::from(&tex_name),
+                };
+                std::fs::write(&tex_path, &png_bytes)
+                    .map_err(|e| format!("write {}: {e}", tex_path.display()))?;
+                written_textures.insert(png_bytes, tex_name.clone());
+                Ok(tex_name)
+            })
+            .transpose()?;
+
         let _ = writeln!(mtl, "\nnewmtl {mat_name}");
-        let _ = writeln!(mtl, "Kd {r:.5} {g:.5} {bl:.5}");
-        let _ = writeln!(mtl, "d {:.5}", part.alpha.clamp(0.0, 1.0));
+        if let Some(tex_file) = map_kd_file {
+            let _ = writeln!(mtl, "Ka 1.00000 1.00000 1.00000");
+            let _ = writeln!(mtl, "Kd 1.00000 1.00000 1.00000");
+            let _ = writeln!(mtl, "d {:.5}", part.alpha.clamp(0.0, 1.0));
+            let _ = writeln!(mtl, "map_Kd {tex_file}");
+        } else {
+            let r = linear_to_srgb(part.color[0]);
+            let g = linear_to_srgb(part.color[1]);
+            let bl = linear_to_srgb(part.color[2]);
+            let _ = writeln!(mtl, "Kd {r:.5} {g:.5} {bl:.5}");
+            let _ = writeln!(mtl, "d {:.5}", part.alpha.clamp(0.0, 1.0));
+        }
     }
 
     std::fs::write(path, obj).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -478,6 +679,9 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
     let mut bin: Vec<u8> = Vec::new();
     let mut buffer_views = Vec::<serde_json::Value>::new();
     let mut accessors = Vec::<serde_json::Value>::new();
+    let mut images = Vec::<serde_json::Value>::new();
+    let mut textures = Vec::<serde_json::Value>::new();
+    let mut image_dedup: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut materials = Vec::<serde_json::Value>::new();
     let mut meshes = Vec::<serde_json::Value>::new();
     let mut nodes = Vec::<serde_json::Value>::new();
@@ -566,10 +770,46 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
         }));
 
         let alpha = part.alpha.clamp(0.0, 1.0);
+        let tex_idx = part
+            .diffuse_texture
+            .as_deref()
+            .and_then(normalize_texture_to_png)
+            .map(|png_bytes| {
+                if let Some(&existing_tex) = image_dedup.get(&png_bytes) {
+                    return existing_tex;
+                }
+                while bin.len() % 4 != 0 {
+                    bin.push(0);
+                }
+                let img_offset = bin.len();
+                bin.extend_from_slice(&png_bytes);
+                let img_bv = buffer_views.len();
+                buffer_views.push(serde_json::json!({
+                    "buffer": 0,
+                    "byteOffset": img_offset,
+                    "byteLength": png_bytes.len()
+                }));
+                let img_idx = images.len();
+                images.push(serde_json::json!({
+                    "bufferView": img_bv,
+                    "mimeType": "image/png"
+                }));
+                let ti = textures.len();
+                textures.push(serde_json::json!({ "source": img_idx }));
+                image_dedup.insert(png_bytes, ti);
+                ti
+            });
+
         let mat_idx = materials.len();
-        materials.push(serde_json::json!({
-            "name": format!("mat_{mat_idx}"),
-            "pbrMetallicRoughness": {
+        let pbr = if let Some(ti) = tex_idx {
+            serde_json::json!({
+                "baseColorFactor": [1.0, 1.0, 1.0, alpha],
+                "baseColorTexture": { "index": ti },
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.6
+            })
+        } else {
+            serde_json::json!({
                 "baseColorFactor": [
                     part.color[0].clamp(0.0, 1.0),
                     part.color[1].clamp(0.0, 1.0),
@@ -578,7 +818,11 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
                 ],
                 "metallicFactor": 0.0,
                 "roughnessFactor": 0.6
-            },
+            })
+        };
+        materials.push(serde_json::json!({
+            "name": format!("mat_{mat_idx}"),
+            "pbrMetallicRoughness": pbr,
             "alphaMode": if alpha < 0.999 { "BLEND" } else { "OPAQUE" }
         }));
 
@@ -613,7 +857,7 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("scene.bin");
-        let doc = serde_json::json!({
+        let mut doc = serde_json::json!({
             "asset": { "version": "2.0", "generator": "rustudio" },
             "scene": 0,
             "scenes": [{ "nodes": node_indices }],
@@ -624,6 +868,10 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
             "bufferViews": buffer_views,
             "buffers": [{ "byteLength": bin.len(), "uri": bin_name }]
         });
+        if !images.is_empty() {
+            doc["images"] = serde_json::Value::Array(images);
+            doc["textures"] = serde_json::Value::Array(textures);
+        }
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
         std::fs::write(&bin_path, &bin).map_err(|e| format!("write {}: {e}", bin_path.display()))?;
         std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -634,7 +882,7 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "asset": { "version": "2.0", "generator": "rustudio" },
         "scene": 0,
         "scenes": [{ "nodes": node_indices }],
@@ -645,6 +893,10 @@ pub fn write_gltf(path: &Path, parts: &[ExportPart]) -> Result<(), String> {
         "bufferViews": buffer_views,
         "buffers": [{ "byteLength": bin.len() }]
     });
+    if !images.is_empty() {
+        doc["images"] = serde_json::Value::Array(images);
+        doc["textures"] = serde_json::Value::Array(textures);
+    }
     let mut json_bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
@@ -1123,7 +1375,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
     if let Some(arr) = json.get("buffers").and_then(|v| v.as_array()) {
         for (i, buf) in arr.iter().enumerate() {
             if let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) {
-                if let Some(rest) = uri.strip_prefix("data:") {
+                if let Some(rest) = strip_data_uri_prefix(uri) {
                     buffers.push(decode_data_uri(rest)?);
                 } else {
                     let buf_path = safe_gltf_uri_path(base_dir, uri)?;
@@ -2033,8 +2285,14 @@ fn extract_gltf_mesh(
         } else {
             world
         };
-        let normal_mat = Mat3::from_mat4(eff_world).inverse().transpose();
-        let flip_winding = eff_world.determinant() < 0.0;
+        let m3 = Mat3::from_mat4(eff_world);
+        let det3 = m3.determinant();
+        let normal_mat = if det3.is_finite() && det3.abs() > 1e-12 {
+            m3.inverse().transpose()
+        } else {
+            Mat3::IDENTITY
+        };
+        let flip_winding = det3.is_finite() && det3 < 0.0;
 
         // Expand TRIANGLES (4), TRIANGLE_STRIP (5), or TRIANGLE_FAN (6) into triangle index triples.
         let mut tri_indices: Vec<[usize; 3]> = Vec::new();
@@ -2095,36 +2353,116 @@ fn extract_gltf_mesh(
         };
         let num_bones = skin_bones.map(|b| b.len()).unwrap_or(0);
 
+        // When NORMAL is absent, precompute area-weighted smooth vertex normals
+        // across all valid non-degenerate triangles (for indexed meshes this
+        // produces smooth shading; for non-indexed meshes each vertex belongs
+        // to one triangle so it yields exact unit flat normals).
+        let smooth_normals: Option<Vec<Vec3>> = if raw_norm.is_none() {
+            let mut acc = vec![Vec3::ZERO; raw_pos.len()];
+            for &[a0, a1, a2] in &tri_indices {
+                let [i0, i1, i2] = if flip_winding { [a0, a2, a1] } else { [a0, a1, a2] };
+                if i0 >= raw_pos.len() || i1 >= raw_pos.len() || i2 >= raw_pos.len() {
+                    continue;
+                }
+                let (rp0, rp1, rp2) = (raw_pos[i0], raw_pos[i1], raw_pos[i2]);
+                if !rp0.is_finite() || !rp1.is_finite() || !rp2.is_finite() {
+                    continue;
+                }
+                let p0 = eff_world.transform_point3(rp0);
+                let p1 = eff_world.transform_point3(rp1);
+                let p2 = eff_world.transform_point3(rp2);
+                if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                    continue;
+                }
+                let cross = (p1 - p0).cross(p2 - p0);
+                let area2_sq = cross.length_squared();
+                if area2_sq.is_finite() && area2_sq > 1e-14 {
+                    acc[i0] += cross;
+                    acc[i1] += cross;
+                    acc[i2] += cross;
+                }
+            }
+            for n in &mut acc {
+                let len_sq = n.length_squared();
+                if len_sq.is_finite() && len_sq > 1e-14 {
+                    *n /= len_sq.sqrt();
+                } else {
+                    *n = Vec3::ZERO;
+                }
+            }
+            Some(acc)
+        } else {
+            None
+        };
+
         for [a0, a1, a2] in tri_indices {
             let [i0, i1, i2] = if flip_winding { [a0, a2, a1] } else { [a0, a1, a2] };
             if i0 >= raw_pos.len() || i1 >= raw_pos.len() || i2 >= raw_pos.len() {
                 continue;
             }
-            let p0 = eff_world.transform_point3(raw_pos[i0]);
-            let p1 = eff_world.transform_point3(raw_pos[i1]);
-            let p2 = eff_world.transform_point3(raw_pos[i2]);
-            let flat_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            let (rp0, rp1, rp2) = (raw_pos[i0], raw_pos[i1], raw_pos[i2]);
+            if !rp0.is_finite() || !rp1.is_finite() || !rp2.is_finite() {
+                continue;
+            }
+            let p0 = eff_world.transform_point3(rp0);
+            let p1 = eff_world.transform_point3(rp1);
+            let p2 = eff_world.transform_point3(rp2);
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area2_sq = cross.length_squared();
+            if !area2_sq.is_finite() || area2_sq <= 1e-14 {
+                continue;
+            }
+            let flat_n = cross / area2_sq.sqrt();
             positions.extend_from_slice(&[p0, p1, p2]);
             for &vi in &[i0, i1, i2] {
                 let n = raw_norm
                     .as_ref()
                     .and_then(|ns| ns.get(vi).copied())
-                    .map(|n| (normal_mat * n).normalize_or_zero())
-                    .filter(|n| n.length_squared() > 1e-6)
+                    .filter(|n| n.is_finite())
+                    .map(|n| normal_mat * n)
+                    .filter(|n| n.is_finite() && n.length_squared() > 1e-12)
+                    .map(|n| n.normalize())
+                    .or_else(|| {
+                        smooth_normals
+                            .as_ref()
+                            .and_then(|sn| sn.get(vi).copied())
+                            .filter(|n| n.is_finite() && n.length_squared() > 1e-12)
+                    })
                     .unwrap_or(flat_n);
-                normals.push(n);
+                normals.push(if n.is_finite() && n.length_squared() > 1e-12 {
+                    n
+                } else {
+                    Vec3::Y
+                });
                 // glTF TEXCOORD_0 already uses top-left (0, 0) origin with V
                 // growing downwards, matching binary Roblox v2 mesh UVs.
                 let uv_raw = raw_uv
                     .as_ref()
                     .and_then(|us| us.get(vi).copied())
                     .unwrap_or(Vec2::ZERO);
-                uvs.push(match &tex_transform {
-                    Some(tf) => tf.apply(uv_raw),
-                    None => uv_raw,
-                });
+                let uv_clean = Vec2::new(
+                    if uv_raw.x.is_finite() { uv_raw.x } else { 0.0 },
+                    if uv_raw.y.is_finite() { uv_raw.y } else { 0.0 },
+                );
+                let uv_final = match &tex_transform {
+                    Some(tf) => tf.apply(uv_clean),
+                    None => uv_clean,
+                };
+                uvs.push(Vec2::new(
+                    if uv_final.x.is_finite() { uv_final.x } else { 0.0 },
+                    if uv_final.y.is_finite() { uv_final.y } else { 0.0 },
+                ));
                 if let Some(cols) = &raw_col {
-                    linear_vcols.push(cols.get(vi).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]));
+                    let c = cols.get(vi).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                    linear_vcols.push([
+                        if c[0].is_finite() { c[0].clamp(0.0, 1.0) } else { 1.0 },
+                        if c[1].is_finite() { c[1].clamp(0.0, 1.0) } else { 1.0 },
+                        if c[2].is_finite() { c[2].clamp(0.0, 1.0) } else { 1.0 },
+                        if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 },
+                    ]);
                 }
                 if is_skinned {
                     let j = raw_joints
@@ -2195,10 +2533,10 @@ fn extract_gltf_mesh(
                 return None;
             }
             Some([
-                arr[0].as_f64().unwrap_or(1.0) as f32,
-                arr[1].as_f64().unwrap_or(1.0) as f32,
-                arr[2].as_f64().unwrap_or(1.0) as f32,
-                arr.get(3).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                finite_f32(&arr[0], 1.0).clamp(0.0, 1.0),
+                finite_f32(&arr[1], 1.0).clamp(0.0, 1.0),
+                finite_f32(&arr[2], 1.0).clamp(0.0, 1.0),
+                arr.get(3).map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0)).unwrap_or(1.0),
             ])
         });
         let double_sided = mat
@@ -2338,15 +2676,28 @@ fn extract_gltf_mesh(
             .and_then(|s| s.get("emissiveStrength"))
             .map(|v| finite_f32(v, 1.0).max(0.0))
             .unwrap_or(1.0);
+        let spec_gloss = mat
+            .and_then(|m| m.get("extensions"))
+            .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"));
+        let has_pbr_mr = mat.and_then(|m| m.get("pbrMetallicRoughness")).is_some();
         let metallic_factor = mat
             .and_then(|m| m.get("pbrMetallicRoughness"))
             .and_then(|p| p.get("metallicFactor"))
             .map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0))
-            .unwrap_or(1.0);
+            .unwrap_or(if !has_pbr_mr && spec_gloss.is_some() { 0.0 } else { 1.0 });
         let roughness_factor = mat
             .and_then(|m| m.get("pbrMetallicRoughness"))
             .and_then(|p| p.get("roughnessFactor"))
             .map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0))
+            .or_else(|| {
+                spec_gloss.map(|sg| {
+                    let gloss = sg
+                        .get("glossinessFactor")
+                        .map(|v| finite_f32(v, 1.0).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    (1.0 - gloss).clamp(0.0, 1.0)
+                })
+            })
             .unwrap_or(1.0);
         out.push(ImportedMesh {
             name,
@@ -2462,7 +2813,7 @@ fn extract_gltf_texture_by_info(
         }
     }
     if let Some(uri) = img.get("uri").and_then(|u| u.as_str()) {
-        if let Some(rest) = uri.strip_prefix("data:") {
+        if let Some(rest) = strip_data_uri_prefix(uri) {
             return decode_data_uri(rest).ok().map(|b| (b, tex_coord));
         } else {
             let img_path = safe_gltf_uri_path(base_dir, uri).ok()?;
@@ -3037,6 +3388,15 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     out
 }
 
+fn strip_data_uri_prefix(uri: &str) -> Option<&str> {
+    let trimmed = uri.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        Some(&trimmed[5..])
+    } else {
+        None
+    }
+}
+
 fn decode_data_uri(rest: &str) -> Result<Vec<u8>, String> {
     let (meta, payload) = rest
         .split_once(',')
@@ -3485,5 +3845,323 @@ mod gltf_import_tests {
             let target_idx = skin.corner_bones[0][0] as usize;
             assert_eq!(skin.bones[target_idx].name, "Bip01 Head_020");
         }
+    }
+    fn make_tiny_png(rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba(rgba));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode tiny png");
+        out
+    }
+
+    #[test]
+    fn obj_mtl_selection_export_writes_only_selected_parts_and_valid_png_textures() {
+        use rbx_dom_weak::{types::Variant, InstanceBuilder};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+
+        let tex_mesh_id = "rbxtemp://rustudio/import/test_export/mesh_tex_1";
+        let tex_sa_id = "rbxtemp://rustudio/import/test_export/sa_tex_2";
+        let tex_decal_id = "rbxtemp://rustudio/import/test_export/decal_tex_3";
+        rustudio_core::assets::register_generated(tex_mesh_id, make_tiny_png([255, 0, 0, 255]));
+        rustudio_core::assets::register_generated(tex_sa_id, make_tiny_png([0, 255, 0, 255]));
+        rustudio_core::assets::register_generated(tex_decal_id, make_tiny_png([0, 0, 255, 255]));
+
+        // Selected Model containing a MeshPart with TextureID, a Part with SurfaceAppearance,
+        // and a Part with a Decal.
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("HeroModel"));
+        let _mesh_part = doc.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("TexturedMesh")
+                .with_property("TextureID", Variant::ContentId(tex_mesh_id.into())),
+        );
+        let sa_part = doc.insert(model, InstanceBuilder::new("Part").with_name("SurfacePart"));
+        let _sa = doc.insert(
+            sa_part,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_name("SurfaceAppearance")
+                .with_property("ColorMap", Variant::ContentId(tex_sa_id.into())),
+        );
+        let decal_part = doc.insert(model, InstanceBuilder::new("Part").with_name("DecalPart"));
+        let _decal = doc.insert(
+            decal_part,
+            InstanceBuilder::new("Decal")
+                .with_name("LogoDecal")
+                .with_property("Texture", Variant::ContentId(tex_decal_id.into())),
+        );
+
+        // Unselected sibling Part outside HeroModel must NOT be exported.
+        let _outside = doc.insert(ws, InstanceBuilder::new("Part").with_name("OutsidePart"));
+        let empty_folder = doc.insert(ws, InstanceBuilder::new("Folder").with_name("EmptyFolder"));
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        assert!(selection_has_parts(&doc, &scene, &[model]));
+        assert!(!selection_has_parts(&doc, &scene, &[empty_folder]));
+        assert!(!selection_has_parts(&doc, &scene, &[]));
+
+        let parts = collect_parts(&doc, &scene, &[model]);
+        assert_eq!(parts.len(), 3, "only the 3 parts inside HeroModel should be collected");
+        assert!(parts.iter().all(|p| p.name != "OutsidePart"));
+        assert!(parts.iter().all(|p| p.diffuse_texture.is_some()), "all 3 texture sources must resolve");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustudio_obj_sel_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let obj_path = tmp.join("HeroModel.obj");
+
+        write_obj(&obj_path, &parts).expect("write_obj");
+
+        let obj_text = std::fs::read_to_string(&obj_path).expect("read obj");
+        assert!(obj_text.contains("mtllib HeroModel.mtl"));
+        assert!(obj_text.contains("TexturedMesh"));
+        assert!(obj_text.contains("SurfacePart"));
+        assert!(obj_text.contains("DecalPart"));
+        assert!(!obj_text.contains("OutsidePart"));
+
+        let mtl_path = obj_path.with_extension("mtl");
+        let mtl_text = std::fs::read_to_string(&mtl_path).expect("read mtl");
+        let map_kd_files: Vec<&str> = mtl_text
+            .lines()
+            .filter_map(|l| l.strip_prefix("map_Kd "))
+            .collect();
+        assert_eq!(map_kd_files.len(), 3, "each textured part must have a map_Kd entry: {mtl_text}");
+        for tex_file in &map_kd_files {
+            let tex_path = tmp.join(tex_file);
+            let bytes = std::fs::read(&tex_path).unwrap_or_else(|e| panic!("missing {tex_file}: {e}"));
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{tex_file} must be a valid PNG");
+            let decoded = image::load_from_memory(&bytes).expect("decode exported PNG");
+            assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        }
+
+        // Also verify GLB export embeds textures and round-trips cleanly.
+        let glb_path = tmp.join("HeroModel.glb");
+        write_gltf(&glb_path, &parts).expect("write_gltf");
+        let glb_bytes = std::fs::read(&glb_path).expect("read glb");
+        let imported = parse_gltf(&glb_path, &glb_bytes).expect("parse exported glb");
+        assert_eq!(imported.len(), 3);
+        assert!(imported.iter().all(|m| m.texture.is_some()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        rustudio_core::assets::unregister_generated(tex_mesh_id);
+        rustudio_core::assets::unregister_generated(tex_sa_id);
+        rustudio_core::assets::unregister_generated(tex_decal_id);
+    }
+
+    #[test]
+    fn gltf_missing_normals_auto_computes_smooth_indexed_normals() {
+        // Two triangles sharing edge (0,0,0)-(1,0,0) bent at 90 degrees:
+        // tri0 in XY plane (normal +Z), tri1 in XZ plane (normal +Y).
+        // Shared vertices 0 and 1 should receive smooth unit normals pointing toward (0, +1, +1).normalize().
+        let mut bin = Vec::new();
+        let verts: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+        ];
+        for v in verts {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for idx in [0u16, 1, 2, 0, 1, 3] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "NoNormals", "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 12 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = pack_glb(&json, &bin);
+        let meshes = parse_gltf(Path::new("no_normals.glb"), &glb).expect("parse glb without normals");
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].positions.len(), 6);
+        assert_eq!(meshes[0].normals.len(), 6);
+        for n in &meshes[0].normals {
+            assert!(n.is_finite(), "normal must be finite: {n:?}");
+            assert!((n.length() - 1.0).abs() < 1e-4, "normal must be unit length, got {n:?}");
+        }
+        // Vertex 0 is shared by both faces, so its smooth normal is (0, 1, 1).normalize().
+        let expected_shared = Vec3::new(0.0, 1.0, 1.0).normalize();
+        assert!(
+            (meshes[0].normals[0] - expected_shared).length() < 1e-4,
+            "expected smooth normal {expected_shared:?}, got {:?}",
+            meshes[0].normals[0]
+        );
+    }
+
+    #[test]
+    fn gltf_non_indexed_triangle_strip_fan_and_base64_spec_gloss_material() {
+        // Non-indexed TRIANGLE_STRIP (mode 5) with 4 vertices -> 2 triangles,
+        // plus a TRIANGLE_FAN (mode 6) primitive with 4 vertices -> 2 triangles,
+        // using KHR_materials_pbrSpecularGlossiness and a data:image/png;base64,... URI.
+        let mut bin = Vec::new();
+        for f in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            1.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let fan_off = bin.len();
+        for f in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            1.0, 1.0, 0.0,
+            0.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        // "PNG!" in base64 -> "UE5HIQ=="
+        let data_uri = "DATA:image/png;base64,UE5HIQ==";
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "StripAndFan", "mesh": 0 }],
+            "materials": [{
+                "extensions": {
+                    "KHR_materials_pbrSpecularGlossiness": {
+                        "diffuseFactor": [0.8, 0.4, 0.2, 1.0],
+                        "glossinessFactor": 0.25,
+                        "diffuseTexture": { "index": 0 }
+                    }
+                }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "uri": data_uri }],
+            "meshes": [{
+                "primitives": [
+                    { "attributes": { "POSITION": 0 }, "mode": 5, "material": 0 },
+                    { "attributes": { "POSITION": 1 }, "mode": 6, "material": 0 }
+                ]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": fan_off, "byteLength": 48 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = pack_glb(&json, &bin);
+        let meshes = parse_gltf(Path::new("strip_fan.glb"), &glb).expect("parse strip/fan glb");
+        assert_eq!(meshes.len(), 2);
+        // Strip: 4 verts -> 2 triangles (6 corners)
+        assert_eq!(meshes[0].positions.len(), 6);
+        assert!(meshes[0].normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4));
+        // Fan: 4 verts -> 2 triangles (6 corners)
+        assert_eq!(meshes[1].positions.len(), 6);
+        // SpecularGlossiness diffuse texture + glossiness/metallic fallback
+        assert_eq!(meshes[0].texture.as_deref(), Some(&b"PNG!"[..]));
+        assert!((meshes[0].metallic_factor - 0.0).abs() < 1e-5);
+        assert!((meshes[0].roughness_factor - 0.75).abs() < 1e-5);
+        assert!(meshes[0].color.is_some());
+    }
+
+    #[test]
+    fn gltf_sanitizes_nan_inf_and_skips_degenerate_triangles() {
+        // 3 triangles:
+        // tri 0: contains NaN position -> skipped
+        // tri 1: collinear / zero-area degenerate triangle -> skipped
+        // tri 2: valid triangle with NaN/Inf UV and NaN normal -> kept with finite UV + computed normal
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        let positions: [[f32; 3]; 9] = [
+            [f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0],
+        ];
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let norm_off = bin.len();
+        let normals: [[f32; 3]; 9] = [
+            [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0],
+            [f32::NAN, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 0.0],
+        ];
+        for n in normals {
+            for f in n {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv_off = bin.len();
+        let uvs: [[f32; 2]; 9] = [
+            [0.0, 0.0], [1.0, 0.0], [0.0, 1.0],
+            [0.0, 0.0], [1.0, 0.0], [0.0, 1.0],
+            [f32::NAN, 0.5], [0.25, f32::INFINITY], [0.5, 0.75],
+        ];
+        for u in uvs {
+            for f in u {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "DirtyMesh", "mesh": 0 }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }
+                }]
+            }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 9, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 9, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 9, "type": "VEC2" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 108 },
+                { "buffer": 0, "byteOffset": norm_off, "byteLength": 108 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 72 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = pack_glb(&json, &bin);
+        let meshes = parse_gltf(Path::new("dirty.glb"), &glb).expect("parse dirty glb");
+        assert_eq!(meshes.len(), 1);
+        // Only the 1 valid triangle (3 vertices) remains.
+        assert_eq!(meshes[0].positions.len(), 3);
+        assert!(meshes[0].positions.iter().all(|p| p.is_finite()));
+        assert!(meshes[0].normals.iter().all(|n| n.is_finite() && (n.length() - 1.0).abs() < 1e-4));
+        assert!(meshes[0].uvs.iter().all(|u| u.is_finite()));
+        assert_eq!(meshes[0].uvs[0], Vec2::new(0.0, 0.5));
+        assert_eq!(meshes[0].uvs[1], Vec2::new(0.25, 0.0));
+        assert_eq!(meshes[0].uvs[2], Vec2::new(0.5, 0.75));
     }
 }

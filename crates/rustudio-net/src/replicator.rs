@@ -1018,16 +1018,20 @@ fn read_replication_pv_v2(c: &mut Cur) -> R<()> {
 // A local resource limit, not a claimed protocol maximum.
 const MAX_NET_ASSET_BYTES: usize = 64 * 1024 * 1024;
 
-/// A raw LZ4 block (no frame), decoded until the input ends.
-pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(src.len().min(4096));
+/// A raw LZ4 block (no frame), decoded until the input ends, bounded by `max_len`.
+fn lz4_block_limited(src: &[u8], max_len: usize) -> Option<Vec<u8>> {
+    let limit = max_len.min(MAX_NET_ASSET_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(src.len().min(4096).min(limit));
     let mut i = 0usize;
     let len = |i: &mut usize, mut n: usize| -> Option<usize> {
         if n == 15 {
             loop {
                 let v = *src.get(*i)? as usize;
                 *i += 1;
-                n += v;
+                n = n.checked_add(v)?;
+                if n > limit {
+                    return None;
+                }
                 if v != 255 {
                     break;
                 }
@@ -1039,19 +1043,24 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
         let tok = src[i];
         i += 1;
         let ll = len(&mut i, (tok >> 4) as usize)?;
-        if out.len().checked_add(ll)? > MAX_NET_ASSET_BYTES { return None; }
-        out.extend_from_slice(src.get(i..i.checked_add(ll)?)?);
-        i += ll;
+        if out.len().checked_add(ll)? > limit {
+            return None;
+        }
+        let lit_end = i.checked_add(ll)?;
+        out.extend_from_slice(src.get(i..lit_end)?);
+        i = lit_end;
         if i >= src.len() {
             break;
         }
-        let off = u16::from_le_bytes([*src.get(i)?, *src.get(i + 1)?]) as usize;
+        let off = u16::from_le_bytes([*src.get(i)?, *src.get(i.checked_add(1)?)?]) as usize;
         i += 2;
         if off == 0 || off > out.len() {
             return None;
         }
-        let ml = len(&mut i, (tok & 15) as usize)? + 4;
-        if out.len().checked_add(ml)? > MAX_NET_ASSET_BYTES { return None; }
+        let ml = len(&mut i, (tok & 15) as usize)?.checked_add(4)?;
+        if out.len().checked_add(ml)? > limit {
+            return None;
+        }
         let start = out.len() - off;
         for k in 0..ml {
             let b = out[start + k];
@@ -1061,8 +1070,14 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A raw LZ4 block (no frame), decoded until the input ends.
+pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
+    lz4_block_limited(src, MAX_NET_ASSET_BYTES)
+}
+
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MAX_COMPRESSED_DEPTH: usize = 2;
+const MAX_UNWRAPPED_FRAMES: usize = 4096;
 const COMPRESSED_LOG_BURST: usize = 5;
 const COMPRESSED_LOG_INTERVAL: usize = 50;
 
@@ -1141,17 +1156,21 @@ fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
             }
             let word = u32::from_be_bytes(data[o..o + 4].try_into().unwrap());
             let len = (word & 0x7fff_ffff) as usize;
-            if (word >> 31) == 0 || len == 0 || o + 4 + len > data.len() {
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if (word >> 31) == 0 || len == 0 || end > data.len() {
                 ok = false;
                 break;
             }
-            let msg = &data[o + 4..o + 4 + len];
+            let msg = &data[o + 4..end];
             if !is_known_packet_id(msg[0]) {
                 ok = false;
                 break;
             }
             out.push(msg);
-            o += 4 + len;
+            o = end;
         }
         if ok && o == data.len() && !out.is_empty() {
             return Some(out);
@@ -1168,17 +1187,21 @@ fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
                 break;
             }
             let len = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
-            if len == 0 || o + 4 + len > data.len() {
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
                 ok = false;
                 break;
             }
-            let msg = &data[o + 4..o + 4 + len];
+            let msg = &data[o + 4..end];
             if !is_known_packet_id(msg[0]) {
                 ok = false;
                 break;
             }
             out.push(msg);
-            o += 4 + len;
+            o = end;
         }
         if ok && o == data.len() && !out.is_empty() {
             return Some(out);
@@ -1195,17 +1218,21 @@ fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
                 break;
             }
             let len = u32::from_be_bytes(data[o..o + 4].try_into().unwrap()) as usize;
-            if len == 0 || o + 4 + len > data.len() {
+            let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(len)) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
                 ok = false;
                 break;
             }
-            let msg = &data[o + 4..o + 4 + len];
+            let msg = &data[o + 4..end];
             if !is_known_packet_id(msg[0]) {
                 ok = false;
                 break;
             }
             out.push(msg);
-            o += 4 + len;
+            o = end;
         }
         if ok && o == data.len() && !out.is_empty() {
             return Some(out);
@@ -1221,17 +1248,25 @@ fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
                 ok = false;
                 break;
             };
-            if len == 0 || o + vlen + len > data.len() {
+            let Some(start) = o.checked_add(vlen) else {
+                ok = false;
+                break;
+            };
+            let Some(end) = start.checked_add(len) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || end > data.len() {
                 ok = false;
                 break;
             }
-            let msg = &data[o + vlen..o + vlen + len];
+            let msg = &data[start..end];
             if !is_known_packet_id(msg[0]) {
                 ok = false;
                 break;
             }
             out.push(msg);
-            o += vlen + len;
+            o = end;
         }
         if ok && o == data.len() && !out.is_empty() {
             return Some(out);
@@ -1270,7 +1305,7 @@ fn decompress_sized(payload: &[u8], expected_len: usize) -> Option<Vec<u8>> {
     if payload.starts_with(&ZSTD_MAGIC) {
         unzstd(payload, expected_len).ok()
     } else {
-        lz4_block(payload).filter(|out| out.len() == expected_len)
+        lz4_block_limited(payload, expected_len).filter(|out| out.len() == expected_len)
     }
 }
 
@@ -1469,7 +1504,12 @@ fn unwrap_compressed_body(body: &[u8]) -> Result<Vec<u8>, &'static str> {
 /// more decoded inner `[packet_id, body...]` frames, recursively unwrapping
 /// nested `0xa9` sub-frames up to `MAX_COMPRESSED_DEPTH`.
 pub fn unwrap_compressed_frames(body: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    fn collect(body: &[u8], depth: usize, out: &mut Vec<Vec<u8>>) -> Result<(), &'static str> {
+    fn collect(
+        body: &[u8],
+        depth: usize,
+        total_bytes: &mut usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), &'static str> {
         if depth >= MAX_COMPRESSED_DEPTH {
             return Err("0xa9 packet nesting depth exceeded");
         }
@@ -1509,15 +1549,26 @@ pub fn unwrap_compressed_frames(body: &[u8]) -> Result<Vec<Vec<u8>>, &'static st
                 continue;
             }
             if part[0] == packet_id::COMPRESSED {
-                collect(&part[1..], depth + 1, out)?;
+                collect(&part[1..], depth + 1, total_bytes, out)?;
             } else {
+                if out.len() >= MAX_UNWRAPPED_FRAMES {
+                    return Err("0xa9 sub-frame count exceeded");
+                }
+                let next_total = total_bytes
+                    .checked_add(part.len())
+                    .ok_or("0xa9 total unwrapped size exceeded")?;
+                if next_total > MAX_NET_ASSET_BYTES {
+                    return Err("0xa9 total unwrapped size exceeded");
+                }
+                *total_bytes = next_total;
                 out.push(part.to_vec());
             }
         }
         Ok(())
     }
     let mut frames = Vec::new();
-    collect(body, 0, &mut frames)?;
+    let mut total_bytes = 0usize;
+    collect(body, 0, &mut total_bytes, &mut frames)?;
     if frames.is_empty() {
         return Err("empty unwrapped 0xa9 packet");
     }
@@ -1547,17 +1598,29 @@ pub fn split_stream(b: &[u8]) -> Option<(u8, [u8; 4], Vec<&[u8]>)> {
     while o + 4 <= b.len() {
         let w = u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
         let n = (w & 0x7fff_ffff) as usize;
-        if w >> 31 == 0 || o + 4 + n > b.len() {
+        let Some(end) = o.checked_add(4).and_then(|s| s.checked_add(n)) else {
+            break;
+        };
+        if w >> 31 == 0 || end > b.len() {
             break;
         }
-        msgs.push(&b[o + 4..o + 4 + n]);
-        o += 4 + n;
+        msgs.push(&b[o + 4..end]);
+        o = end;
     }
     Some((b[2], b[3..7].try_into().unwrap(), msgs))
 }
 
 fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
-    let out = zstd::bulk::decompress(d, size.max(1))
+    use std::io::Read;
+    if size > MAX_NET_ASSET_BYTES {
+        return bad("zstd size exceeds limit");
+    }
+    let decoder = zstd::stream::read::Decoder::new(d)
+        .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
+    let mut out = Vec::with_capacity(size.min(64 * 1024));
+    decoder
+        .take((size as u64) + 1)
+        .read_to_end(&mut out)
         .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
     if out.len() != size {
         return bad("zstd size mismatch");
@@ -1772,57 +1835,69 @@ impl Decoder {
             };
         }
         let mut ops = Vec::new();
-        let mut trailing_frame: Option<&[u8]> = None;
-        let r = match packet_id {
-            packet_id::NEW_SCHEMA => self.schema_msg(body),
-            packet_id::DATA => match self.data_msg(body, &mut ops) {
-                Ok(trailing) => {
-                    trailing_frame = trailing;
+        let mut cur_id = packet_id;
+        let mut cur_body = body;
+        loop {
+            if cur_id == packet_id::COMPRESSED {
+                ops.extend(self.decode_frame(cur_id, cur_body));
+                break;
+            }
+            let ops_start = ops.len();
+            let mut trailing_frame: Option<&[u8]> = None;
+            let r = match cur_id {
+                packet_id::NEW_SCHEMA => self.schema_msg(cur_body),
+                packet_id::DATA => match self.data_msg(cur_body, &mut ops) {
+                    Ok(trailing) => {
+                        trailing_frame = trailing;
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+                packet_id::MARKER => {
+                    self.seen_marker = true;
                     Ok(())
                 }
-                Err(e) => Err(e),
-            },
-            packet_id::MARKER => {
-                self.seen_marker = true;
-                Ok(())
-            }
-            packet_id::SOLID_MESH => self.net_asset_msg(body, &mut ops),
-            packet_id::TERRAIN => terrain_packet(body, self.terrain_streaming).map(|op| ops.push(op)),
-            packet_id::SET_GLOBALS => {
-                if let Some(&flag) = body.first() {
-                    self.terrain_streaming = flag != 0;
-                }
-                if let Some(schema) = self.schema.as_ref() {
-                    match top_services(schema, body) {
-                        Ok(services) => ops.push(RepOp::Services(services)),
-                        // The service table is optional for editing (services
-                        // also arrive as NewInstance); a layout it doesn't know
-                        // must not stop the session.
-                        Err(e) => log::warn!("Team Create service table not read: {e}"),
+                packet_id::SOLID_MESH => self.net_asset_msg(cur_body, &mut ops),
+                packet_id::TERRAIN => terrain_packet(cur_body, self.terrain_streaming).map(|op| ops.push(op)),
+                packet_id::SET_GLOBALS => {
+                    if let Some(&flag) = cur_body.first() {
+                        self.terrain_streaming = flag != 0;
                     }
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        if let Err(e) = r {
-            self.errors.push(format!("packet {packet_id:#x}: {e:?}"));
-        }
-        for op in &mut ops {
-            match op {
-                RepOp::NewInstance { props, .. } => {
-                    for (_, value) in props {
-                        self.resolve_shared(value);
+                    if let Some(schema) = self.schema.as_ref() {
+                        match top_services(schema, cur_body) {
+                            Ok(services) => ops.push(RepOp::Services(services)),
+                            // The service table is optional for editing (services
+                            // also arrive as NewInstance); a layout it doesn't know
+                            // must not stop the session.
+                            Err(e) => log::warn!("Team Create service table not read: {e}"),
+                        }
                     }
+                    Ok(())
                 }
-                RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
-                _ => {}
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                self.errors.push(format!("packet {cur_id:#x}: {e:?}"));
             }
-        }
-        if let Some(trailing) = trailing_frame {
-            if !trailing.is_empty() && is_known_packet_id(trailing[0]) {
-                ops.extend(self.decode_frame(trailing[0], &trailing[1..]));
+            for op in &mut ops[ops_start..] {
+                match op {
+                    RepOp::NewInstance { props, .. } => {
+                        for (_, value) in props {
+                            self.resolve_shared(value);
+                        }
+                    }
+                    RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
+                    _ => {}
+                }
             }
+            if let Some(trailing) = trailing_frame {
+                if trailing.len() >= 2 && is_known_packet_id(trailing[0]) {
+                    cur_id = trailing[0];
+                    cur_body = &trailing[1..];
+                    continue;
+                }
+            }
+            break;
         }
         ops
     }
@@ -1925,7 +2000,7 @@ impl Decoder {
         }
         if c.left() > 0 && c.peek()? == 0 {
             let _ = c.u8();
-            if c.left() > 0 && is_known_packet_id(c.peek()?) {
+            if c.left() >= 2 && is_known_packet_id(c.peek()?) {
                 return Ok(Some(&body[c.o..]));
             }
         }
@@ -3661,5 +3736,87 @@ mod tests {
         assert!(matches!(ops3.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
         assert!(dec3.initial_data_complete);
         assert!(dec3.seen_marker);
+    }
+
+    #[test]
+    fn adversarial_malformed_0xa9_and_length_prefix_never_panic_or_oom() {
+        // 1) LEB128 usize::MAX in split_length_prefixed_frames must not overflow or panic.
+        let mut max_leb = vec![0xffu8; 9];
+        max_leb.push(0x01);
+        max_leb.push(packet_id::DATA);
+        assert!(split_length_prefixed_frames(&max_leb).is_none());
+
+        // 2) u32::MAX lengths in all length-prefix framing modes must not overflow or panic.
+        let u32_max_be = [0xff, 0xff, 0xff, 0xff, packet_id::DATA, 0x00];
+        assert!(split_length_prefixed_frames(&u32_max_be).is_none());
+        let u32_max_le = [0xff, 0xff, 0xff, 0xff, packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+        assert!(split_length_prefixed_frames(&u32_max_le).is_none());
+
+        // 3) Fake zstd magic with huge declared uncompressed size (64 MiB and 4 GiB)
+        // must fail fast without allocating 64 MiB / 4 GiB.
+        for huge in [MAX_NET_ASSET_BYTES as u32, u32::MAX] {
+            let mut fake_zstd = Vec::new();
+            fake_zstd.extend_from_slice(&huge.to_le_bytes());
+            fake_zstd.extend_from_slice(&ZSTD_MAGIC);
+            fake_zstd.extend_from_slice(&[0x00, 0x00, 0x00]);
+            assert!(unwrap_compressed_packet(&fake_zstd).is_none());
+            assert!(unwrap_compressed_frames(&fake_zstd).is_err());
+        }
+
+        // 4) Pathological LZ4 all-0xff literal length run must bail out cleanly.
+        let mut all_ff = vec![0xffu8; 128];
+        assert!(lz4_block(&all_ff).is_none());
+        let mut body_ff = (64u32).to_le_bytes().to_vec();
+        body_ff.append(&mut all_ff);
+        assert!(unwrap_compressed_packet(&body_ff).is_none());
+
+        // 5) Deterministic fuzz-style sweep over truncated & pseudo-random 0xa9 payloads.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut dec = decoder();
+        for len in 0..=64 {
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state & 0xff) as u8;
+            }
+            let _ = unwrap_compressed_packet(&buf);
+            let _ = unwrap_compressed_frames(&buf);
+            let _ = split_length_prefixed_frames(&buf);
+            let _ = dec.decode_frame(packet_id::COMPRESSED, &buf);
+        }
+    }
+
+    #[test]
+    fn id_data_trailing_zeros_and_deep_repeated_0x83_are_safe() {
+        // 1) Trailing zero padding after 0x83 terminator must not be parsed as a second frame.
+        let mut dec = decoder();
+        let body = [0x01, 1, 0x33, 0, 0, 0, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let ops = dec.decode_frame(packet_id::DATA, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(ops.as_slice(), [RepOp::DeleteInstance { id: 0x33 }]));
+        assert!(!dec.seen_marker);
+        assert!(!dec.initial_data_complete);
+
+        // 2) Lone trailing packet-id byte (no body) after 0x00 terminator must be ignored.
+        let mut dec2 = decoder();
+        let body2 = [0x01, 1, 0x34, 0, 0, 0, 0x00, packet_id::MARKER];
+        let ops2 = dec2.decode_frame(packet_id::DATA, &body2);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(matches!(ops2.as_slice(), [RepOp::DeleteInstance { id: 0x34 }]));
+        assert!(!dec2.seen_marker);
+
+        // 3) 10,000 repeated [0x00, 0x83] pairs must not stack overflow (iterative loop).
+        let mut deep = Vec::with_capacity(20_002);
+        for _ in 0..10_000 {
+            deep.push(0x00);
+            deep.push(packet_id::DATA);
+        }
+        deep.push(0x00);
+        let mut dec3 = decoder();
+        let ops3 = dec3.decode_frame(packet_id::DATA, &deep);
+        assert!(ops3.is_empty());
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
     }
 }

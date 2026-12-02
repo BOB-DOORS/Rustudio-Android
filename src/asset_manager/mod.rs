@@ -977,6 +977,39 @@ impl AssetManager {
         });
     }
 
+    /// Updates a place's cached name in the Places tab (e.g. after renaming an
+    /// experience and its root place in Experience Settings).
+    pub fn rename_place(&mut self, universe_id: u64, place_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if place_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        if universe_id > 0 && self.places.universe_id > 0 && self.places.universe_id != universe_id {
+            return;
+        }
+        let mut description = String::new();
+        if let Some(existing) = self.places.places.iter_mut().find(|p| p.id == place_id) {
+            existing.name = trimmed.to_string();
+            description = existing.description.clone();
+        }
+        for (pending_entry, _) in &mut self.places.pending_created {
+            if pending_entry.id == place_id {
+                pending_entry.name = trimmed.to_string();
+                if description.is_empty() {
+                    description = pending_entry.description.clone();
+                }
+            }
+        }
+        if let Some((_, prev_desc, _)) = self.places.pending_edits.get(&place_id) {
+            if description.is_empty() {
+                description = prev_desc.clone();
+            }
+        }
+        self.places
+            .pending_edits
+            .insert(place_id, (trimmed.to_string(), description, Instant::now()));
+    }
+
     pub fn submit_update_place(&mut self, universe_id: u64, place_id: u64, name: String, patch: PlaceUpdate) {
         if self.update_place_inflight.contains(&place_id) {
             return;

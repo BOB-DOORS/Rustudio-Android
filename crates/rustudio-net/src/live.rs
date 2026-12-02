@@ -1039,6 +1039,9 @@ async fn run(
     progress: Arc<SharedProgress>,
     local_user: u64,
 ) -> Result<RunOutcome> {
+    progress.packets.store(0, Ordering::Relaxed);
+    progress.instances.store(0, Ordering::Relaxed);
+    progress.recovered_errors.store(0, Ordering::Relaxed);
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
     let mut connected_pair = None;
     let mut connect_err = String::from("Could not connect to the Team Create server");
@@ -1167,34 +1170,43 @@ async fn run(
             }
             _ = interval.tick() => {
                 if cancel.load(Ordering::Acquire) || lane_ended.load(Ordering::Acquire) { break; }
+                let mut send_err: Option<String> = None;
                 if seen_sync.swap(false, Ordering::AcqRel) {
-                    tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??;
-                    control_started = true;
+                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
+                        Ok(Ok(())) => control_started = true,
+                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended while sending control: {e}")),
+                        Err(_) => send_err = Some("Team Create send timed out".into()),
+                    }
                 }
-                let streaming_player = {
-                    let state = initial.lock().unwrap_or_else(|e| e.into_inner());
-                    if !sent_stream_request && state.streaming && state.initial_data_complete {
-                        state.local_player
-                    } else {
-                        None
-                    }
-                };
-                if let Some(player) = streaming_player {
-                    let request = shared_schema.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-                        .map(|schema| initial_stream_request(schema, player));
-                    match request {
-                        Some(Ok(frame)) => {
-                            tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??;
-                            log::info!("Team Create requested initial terrain streaming (place={place})");
+                if send_err.is_none() {
+                    let streaming_player = {
+                        let state = initial.lock().unwrap_or_else(|e| e.into_inner());
+                        if !sent_stream_request && state.streaming && (state.initial_data_complete || ready) {
+                            state.local_player
+                        } else {
+                            None
                         }
-                        Some(Err(error)) => log::warn!("Team Create initial streaming request: {error}"),
-                        None => {}
+                    };
+                    if let Some(player) = streaming_player {
+                        let request = shared_schema.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            .map(|schema| initial_stream_request(schema, player));
+                        match request {
+                            Some(Ok(frame)) => {
+                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                    Ok(Ok(())) => log::info!("Team Create requested initial terrain streaming (place={place})"),
+                                    Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended while requesting terrain: {e}")),
+                                    Err(_) => send_err = Some("Team Create send timed out".into()),
+                                }
+                            }
+                            Some(Err(error)) => log::warn!("Team Create initial streaming request: {error}"),
+                            None => {}
+                        }
+                        sent_stream_request = true;
                     }
-                    sent_stream_request = true;
                 }
                 let mut written = 0;
                 for _ in 0..EDITS_PER_TICK {
-                    if written >= BYTES_PER_TICK { break; }
+                    if send_err.is_some() || written >= BYTES_PER_TICK { break; }
                     let Ok(edit) = commands.try_recv() else { break; };
                     if let LiveEdit::ResetFailed { ids, clear_rejected } = edit {
                         gate.reset_failed(&ids);
@@ -1219,7 +1231,17 @@ async fn run(
                                 if recent.len() == RECENT_EDITS { recent.pop_front(); }
                                 recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
                                 log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
-                                tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??;
+                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        send_err = Some(format!("The Team Create connection ended while sending edits: {e}"));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        send_err = Some("Team Create send timed out".into());
+                                        break;
+                                    }
+                                }
                             }
                             Outcome::Failed { id, error } => {
                                 rejected_document_edit = true;
@@ -1234,11 +1256,29 @@ async fn run(
                         }
                     }
                 }
-                if last_ping.elapsed() >= Duration::from_secs(1) {
+                if send_err.is_none() && last_ping.elapsed() >= Duration::from_secs(1) {
                     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??;
-                    if control_started { tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??; }
+                    match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut ping, &rtcio::ping_message(timestamp))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during keepalive: {e}")),
+                        Err(_) => send_err = Some("Team Create keepalive timed out".into()),
+                    }
+                    if send_err.is_none() && control_started {
+                        match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => send_err = Some(format!("The Team Create connection ended during replication keepalive: {e}")),
+                            Err(_) => send_err = Some("Team Create keepalive timed out".into()),
+                        }
+                    }
                     last_ping = Instant::now();
+                }
+                if let Some(err) = send_err {
+                    if !ready {
+                        connection.close(0u32.into(), b"send failed before ready");
+                        return Ok(RunOutcome::RetryableBeforeReady(err));
+                    }
+                    emit(&tx, &cancel, LiveEvent::Disconnected(err)).await;
+                    break;
                 }
                 if !ready {
                     let now = Instant::now();
@@ -1375,10 +1415,17 @@ impl EditGate {
             matches!(value, PropValue::Ref(Some(target)) if failed.contains(target))
         };
         match edit {
-            LiveEdit::Event { id, class, name, args } => vec![match crate::writer::event(schema, id, &class, &name, &args) {
-                Ok(frame) => Outcome::Frame(frame),
-                Err(error) => Outcome::Notice(error),
-            }],
+            LiveEdit::Event { id, class, name, args } => {
+                if self.failed.contains(&id) || args.iter().any(|a| failed_ref(&self.failed, a)) {
+                    return vec![Outcome::Notice(format!(
+                        "{class}.{name} refers to an instance that was not created on the server"
+                    ))];
+                }
+                vec![match crate::writer::event(schema, id, &class, &name, &args) {
+                    Ok(frame) => Outcome::Frame(frame),
+                    Err(error) => Outcome::Notice(error),
+                }]
+            }
             LiveEdit::Property { id, class, name, value } => {
                 let document = class != "Player";
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
@@ -1890,6 +1937,60 @@ mod tests {
             );
         }
         assert!(state.can_finish(tag_at + QUIET_PERIOD));
+    }
+
+    #[test]
+    fn large_place_brief_network_pause_does_not_prematurely_finish() {
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            handshake_at: start,
+            ..InitialState::default()
+        };
+
+        // First 6,000 instances arrive over 3s.
+        for batch in 0..60 {
+            let t = start + Duration::from_millis(batch * 50);
+            state.record_frame(t, packet_id::DATA, 100, true, false, true, false, false);
+        }
+        let pause_start = start + Duration::from_millis(59 * 50);
+        assert_eq!(state.instances_count, 6_000);
+
+        // Brief 2s (and even 5s) network pause mid-download must NOT trigger can_finish.
+        assert!(!state.can_finish(pause_start + Duration::from_secs(2)));
+        assert!(!state.can_finish(pause_start + Duration::from_secs(5)));
+
+        // Stream resumes with another 6,000 instances (total 12,000 > 10,000).
+        let resume = pause_start + Duration::from_secs(5);
+        for batch in 0..60 {
+            let t = resume + Duration::from_millis(batch * 50);
+            state.record_frame(t, packet_id::DATA, 100, true, false, true, false, false);
+        }
+        let last_inst = resume + Duration::from_millis(59 * 50);
+        assert_eq!(state.instances_count, 12_000);
+        assert!(!state.can_finish(last_inst + Duration::from_secs(9)));
+        assert!(state.can_finish(last_inst + RECEIVING_STALL_COMPLETE));
+    }
+
+    #[test]
+    fn failed_instance_blocks_live_event() {
+        let s = schema();
+        let mut gate = EditGate::default();
+        let _ = gate.encode(Some(&s), create(50, "NotAClass", 1, vec![]));
+        let out = gate.encode(Some(&s), LiveEdit::Event {
+            id: 50,
+            class: "Folder".into(),
+            name: "SomeEvent".into(),
+            args: vec![],
+        });
+        assert!(matches!(out.as_slice(), [Outcome::Notice(m)] if m.contains("not created")), "{out:?}");
+        let out_arg = gate.encode(Some(&s), LiveEdit::Event {
+            id: 1,
+            class: "Folder".into(),
+            name: "SomeEvent".into(),
+            args: vec![PropValue::Ref(Some(50))],
+        });
+        assert!(matches!(out_arg.as_slice(), [Outcome::Notice(m)] if m.contains("not created")), "{out_arg:?}");
     }
 }
 

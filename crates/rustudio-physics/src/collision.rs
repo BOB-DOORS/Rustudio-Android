@@ -50,7 +50,7 @@ struct Store {
 }
 
 /// Bump when the decomposition settings change (old cache files are ignored).
-const CACHE_VERSION: &str = "hacd-c0.01-v3";
+const CACHE_VERSION: &str = "hacd-c0.01-v4";
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
@@ -96,8 +96,10 @@ fn store() -> &'static Store {
 }
 
 /// V-HACD settings for a fidelity: concavity 0.01 for Default (32³ voxels) and
-/// tighter 0.005 / 64³ voxels for PreciseConvexDecomposition, with cavity detection
-/// enabled so hollow rooms, tunnels, arches, and caves stay open.
+/// tighter 0.005 / 64³ voxels for PreciseConvexDecomposition, using flood-fill
+/// voxelization so solid walls stay solid while open rooms, tunnels, arches,
+/// and caves remain passable (anchored PreciseConvexDecomposition uses exact
+/// trimesh directly).
 pub fn params(fidelity: u32) -> VHACDParameters {
     use rapier3d::parry::transformation::voxelization::FillMode;
     if fidelity == FIDELITY_PRECISE {
@@ -133,6 +135,9 @@ fn cache_file(id: &str, fidelity: u32) -> PathBuf {
 }
 
 fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    if id.starts_with("rbxtemp://") {
+        return None;
+    }
     const MAX_HULLS: usize = 10_000;
     const MAX_POINTS_PER_HULL: usize = 100_000;
     let b = std::fs::read(cache_file(id, fidelity)).ok()?;
@@ -171,6 +176,9 @@ fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
 }
 
 fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
+    if id.starts_with("rbxtemp://") {
+        return;
+    }
     let mut b = Vec::new();
     b.extend_from_slice(&(hulls.len() as u32).to_le_bytes());
     for h in hulls {
@@ -280,7 +288,7 @@ pub(crate) fn safe_convex_hull(pts: &[rp::Vector]) -> Option<rp::SharedShape> {
                 best_n = n;
             }
         }
-        if best_len2 > 1e-14 {
+        if best_len2 > 1e-24 {
             let n = best_n / best_len2.sqrt();
             let eps = (max_ext * 1e-3).clamp(1e-4, 0.01);
             let mut thickened = Vec::with_capacity(clean.len() * 2);
@@ -309,6 +317,23 @@ pub(crate) fn safe_convex_hull(pts: &[rp::Vector]) -> Option<rp::SharedShape> {
     }
 }
 
+/// Returns true when triangle `(a, b, c)` has finite vertices, non-zero area,
+/// and is not numerically collinear (scale-invariant so tiny-scale or high-detail
+/// meshes are never over-stripped).
+#[inline]
+pub(crate) fn is_nondegenerate_tri(a: rp::Vector, b: rp::Vector, c: rp::Vector) -> bool {
+    let e1 = b - a;
+    let e2 = c - a;
+    let l1_sq = e1.length_squared();
+    let l2_sq = e2.length_squared();
+    let area2 = e1.cross(e2).length_squared();
+    area2.is_finite()
+        && l1_sq.is_finite()
+        && l2_sq.is_finite()
+        && area2 > 1e-28
+        && area2 > l1_sq * l2_sq * 1e-12
+}
+
 /// Sanitizes a slice of triangles (unit box): strips NaN/Inf vertices, normalizes `-0.0`,
 /// welds vertices, and removes zero-area / collinear degenerate triangles.
 pub(crate) fn sanitize_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
@@ -319,8 +344,11 @@ pub(crate) fn sanitize_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>,
         let (Some(a), Some(b), Some(c)) = (clean_vec3(t[0]), clean_vec3(t[1]), clean_vec3(t[2])) else {
             continue;
         };
-        let area2 = (b - a).cross(c - a).length_squared();
-        if !area2.is_finite() || area2 <= 1e-12 {
+        if !is_nondegenerate_tri(
+            rp::Vector::new(a.x, a.y, a.z),
+            rp::Vector::new(b.x, b.y, b.z),
+            rp::Vector::new(c.x, c.y, c.z),
+        ) {
             continue;
         }
         let mut f = [0u32; 3];
@@ -372,7 +400,7 @@ const CONVEX_TOLERANCE: f32 = 0.01;
 /// hulls drop faces: Map 3's spawn-stair ramp has no lower slope), and
 /// V-HACD's flood fill leaks through the hole and leaves most of the solid
 /// out (the ramp's lower half was hollow: players walked into its middle).
-fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
+fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]], tol: f32) -> bool {
     use rapier3d::parry::transformation::try_convex_hull;
     // (flat or degenerate meshes fail here and go to V-HACD as before)
     let Ok(Ok((hp, hf))) = rustudio_core::crash::recoverable(|| try_convex_hull(verts)) else {
@@ -404,7 +432,7 @@ fn is_convex(verts: &[rp::Vector], faces: &[[u32; 3]]) -> bool {
         let [a, b, c] = f.map(|i| verts[i as usize]);
         [a, b, c, (a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5, (a + b + c) / 3.0]
             .into_iter()
-            .all(|p| depth(p) <= CONVEX_TOLERANCE)
+            .all(|p| depth(p) <= tol)
     })
 }
 
@@ -428,8 +456,13 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     // A convex mesh is its own hull at every fidelity (checked before the
     // disk cache: older cache files hold V-HACD's pieces of these).
     let geometry = mesh_geometry(id);
+    let convex_tol = if fidelity == FIDELITY_PRECISE {
+        0.005
+    } else {
+        CONVEX_TOLERANCE
+    };
     if let Some((verts, faces)) = &geometry {
-        if is_convex(verts, faces) {
+        if is_convex(verts, faces, convex_tol) {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
         }
     }
@@ -666,8 +699,7 @@ pub fn trimesh(id: &str, size: Vec3) -> Option<rp::SharedShape> {
             let a = verts[f[0] as usize];
             let b = verts[f[1] as usize];
             let c = verts[f[2] as usize];
-            let area2 = (b - a).cross(c - a).length_squared();
-            area2.is_finite() && area2 > 1e-14
+            is_nondegenerate_tri(a, b, c)
         })
         .collect();
     if faces.is_empty() {
@@ -947,6 +979,138 @@ mod tests {
         assert!(
             dec_shape.contains_local_point(rp::Vector::new(0.0, 0.0, -4.5)),
             "back wall of hollow room must be solid"
+        );
+    }
+
+    #[test]
+    fn tiny_scale_mesh_triangles_are_not_over_stripped() {
+        // High-detail unit-box triangles with edge length 0.0005 (area2 ≈ 4.7e-14 < old 1e-12 cutoff)
+        // alongside genuinely collinear and NaN triangles.
+        let tris = vec![
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0005, 0.0, 0.0),
+                Vec3::new(0.0, 0.0005, 0.0),
+            ],
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0005, 0.0, 0.0),
+                Vec3::new(0.001, 0.0, 0.0), // collinear
+            ],
+            [
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(0.0, 0.5, 0.0),
+            ],
+        ];
+        let (verts, faces) = sanitize_triangles(&tris).expect("small valid triangle must survive");
+        assert_eq!(faces.len(), 1);
+        assert_eq!(verts.len(), 3);
+
+        // Simulated tiny-scale imported mesh (e.g. scaled to 0.02 studs) with fine triangles.
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        for ix in 0..20 {
+            for iy in 0..20 {
+                let x0 = ix as f32 * 0.005;
+                let y0 = iy as f32 * 0.005;
+                let x1 = x0 + 0.005;
+                let y1 = y0 + 0.005;
+                obj += &format!(
+                    "v {x0} {y0} 0.0
+v {x1} {y0} 0.0
+v {x1} {y1} 0.0
+v {x0} {y1} 0.0
+"
+                );
+                obj += &format!("f {} {} {}
+f {} {} {}
+", vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
+                vi += 4;
+            }
+        }
+        let id = "rbxtemp://rustudio/import/glb/tiny_scale_002_test.obj";
+        rustudio_core::assets::register_generated(id, obj.into_bytes());
+        let tri = trimesh(id, Vec3::splat(0.02))
+            .expect("0.02-scale imported mesh must keep its valid triangles");
+        let tm = tri.as_trimesh().expect("trimesh shape");
+        assert!(
+            tm.num_triangles() >= 400,
+            "expected fine triangles to survive at 0.02 scale, got {}",
+            tm.num_triangles()
+        );
+    }
+
+    #[test]
+    fn open_tunnel_stays_passable_and_walls_stay_solid_under_precise_and_trimesh() {
+        // 4-wall square tunnel open at both -Z and +Z ends.
+        let mut obj = String::new();
+        let mut vi = 1usize;
+        let mut add_box = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+            let v = [
+                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+            ];
+            for p in v {
+                obj += &format!("v {} {} {}\n", p[0], p[1], p[2]);
+            }
+            let faces = [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [3, 7, 6], [3, 6, 2],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ];
+            for f in faces {
+                obj += &format!("f {} {} {}\n", vi + f[0], vi + f[1], vi + f[2]);
+            }
+            vi += 8;
+        };
+        add_box(0.0, 0.0, 0.0, 4.0, 0.5, 8.0); // floor
+        add_box(0.0, 3.5, 0.0, 4.0, 4.0, 8.0); // ceiling
+        add_box(0.0, 0.5, 0.0, 0.5, 3.5, 8.0); // -X wall
+        add_box(3.5, 0.5, 0.0, 4.0, 3.5, 8.0); // +X wall
+
+        let id = "rbxtemp://rustudio/import/gltf/open_tunnel_test.obj";
+        rustudio_core::assets::register_generated(id, obj.into_bytes());
+        let size = Vec3::new(10.0, 10.0, 20.0);
+        let pose = rp::Pose::IDENTITY;
+        let ray_through = rp::Ray::new(rp::Vector::new(0.0, 0.0, -15.0), rp::Vector::Z);
+
+        // Anchored Precise trimesh: ray flies completely through tunnel.
+        let tri = trimesh(id, size).expect("tunnel trimesh");
+        assert!(tri.cast_ray(&pose, &ray_through, 40.0, true).is_none());
+
+        // Dynamic Precise VHACD: center stays open and side wall stays solid.
+        let Lookup::Ready(dec) = wait_ready(id, FIDELITY_PRECISE, std::time::Duration::from_secs(60))
+        else {
+            panic!("tunnel decomposition failed");
+        };
+        let shape = shape_from_hulls(&dec, size).expect("tunnel shape");
+        assert!(
+            !shape.contains_local_point(rp::Vector::ZERO),
+            "open tunnel center must stay passable"
+        );
+        assert!(
+            shape.contains_local_point(rp::Vector::new(-4.5, 0.0, 0.0)),
+            "tunnel side wall must remain solid"
+        );
+    }
+
+    #[test]
+    fn rbxtemp_mesh_skips_persistent_disk_cache() {
+        let dir = std::env::temp_dir().join("rustudio-rbxtemp-nocache-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("RUSTUDIO_CACHE_DIR", &dir);
+        let id = "rbxtemp://rustudio/import/stl/ephemeral_test.obj";
+        rustudio_core::assets::register_generated(id, l_prism_obj().into_bytes());
+        let Lookup::Ready(_) = hulls(id, FIDELITY_HULL) else {
+            panic!("hull");
+        };
+        assert!(
+            !cache_file(id, FIDELITY_HULL).exists(),
+            "ephemeral rbxtemp:// meshes must not pollute persistent disk cache"
         );
     }
 }

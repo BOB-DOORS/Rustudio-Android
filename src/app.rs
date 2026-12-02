@@ -1551,7 +1551,7 @@ impl Editor {
     /// Detects the model or 3D mesh format from magic bytes first (so Android SAF
     /// cached files with generic or stripped extensions still import cleanly),
     /// falling back to the file extension or OBJ/mesh parser probe.
-    fn detect_model_format(path: &std::path::Path, bytes: &[u8]) -> &'static str {
+    pub(crate) fn detect_model_format(path: &std::path::Path, bytes: &[u8]) -> &'static str {
         if bytes.starts_with(b"glTF") {
             return "glb";
         }
@@ -1561,7 +1561,7 @@ impl Editor {
         if bytes.starts_with(b"<roblox") {
             return "rbxm";
         }
-        if bytes.starts_with(b"Kaydara FBX") {
+        if rustudio_core::fbx::is_fbx(bytes) {
             return "fbx";
         }
         if bytes.starts_with(b"version 1.")
@@ -1593,6 +1593,17 @@ impl Editor {
         if trimmed.starts_with(b"{") && trimmed.windows(7).any(|w| w == b"\"asset\"") {
             return "gltf";
         }
+        if trimmed.starts_with(b"ply\n") || trimmed.starts_with(b"ply\r\n") {
+            return "ply";
+        }
+        if trimmed.starts_with(b"solid")
+            && trimmed.get(5).is_some_and(|b| b.is_ascii_whitespace())
+            && trimmed[..trimmed.len().min(4096)]
+                .windows(12)
+                .any(|w| w.eq_ignore_ascii_case(b"facet normal"))
+        {
+            return "stl";
+        }
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             if ext.eq_ignore_ascii_case("glb") {
                 return "glb";
@@ -1605,6 +1616,12 @@ impl Editor {
             }
             if ext.eq_ignore_ascii_case("fbx") {
                 return "fbx";
+            }
+            if ext.eq_ignore_ascii_case("stl") {
+                return "stl";
+            }
+            if ext.eq_ignore_ascii_case("ply") {
+                return "ply";
             }
             if ext.eq_ignore_ascii_case("mesh") {
                 return "mesh";
@@ -1622,6 +1639,17 @@ impl Editor {
                 return "rbxlx";
             }
         }
+        if bytes.len() >= 84 {
+            let tri_count = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+            if tri_count > 0
+                && tri_count
+                    .checked_mul(50)
+                    .and_then(|n| n.checked_add(84))
+                    == Some(bytes.len())
+            {
+                return "stl";
+            }
+        }
         if rustudio_core::mesh::parse(bytes).is_ok() {
             return "mesh";
         }
@@ -1634,7 +1662,7 @@ impl Editor {
             .set_title("Insert from File")
             .add_filter(
                 "Models & 3D files",
-                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "mesh", "zip"],
+                &["rbxm", "rbxmx", "rbxl", "rbxlx", "glb", "gltf", "obj", "fbx", "stl", "ply", "mesh", "zip"],
             );
         self.dialogs.start(Purpose::InsertModel(parent), d, Kind::PickFile);
     }
@@ -1647,7 +1675,7 @@ impl Editor {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let fmt = Self::detect_model_format(&path, &bytes);
-                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "mesh" | "zip") {
+                if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "stl" | "ply" | "mesh" | "zip") {
                     self.import_3d_file(path);
                     return;
                 }
@@ -1704,7 +1732,7 @@ impl Editor {
             .set_title("Import 3D Model")
             .add_filter(
                 "3D & Roblox Models",
-                &["glb", "gltf", "obj", "fbx", "mesh", "zip", "rbxm", "rbxmx", "rbxl", "rbxlx"],
+                &["glb", "gltf", "obj", "fbx", "stl", "ply", "mesh", "zip", "rbxm", "rbxmx", "rbxl", "rbxlx"],
             );
         self.dialogs.start(Purpose::Import3D, d, Kind::PickFile);
     }
@@ -1862,7 +1890,7 @@ impl Editor {
                         );
                         rustudio_core::assets::register_generated(&mesh_id, v2);
                         let part_name = if parts.len() == 1 { stem.clone() } else { part.name.clone() };
-                        let default_color = if part.diffuse_texture.is_some() {
+                        let default_color = if part.diffuse_texture.is_some() || !part.mesh.colors.is_empty() {
                             [1.0, 1.0, 1.0]
                         } else {
                             [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]
@@ -2366,11 +2394,23 @@ impl Editor {
                 }
                 Err(e) => self.error(format!("Could not import FBX {}: {e}", path.display())),
             },
-            "glb" | "gltf" | "zip" => match if fmt == "zip" {
-                crate::export_3d::parse_zip_gltf(&bytes)
-            } else {
-                crate::export_3d::parse_gltf(&path, &bytes)
-            } {
+            "glb" | "gltf" | "zip" | "stl" | "ply" => {
+                let fmt_label = match fmt {
+                    "stl" => "STL",
+                    "ply" => "PLY",
+                    _ => "glTF",
+                };
+                let mesh_prefix = match fmt {
+                    "stl" => "stl",
+                    "ply" => "ply",
+                    _ => "gltf",
+                };
+                match match fmt {
+                    "zip" => crate::export_3d::parse_zip_gltf(&bytes),
+                    "stl" => crate::export_3d::parse_stl(&path, &bytes),
+                    "ply" => crate::export_3d::parse_ply(&path, &bytes),
+                    _ => crate::export_3d::parse_gltf(&path, &bytes),
+                } {
                 Ok(meshes) => {
                     let mut min_all = Vec3::splat(f32::MAX);
                     let mut max_all = Vec3::splat(f32::MIN);
@@ -2387,7 +2427,7 @@ impl Editor {
                         }
                     }
                     if !min_all.is_finite() || !max_all.is_finite() || min_all.x > max_all.x {
-                        self.error(format!("glTF file {} contains no finite triangle geometry", path.display()));
+                        self.error(format!("{fmt_label} file {} contains no finite triangle geometry", path.display()));
                         return;
                     }
                     let offset = placement_offset(min_all, max_all);
@@ -2413,7 +2453,7 @@ impl Editor {
                         let centre = (hi + lo) * 0.5;
                         let pos = centre * import_scale + offset;
                         let centered: Vec<Vec3> = m.positions.iter().map(|pt| (*pt - centre) * import_scale).collect();
-                        let mesh_id = format!("rbxtemp://rustudio/import/gltf/{seq}/{i}");
+                        let mesh_id = format!("rbxtemp://rustudio/import/{mesh_prefix}/{seq}/{i}");
                         let mesh_bytes = if let Some(skin) = &m.skin {
                             let scaled_skin = crate::export_3d::ImportedSkin {
                                 bones: skin
@@ -2447,7 +2487,7 @@ impl Editor {
                             )
                         };
                         rustudio_core::assets::register_generated(&mesh_id, mesh_bytes);
-                        let default_color = if m.texture.is_some() {
+                        let default_color = if m.texture.is_some() || !m.colors.is_empty() {
                             [1.0, 1.0, 1.0]
                         } else {
                             [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]
@@ -2636,20 +2676,26 @@ impl Editor {
                     }
                     rustudio_core::assets::bump_mesh_generation();
                     self.explorer.expanded.insert(parent);
+                    let inserted_count = inserted.len();
                     if let Some(c) = container {
                         self.explorer.expanded.insert(c);
                         self.select(vec![c]);
                     } else {
                         self.select(inserted);
                     }
-                    let kind_label = if any_skinned { "glTF rig" } else { "glTF" };
-                    if imported_anims > 0 {
-                        self.info(format!("Imported {} {kind_label} mesh(es) and {imported_anims} animation(s) from {}", meshes.len(), path.display()));
+                    let kind_label = if any_skinned {
+                        format!("{fmt_label} rig")
                     } else {
-                        self.info(format!("Imported {} {kind_label} mesh(es) from {}", meshes.len(), path.display()));
+                        fmt_label.to_string()
+                    };
+                    if imported_anims > 0 {
+                        self.info(format!("Imported {inserted_count} {kind_label} mesh(es) and {imported_anims} animation(s) from {}", path.display()));
+                    } else {
+                        self.info(format!("Imported {inserted_count} {kind_label} mesh(es) from {}", path.display()));
                     }
                 }
-                Err(e) => self.error(format!("Could not import glTF {}: {e}", path.display())),
+                Err(e) => self.error(format!("Could not import {fmt_label} {}: {e}", path.display())),
+            }
             },
             _ => self.error(format!("Unsupported 3D model format: {}", path.display())),
         }

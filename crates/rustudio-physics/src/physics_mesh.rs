@@ -160,7 +160,7 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
     for f in &faces {
         let [a, b, c] = f.map(|i| v[i as usize]);
         let mut n = (b - a).cross(c - a);
-        if n.length_squared() < 1e-14 {
+        if !n.is_finite() || n.length_squared() <= 1e-24 {
             continue;
         }
         n = n.normalize();
@@ -172,6 +172,9 @@ fn hull_of(points: Vec<Vec3>) -> Option<Hull> {
         if !planes.iter().any(|(m, e)| m.dot(n) > 1.0 - 1e-5 && (e - d).abs() < 1e-5) {
             planes.push((n, d));
         }
+    }
+    if planes.is_empty() {
+        return None;
     }
     let lo = points.iter().copied().fold(Vec3::splat(f32::MAX), Vec3::min);
     let hi = points.iter().copied().fold(Vec3::splat(f32::MIN), Vec3::max);
@@ -315,6 +318,8 @@ pub fn pieces(id: u32) -> Option<Arc<Pieces>> {
 /// triangles) in the part's space, for sweeps; cached.
 pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prelude::SharedShape>>> {
     use rapier3d::prelude::{SharedShape, Vector};
+    let scale = crate::collision::sanitize_size(scale);
+    let size = crate::collision::sanitize_size(size);
     let key = (id, scale.to_array().map(f32::to_bits), size.to_array().map(f32::to_bits));
     if let Some(s) = registry().lock().ok()?.shapes.get(&key) {
         return Some(s.clone());
@@ -336,8 +341,7 @@ pub fn shapes(id: u32, scale: Vec3, size: Vec3) -> Option<Arc<Vec<rapier3d::prel
         .collect();
     out.extend(p.tris.iter().filter_map(|t| {
         let (a, b, c) = (v(t[0]), v(t[1]), v(t[2]));
-        let area2 = (b - a).cross(c - a).length_squared();
-        (area2.is_finite() && area2 > 1e-14).then(|| SharedShape::triangle(a, b, c))
+        crate::collision::is_nondegenerate_tri(a, b, c).then(|| SharedShape::triangle(a, b, c))
     }));
     let out = Arc::new(out);
     let mut reg = registry().lock().ok()?;
@@ -489,13 +493,13 @@ pub fn clear_shape_cache() {
 
 pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
     use rapier3d::prelude::{Pose, SharedShape, Vector};
+    let scale = crate::collision::sanitize_size(scale);
     let key = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
     let cache = SHAPES.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&key) {
         return s.clone();
     }
     let p = pieces(id)?;
-    let scale = crate::collision::sanitize_size(scale);
     let v = |q: &Vec3| Vector::new(q.x * scale.x, q.y * scale.y, q.z * scale.z);
     let solid: Vec<&Hull> = p.hulls.iter().filter(|h| !h.flat && h.points.len() >= 4).collect();
     let hull_src: Vec<&Hull> = if !solid.is_empty() {
@@ -515,8 +519,8 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         if fixed {
             parts.extend(p.tris.iter().filter_map(|t| {
                 let (a, b, c) = (v(&t[0]), v(&t[1]), v(&t[2]));
-                let area2 = (b - a).cross(c - a).length_squared();
-                (area2.is_finite() && area2 > 1e-14).then(|| (Pose::IDENTITY, SharedShape::triangle(a, b, c)))
+                crate::collision::is_nondegenerate_tri(a, b, c)
+                    .then(|| (Pose::IDENTITY, SharedShape::triangle(a, b, c)))
             }));
         }
         match parts.len() {
@@ -546,7 +550,13 @@ pub fn fidelity(d: &Document, r: Ref) -> Option<u32> {
 
 /// InitialSize → Size scale for the pieces (a flat axis keeps 1).
 pub fn scale(initial: Vec3, size: Vec3) -> Vec3 {
-    let s = |i: f32, z: f32| if i.abs() > 1e-5 { z / i } else { 1.0 };
+    let s = |i: f32, z: f32| {
+        if i.is_finite() && z.is_finite() && i.abs() > 1e-5 && z > 0.0 {
+            (z / i).abs()
+        } else {
+            1.0
+        }
+    };
     Vec3::new(s(initial.x, size.x), s(initial.y, size.y), s(initial.z, size.z))
 }
 
@@ -621,5 +631,27 @@ pub(crate) mod tests {
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(hull_sizes(&bytes, 46, 2).unwrap(), vec![8, 8]);
+    }
+
+    #[test]
+    fn scale_and_shapes_sanitize_non_finite_and_tiny_inputs() {
+        let s = scale(Vec3::new(0.0, f32::NAN, -2.0), Vec3::new(4.0, f32::INFINITY, 4.0));
+        assert!(s.is_finite() && s.x > 0.0 && s.y > 0.0 && s.z > 0.0);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_property("PhysicalConfigData", Variant::SharedString(rbx_dom_weak::types::SharedString::new(cube_blob()))),
+        );
+        let (_, id) = of_part_id(&doc, part).expect("decoded cube blob");
+        assert!(id != 0);
+        let sh = shapes(id, Vec3::new(f32::NAN, 0.02, f32::INFINITY), Vec3::new(0.02, f32::NAN, 0.02))
+            .expect("sanitized sweep shapes");
+        assert!(!sh.is_empty());
+        let col = collider_shape(id, Vec3::new(0.02, 0.02, 0.02), false, true)
+            .expect("tiny-scale collider_shape");
+        assert!(col.as_convex_polyhedron().is_some() || col.as_compound().is_some());
     }
 }

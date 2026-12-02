@@ -44,6 +44,7 @@ pub struct JoinProgress {
     last_data: Option<Instant>,
     pub error: Option<String>,
     failed_after: Option<Duration>,
+    total_failed_after: Option<Duration>,
 }
 
 impl JoinProgress {
@@ -69,6 +70,7 @@ impl JoinProgress {
             last_data: None,
             error: None,
             failed_after: None,
+            total_failed_after: None,
         }
     }
 
@@ -79,17 +81,22 @@ impl JoinProgress {
     }
 
     pub fn progress(&mut self, packets: usize, instances: usize, recovered_errors: usize) {
+        let advanced = packets > self.packets
+            || instances > self.instances
+            || recovered_errors > self.recovered_errors;
         if packets > 0 {
             self.stage(JoinStage::Receiving);
         }
         self.packets = self.packets.max(packets);
         self.instances = self.instances.max(instances);
         self.recovered_errors = self.recovered_errors.max(recovered_errors);
-        self.last_data = Some(Instant::now());
+        if advanced {
+            self.last_data = Some(Instant::now());
+        }
     }
 
     pub fn elapsed(&self) -> Duration {
-        self.started.elapsed()
+        self.total_failed_after.unwrap_or_else(|| self.started.elapsed())
     }
 
     /// The place was looked up and has Team Create on.
@@ -107,10 +114,25 @@ impl JoinProgress {
         if self.lookup.is_none() {
             self.lookup = Some(self.stage_started.elapsed());
         }
-        if self.stage.is_some_and(|c| c >= s) {
-            return;
-        }
         if let Some(c) = self.stage {
+            if c == s {
+                return;
+            }
+            if c > s {
+                // Connection retry rolled back to an earlier stage (e.g. Connecting).
+                self.done.retain(|(d, _)| *d < s);
+                self.stage = Some(s);
+                self.stage_started = Instant::now();
+                self.waiting = None;
+                self.last_data = None;
+                if s < JoinStage::Receiving {
+                    self.packets = 0;
+                    self.instances = 0;
+                    self.recovered_errors = 0;
+                    self.batches = 0;
+                }
+                return;
+            }
             self.done.push((c, self.stage_started.elapsed()));
         }
         self.stage = Some(s);
@@ -143,6 +165,7 @@ impl JoinProgress {
     pub fn fail(&mut self, e: String) {
         if self.error.is_none() {
             self.failed_after = Some(self.stage_started.elapsed());
+            self.total_failed_after = Some(self.started.elapsed());
             self.error = Some(e);
         }
     }
@@ -325,12 +348,14 @@ impl Editor {
                                     Some((n, _)) => format!("Waiting for Roblox to start the server (check {n})"),
                                     None => "Requesting a Team Create server…".into(),
                                 }),
-                                JoinStage::Connecting if now => {
-                                    Some("Opening live connection to the Team Create server".into())
-                                }
-                                JoinStage::Handshake if now => {
-                                    Some("Waiting for the server to start sending the place".into())
-                                }
+                                JoinStage::Connecting if now => Some(match &j.waiting {
+                                    Some((_, m)) if !m.is_empty() => m.clone(),
+                                    _ => "Opening live connection to the Team Create server".into(),
+                                }),
+                                JoinStage::Handshake if now => Some(match &j.waiting {
+                                    Some((_, m)) if !m.is_empty() => m.clone(),
+                                    _ => "Waiting for the server to start sending the place".into(),
+                                }),
                                 JoinStage::Receiving if now || j.batches > 0 || j.packets > 0 => Some(format!(
                                     "{} instances · {} packets{}{}",
                                     thousands(j.instances),
@@ -414,7 +439,7 @@ impl Editor {
                 // Footer.
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Elapsed {}", secs(j.started.elapsed()))).size(12.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(format!("Elapsed {}", secs(j.elapsed()))).size(12.0).color(theme::TEXT_DIM));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if j.error.is_some() { "Close" } else { "Cancel" };
                         if ui.add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0))).clicked() {
@@ -443,7 +468,9 @@ impl Editor {
                     });
                 });
             });
-        ctx.request_repaint_after(Duration::from_millis(100));
+        if j.error.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         if retry {
             self.cancel_join();
             self.open_cloud(place_id, version, as_copy);
@@ -459,11 +486,11 @@ impl Editor {
     /// its worker) and closes the dialog.
     pub fn cancel_join(&mut self) {
         let failed = self.cloud.join.take().is_some_and(|j| j.error.is_some());
+        if self.live_join_pending() {
+            self.cloud.drop_live();
+        }
+        self.cloud.cancel_open();
         if !failed {
-            if self.live_join_pending() {
-                self.cloud.drop_live();
-            }
-            self.cloud.cancel_open();
             self.info("Cancelled opening the place");
         }
     }

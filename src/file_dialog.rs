@@ -50,7 +50,7 @@ pub enum Purpose {
     TemplateThumb(String),
     /// … another place file for one of the person's templates.
     TemplateReplace(String),
-    /// File > Import (3D Models: .obj, .fbx, .glb, .gltf).
+    /// File > Import (3D Models: .glb, .gltf, .fbx, .obj, .stl, .ply, .mesh, .zip).
     Import3D,
     /// File > Import Animation (.fbx, .glb, .gltf, .rbxm, .rbxmx).
     ImportAnimation,
@@ -110,6 +110,19 @@ impl Request {
     pub fn set_title(mut self, title: &str) -> Self {
         self.title = Some(title.to_string());
         self
+    }
+
+    /// Supported 3D model file extensions for File > Import 3D.
+    pub const IMPORT_3D_EXTENSIONS: &'static [&'static str] = &[
+        "glb", "gltf", "fbx", "obj", "stl", "ply", "mesh", "zip",
+    ];
+
+    /// Standard Open dialog request for importing 3D models (`.glb`, `.gltf`,
+    /// `.fbx`, `.obj`, `.stl`, `.ply`, `.mesh`, `.zip`).
+    pub fn import_3d(title: &str) -> Self {
+        Self::new()
+            .set_title(title)
+            .add_filter("3D Models", Self::IMPORT_3D_EXTENSIONS)
     }
 
     /// Standard Save dialog request for exporting Wavefront `.obj` (+ `.mtl`).
@@ -351,5 +364,18 @@ mod tests {
         assert!(r.accepts(std::path::Path::new("a/b.RBXL")));
         assert!(!r.accepts(std::path::Path::new("a/b.rbxm")));
         assert!(Request::new().accepts(std::path::Path::new("anything")));
+
+        let import_req = Request::import_3d("Import 3D Model");
+        for ext in ["glb", "gltf", "fbx", "obj", "stl", "ply", "mesh", "zip"] {
+            assert!(
+                import_req.accepts(std::path::Path::new(&format!("model.{ext}"))),
+                "import_3d should accept .{ext}"
+            );
+            assert!(
+                import_req.accepts(std::path::Path::new(&format!("MODEL.{}", ext.to_ascii_uppercase()))),
+                "import_3d should accept uppercase .{ext}"
+            );
+        }
+        assert!(!import_req.accepts(std::path::Path::new("notes.txt")));
     }
 }

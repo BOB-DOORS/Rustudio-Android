@@ -42,6 +42,7 @@ impl Prop {
         match self {
             Prop::Int(i) => Some(*i),
             Prop::Float(f) => Some(*f as i64),
+            Prop::Bool(b) => Some(if *b { 1 } else { 0 }),
             _ => None,
         }
     }
@@ -350,8 +351,8 @@ impl<'a> AsciiParser<'a> {
             if c == b'"' {
                 return Ok(out);
             }
-            if c == b'\\' && self.pos < self.b.len() && self.b[self.pos] == b'"' {
-                out.push(b'"');
+            if c == b'\\' && self.pos < self.b.len() && matches!(self.b[self.pos], b'"' | b'\\') {
+                out.push(self.b[self.pos]);
                 self.pos += 1;
             } else {
                 out.push(c);
@@ -476,27 +477,30 @@ impl<'a> AsciiParser<'a> {
         if depth > 64 {
             return Err("FBX: nodes nested too deeply".into());
         }
-        self.skip_ws_and_comments();
-        let Some(c) = self.peek() else {
-            return Ok(None);
-        };
-        if c == b'}' {
-            return Ok(None);
-        }
-        let start_pos = self.pos;
-        let name = self.parse_token().to_string();
-        if name.is_empty() {
-            self.pos += 1;
-            return self.parse_node(depth);
-        }
-        self.skip_ws_and_comments();
-        if self.peek() != Some(b':') {
-            if self.pos == start_pos {
-                self.pos += 1;
+        let name = loop {
+            self.skip_ws_and_comments();
+            let Some(c) = self.peek() else {
+                return Ok(None);
+            };
+            if c == b'}' {
+                return Ok(None);
             }
-            return self.parse_node(depth);
-        }
-        self.pos += 1; // consume ':'
+            let start_pos = self.pos;
+            let tok = self.parse_token().to_string();
+            if tok.is_empty() {
+                self.pos += 1;
+                continue;
+            }
+            self.skip_ws_and_comments();
+            if self.peek() != Some(b':') {
+                if self.pos == start_pos {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            self.pos += 1; // consume ':'
+            break tok;
+        };
 
         let mut props = Vec::new();
         let mut array_hint = false;
@@ -966,21 +970,37 @@ fn geometry_with_control_points(g: &Node, m: DMat4) -> (Geometry, Vec<usize>, Ve
 }
 
 fn subtype_str(n: &Node) -> String {
+    let idx = if n.props.first().and_then(|p| p.as_i64()).is_some() {
+        2
+    } else {
+        1
+    };
     n.props
-        .get(2)
+        .get(idx)
         .and_then(|p| p.as_str())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .unwrap_or_default()
 }
 
 fn mat4_to_rot_pos(m: DMat4) -> (glam::Mat3, Vec3) {
-    let pos = m.w_axis.truncate().as_vec3();
+    let raw_pos = m.w_axis.truncate().as_vec3();
+    let pos = if raw_pos.is_finite() { raw_pos } else { Vec3::ZERO };
     let x = m.x_axis.truncate().normalize_or_zero().as_vec3();
     let y = m.y_axis.truncate().normalize_or_zero().as_vec3();
     let z = m.z_axis.truncate().normalize_or_zero().as_vec3();
-    let rot = if x.length_squared() > 1e-6 && y.length_squared() > 1e-6 && z.length_squared() > 1e-6
+    let rot = if x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.length_squared() > 1e-6
+        && y.length_squared() > 1e-6
+        && z.length_squared() > 1e-6
     {
-        glam::Mat3::from_cols(x, y, z)
+        let candidate = glam::Mat3::from_cols(x, y, z);
+        if candidate.determinant() < 0.0 {
+            glam::Mat3::from_cols(x, y, -z)
+        } else {
+            candidate
+        }
     } else {
         glam::Mat3::IDENTITY
     };
@@ -1247,11 +1267,8 @@ fn extract_fbx_material(
     };
     let mp = mat_node.props70();
     if let Some(c) = mp.get("DiffuseColor").filter(|c| c.len() >= 3) {
-        out.color = Some([
-            c[0].as_f64().unwrap_or(1.0) as f32,
-            c[1].as_f64().unwrap_or(1.0) as f32,
-            c[2].as_f64().unwrap_or(1.0) as f32,
-        ]);
+        let ch = |i: usize| c[i].as_f64().filter(|v| v.is_finite()).unwrap_or(1.0) as f32;
+        out.color = Some([ch(0), ch(1), ch(2)]);
     }
     let mut claimed_non_diffuse: HashSet<i64> = HashSet::new();
     if let Some(ops) = op_children.get(&mat_id) {
@@ -1339,16 +1356,60 @@ pub fn import_with_base_dir(
         .get("UpAxisSign")
         .and_then(|v| v.first()?.as_i64())
         .unwrap_or(1);
-    let up_fix = match (up_axis, up_sign) {
-        (2, s) if s >= 0 => DMat4::from_rotation_x(-std::f64::consts::FRAC_PI_2),
-        (2, _) => DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2),
-        (0, s) if s >= 0 => DMat4::from_rotation_z(std::f64::consts::FRAC_PI_2),
-        (0, _) => DMat4::from_rotation_z(-std::f64::consts::FRAC_PI_2),
-        (1, s) if s < 0 => DMat4::from_rotation_z(std::f64::consts::PI),
-        _ => DMat4::IDENTITY,
+    let front_axis = global_props
+        .get("FrontAxis")
+        .and_then(|v| v.first()?.as_i64());
+    let front_sign = global_props
+        .get("FrontAxisSign")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let coord_axis = global_props
+        .get("CoordAxis")
+        .and_then(|v| v.first()?.as_i64());
+    let coord_sign = global_props
+        .get("CoordAxisSign")
+        .and_then(|v| v.first()?.as_i64())
+        .unwrap_or(1);
+    let axis_vec = |axis: i64, sign: i64| -> DVec3 {
+        let s = if sign < 0 { -1.0 } else { 1.0 };
+        match axis {
+            0 => DVec3::new(s, 0.0, 0.0),
+            1 => DVec3::new(0.0, s, 0.0),
+            2 => DVec3::new(0.0, 0.0, s),
+            _ => DVec3::ZERO,
+        }
+    };
+    let axis_fix = match (coord_axis, up_axis, front_axis) {
+        (Some(ca), ua, Some(fa))
+            if (0..=2).contains(&ca)
+                && (0..=2).contains(&ua)
+                && (0..=2).contains(&fa)
+                && ca != ua
+                && ca != fa
+                && ua != fa =>
+        {
+            // Map source (CoordAxis, UpAxis, FrontAxis) -> canonical (+X, +Y, +Z).
+            let r0 = axis_vec(ca, coord_sign);
+            let r1 = axis_vec(ua, up_sign);
+            let r2 = axis_vec(fa, front_sign);
+            DMat4::from_cols(
+                glam::DVec4::new(r0.x, r1.x, r2.x, 0.0),
+                glam::DVec4::new(r0.y, r1.y, r2.y, 0.0),
+                glam::DVec4::new(r0.z, r1.z, r2.z, 0.0),
+                glam::DVec4::new(0.0, 0.0, 0.0, 1.0),
+            )
+        }
+        _ => match (up_axis, up_sign) {
+            (2, s) if s >= 0 => DMat4::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+            (2, _) => DMat4::from_rotation_x(std::f64::consts::FRAC_PI_2),
+            (0, s) if s >= 0 => DMat4::from_rotation_z(std::f64::consts::FRAC_PI_2),
+            (0, _) => DMat4::from_rotation_z(-std::f64::consts::FRAC_PI_2),
+            (1, s) if s < 0 => DMat4::from_rotation_z(std::f64::consts::PI),
+            _ => DMat4::IDENTITY,
+        },
     };
     let to_roblox = DMat4::from_rotation_y(std::f64::consts::PI)
-        * up_fix
+        * axis_fix
         * DMat4::from_scale(DVec3::splat(unit / 100.0));
 
     let mut by_id: HashMap<i64, &Node> = HashMap::new();
@@ -1678,7 +1739,8 @@ pub fn import_with_base_dir(
         // Per-geometry (geometry_id, corner_control_points) for skinning.
         let mut geo_chunks: Vec<(i64, Vec<usize>)> = Vec::new();
         // GeometricTranslation/Rotation/Scaling apply only to this node's own Geometry.
-        let xform = to_roblox * world * geometric_matrix(&props);
+        let mesh_world_geo = world * geometric_matrix(&props);
+        let xform = to_roblox * mesh_world_geo;
         for g_id in &geo_ids {
             let (g_part, cp_indices, mat_indices) = geometry_with_control_points(by_id[g_id], xform);
             if !g_part.positions.is_empty() {
@@ -1739,15 +1801,25 @@ pub fn import_with_base_dir(
                         };
                         let indexes = ints(cl_node.child("Indexes"));
                         let weights = floats(cl_node.child("Weights"));
-                        let tl = floats(cl_node.child("TransformLink"));
-                        let transform_link = if tl.len() >= 16 {
+                        let parse_mat4 = |node_opt: Option<&Node>| -> Option<DMat4> {
+                            let vals = floats(node_opt);
+                            if vals.len() < 16 || !vals[..16].iter().all(|v| v.is_finite()) {
+                                return None;
+                            }
                             let mut arr = [0.0f64; 16];
-                            arr.copy_from_slice(&tl[..16]);
+                            arr.copy_from_slice(&vals[..16]);
                             Some(DMat4::from_cols_array(&arr))
-                        } else {
-                            None
                         };
-                        if let Some(m) = transform_link {
+                        let transform_link = parse_mat4(cl_node.child("TransformLink"));
+                        let transform_mesh = parse_mat4(cl_node.child("Transform"));
+                        let effective_link = match (transform_link, transform_mesh) {
+                            (Some(tl), Some(tm)) if tm.determinant().abs() > 1e-12 => {
+                                Some(mesh_world_geo * tm.inverse() * tl)
+                            }
+                            (Some(tl), _) => Some(tl),
+                            _ => None,
+                        };
+                        if let Some(m) = effective_link {
                             bone_link_xform.entry(bone_id).or_insert(m);
                         }
                         if bone_set.insert(bone_id) {
@@ -3348,5 +3420,253 @@ Connections: {{
         let nodes_b64 = import(&fbx_b64).expect("import FBX with base64-in-Raw Video.Content");
         let (_, decoded) = nodes_b64[0].texture.as_ref().expect("decoded raw base64 PNG");
         assert!(decoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn fbx_global_settings_axes_and_unit_scale() {
+        // Test 1: Left-handed Y-up (Coord=+X, Up=+Y, Front=-Z) with UnitScaleFactor=100 (meters).
+        // A vertex at (1, 2, 3) in meters:
+        // axis_fix maps (x, y, z) -> (x, y, -z) = (1, 2, -3).
+        // Ry(180°) maps (1, 2, -3) -> (-1, 2, 3).
+        // UnitScaleFactor=100 -> scale = 100/100 = 1.0, so output is (-1, 2, 3).
+        // Determinant of axis_fix is -1, so triangle winding must flip.
+        let ascii_lh = r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {
+    FBXVersion: 7400
+}
+GlobalSettings: {
+    Properties70: {
+        P: "UnitScaleFactor", "double", "Number", "", 100
+        P: "UpAxis", "int", "Integer", "", 1
+        P: "UpAxisSign", "int", "Integer", "", 1
+        P: "FrontAxis", "int", "Integer", "", 2
+        P: "FrontAxisSign", "int", "Integer", "", -1
+        P: "CoordAxis", "int", "Integer", "", 0
+        P: "CoordAxisSign", "int", "Integer", "", 1
+    }
+}
+Objects: {
+    Geometry: 10, "Geometry::Tri", "Mesh" {
+        Vertices: *9 {
+            a: 0,0,0, 1,0,0, 0,1,3
+        }
+        PolygonVertexIndex: *3 {
+            a: 0, 1, -3
+        }
+    }
+    Model: 20, "Model::Tri", "Mesh" {
+        Properties70: {}
+    }
+}
+Connections: {
+    C: "OO", 10, 20
+    C: "OO", 20, 0
+}
+"#;
+        let nodes = import(ascii_lh.as_bytes()).unwrap();
+        let g = nodes[0].mesh.as_ref().unwrap();
+        assert_eq!(g.positions.len(), 3);
+        // Because det < 0, winding flipped: [v0, v2, v1] -> (0,0,0), (0,1,3), (-1,0,0).
+        assert!((g.positions[0] - Vec3::new(0.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((g.positions[1] - Vec3::new(0.0, 1.0, 3.0)).length() < 1e-4);
+        assert!((g.positions[2] - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4);
+
+        // Test 2: Unreal-style Z-up with +Y front and -X right (Coord=0/-1, Up=2/+1, Front=1/+1).
+        // Vertex (0, 200, 100) cm:
+        // axis_fix maps (-x, z, y) = (0, 100, 200) cm -> (0, 1, 2) m -> Ry(180°) -> (0, 1, -2).
+        let ascii_zup = r#"; FBX 7.4.0 project file
+GlobalSettings: {
+    Properties70: {
+        P: "UnitScaleFactor", "double", "Number", "", 1
+        P: "UpAxis", "int", "Integer", "", 2
+        P: "UpAxisSign", "int", "Integer", "", 1
+        P: "FrontAxis", "int", "Integer", "", 1
+        P: "FrontAxisSign", "int", "Integer", "", 1
+        P: "CoordAxis", "int", "Integer", "", 0
+        P: "CoordAxisSign", "int", "Integer", "", -1
+    }
+}
+Objects: {
+    Geometry: 10, "Geometry::Tri", "Mesh" {
+        Vertices: *9 {
+            a: 0,200,100, 100,200,100, 0,200,200
+        }
+        PolygonVertexIndex: *3 {
+            a: 0, 1, -3
+        }
+    }
+    Model: 20, "Model::Tri", "Mesh" { Properties70: {} }
+}
+Connections: {
+    C: "OO", 10, 20
+    C: "OO", 20, 0
+}
+"#;
+        let nodes2 = import(ascii_zup.as_bytes()).unwrap();
+        let g2 = nodes2[0].mesh.as_ref().unwrap();
+        assert!((g2.positions[0] - Vec3::new(0.0, 1.0, -2.0)).length() < 1e-4, "{:?}", g2.positions[0]);
+    }
+
+    #[test]
+    fn fbx_rotation_order_pre_post_and_bool_rotation_active() {
+        // Verify RotationActive stored as Prop::Bool(true) activates RotationOrder=5 (ZYX),
+        // and PreRotation / PostRotation follow Rpre * R * Rpost^-1.
+        let mut props: HashMap<String, Vec<Prop>> = HashMap::new();
+        props.insert("RotationActive".into(), vec![Prop::Bool(true)]);
+        props.insert("RotationOrder".into(), vec![Prop::Int(5)]); // ZYX
+        props.insert(
+            "Lcl Rotation".into(),
+            vec![Prop::Float(90.0), Prop::Float(90.0), Prop::Float(0.0)],
+        );
+        let m_zyx = local_matrix(&props);
+        let expected_zyx = euler_ordered(DVec3::new(90.0, 90.0, 0.0), 5);
+        for c in 0..4 {
+            assert!((m_zyx.col(c) - expected_zyx.col(c)).length() < 1e-9);
+        }
+
+        // With PreRotation = (0, 90, 0) and PostRotation = (0, 90, 0), Lcl Rotation = 0:
+        // Rpre * I * Rpost^-1 = Identity!
+        let mut pp: HashMap<String, Vec<Prop>> = HashMap::new();
+        pp.insert("PreRotation".into(), vec![Prop::Float(0.0), Prop::Float(90.0), Prop::Float(0.0)]);
+        pp.insert("PostRotation".into(), vec![Prop::Float(0.0), Prop::Float(90.0), Prop::Float(0.0)]);
+        let m_cancel = local_matrix(&pp);
+        for c in 0..4 {
+            assert!((m_cancel.col(c) - DMat4::IDENTITY.col(c)).length() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn fbx_by_polygon_multi_material_split() {
+        let ascii = r#"; FBX 7.4.0 project file
+Objects: {
+    Geometry: 10, "Geometry::Multi", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 100,0,0, 0,100,0, 100,100,0
+        }
+        PolygonVertexIndex: *6 {
+            a: 0, 1, -3, 1, 3, -3
+        }
+        LayerElementMaterial: 0 {
+            MappingInformationType: "ByPolygon"
+            ReferenceInformationType: "IndexToDirect"
+            Materials: *2 {
+                a: 0, 1
+            }
+        }
+    }
+    Model: 20, "Model::Multi", "Mesh" { Properties70: {} }
+    Material: 30, "Material::Red", "" {
+        Properties70: {
+            P: "DiffuseColor", "Color", "", "A", 1.0, 0.0, 0.0
+        }
+    }
+    Material: 31, "Material::Blue", "" {
+        Properties70: {
+            P: "DiffuseColor", "Color", "", "A", 0.0, 0.0, 1.0
+        }
+    }
+}
+Connections: {
+    C: "OO", 10, 20
+    C: "OO", 30, 20
+    C: "OO", 31, 20
+    C: "OO", 20, 0
+}
+"#;
+        let nodes = import(ascii.as_bytes()).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "Multi_Red");
+        assert_eq!(nodes[0].color, Some([1.0, 0.0, 0.0]));
+        assert_eq!(nodes[0].mesh.as_ref().unwrap().positions.len(), 3);
+        assert_eq!(nodes[1].name, "Multi_Blue");
+        assert_eq!(nodes[1].color, Some([0.0, 0.0, 1.0]));
+        assert_eq!(nodes[1].mesh.as_ref().unwrap().positions.len(), 3);
+    }
+
+    #[test]
+    fn fbx_cluster_transform_matrix_and_link_bind_pose() {
+        // Mesh is currently at Lcl Translation (200, 0, 0) cm, while at bind time
+        // Transform was (100, 0, 0) cm and bone TransformLink was (100, 50, 0) cm.
+        // Effective bone bind in current mesh space = (200,0,0) - (100,0,0) + (100,50,0) = (200, 50, 0) cm
+        // -> in Roblox studs (180° Y, /100) = (-2.0, 0.5, 0.0).
+        let ascii = r#"; FBX 7.4.0 project file
+Objects: {
+    Geometry: 10, "Geometry::Body", "Mesh" {
+        Vertices: *9 { a: 0,0,0, 100,0,0, 0,100,0 }
+        PolygonVertexIndex: *3 { a: 0, 1, -3 }
+    }
+    Model: 20, "Model::Body", "Mesh" {
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 200.0, 0.0, 0.0
+        }
+    }
+    Model: 30, "Model::RootBone", "LimbNode" {
+        Properties70: {}
+    }
+    Deformer: 40, "Deformer::Skin", "Skin" {}
+    Deformer: 50, "SubDeformer::Cluster", "Cluster" {
+        Indexes: *3 { a: 0, 1, 2 }
+        Weights: *3 { a: 1.0, 1.0, 1.0 }
+        Transform: *16 { a: 1,0,0,0, 0,1,0,0, 0,0,1,0, 100,0,0,1 }
+        TransformLink: *16 { a: 1,0,0,0, 0,1,0,0, 0,0,1,0, 100,50,0,1 }
+    }
+}
+Connections: {
+    C: "OO", 10, 20
+    C: "OO", 20, 0
+    C: "OO", 30, 0
+    C: "OO", 40, 10
+    C: "OO", 50, 40
+    C: "OO", 30, 50
+}
+"#;
+        let nodes = import(ascii.as_bytes()).unwrap();
+        let body = nodes.iter().find(|n| n.name == "Body").unwrap();
+        let skin = body.skin.as_ref().unwrap();
+        assert_eq!(skin.bones.len(), 1);
+        assert_eq!(skin.bones[0].name, "RootBone");
+        assert!(
+            (skin.bones[0].pos - Vec3::new(-2.0, 0.5, 0.0)).length() < 1e-4,
+            "got {:?}",
+            skin.bones[0].pos
+        );
+    }
+
+    #[test]
+    fn fbx_v6100_ascii_and_malformed_punctuation_no_stack_overflow() {
+        // Legacy FBX 6.1 ASCII: Properties60, 2-prop Model/Deformer (no numeric ID),
+        // inline Vertices/PolygonVertexIndex directly inside Model, and escaped backslash in string.
+        let v61 = r#"; FBX 6.1.0 project file
+FBXHeaderExtension: {
+    FBXVersion: 6100
+}
+Objects: {
+    Model: "Model::LegacyCube", "Mesh" {
+        Properties60: {
+            Property: "Lcl Translation", "Lcl Translation", "A+", 100, 0, 0
+            Property: "Note", "KString", "", "C:\\dir\\"
+        }
+        Vertices: 0,0,0, 100,0,0, 0,100,0
+        PolygonVertexIndex: 0,1,-3
+    }
+    Model: "Model::Hip", "LimbNode" {
+        Properties60: {}
+    }
+}
+Connections: {
+    Connect: "OO", "Model::LegacyCube", "Model::Scene"
+    Connect: "OO", "Model::Hip", "Model::Scene"
+}
+"#;
+        let nodes = import(v61.as_bytes()).unwrap();
+        let cube = nodes.iter().find(|n| n.name == "LegacyCube").unwrap();
+        assert_eq!(cube.mesh.as_ref().unwrap().positions.len(), 3);
+        let hip = nodes.iter().find(|n| n.name == "Hip").unwrap();
+        assert!(hip.is_bone, "FBX 6.1 2-prop LimbNode must be recognized as bone");
+
+        // 50,000 stray commas must not stack-overflow the ASCII parser.
+        let mut nasty = String::from("; FBX 7.4.0\n");
+        nasty.push_str(&",".repeat(50_000));
+        assert!(parse(nasty.as_bytes()).is_err());
     }
 }

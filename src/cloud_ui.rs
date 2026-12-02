@@ -186,6 +186,7 @@ enum Msg {
     UniverseConfig(u64, Result<serde_json::Value, String>),
     UniverseConfigSaved {
         universe_id: u64,
+        root_place_id: u64,
         new_name: Option<String>,
         avatar_type: Option<u32>,
         result: Result<(), String>,
@@ -617,6 +618,12 @@ fn cloud_ui_rename_and_picker_recent_display_names_sync() {
         local_copy: false,
     };
     assert_eq!(picker_recent_display_names(&ui, &subplace), ("Arena", "EXFIL [Release]"));
+
+    ui.live_origin = Some(subplace.clone());
+    ui.rename_place(800, 802, "  Boss Arena  ");
+    assert_eq!(ui.places[&800].as_ref().unwrap()[1].name, "Boss Arena");
+    assert_eq!(ui.live_origin.as_ref().unwrap().name, "Boss Arena");
+    assert_eq!(ui.places[&800].as_ref().unwrap()[0].name, "EXFIL [Release]");
 }
 
 impl CloudUi {
@@ -780,6 +787,42 @@ impl CloudUi {
                 {
                     o.name = trimmed.to_string();
                 }
+            }
+        }
+    }
+
+    /// Updates any loaded `CloudPlace` and live Team Create origin entries
+    /// matching `place_id` in place (e.g. after renaming a place in Asset Manager).
+    pub fn rename_place(&mut self, universe_id: u64, place_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if place_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        if universe_id > 0 {
+            if let Some(Ok(places)) = self.places.get_mut(&universe_id) {
+                for place in places.iter_mut() {
+                    if place.id == place_id {
+                        place.name = trimmed.to_string();
+                    }
+                }
+            }
+        } else {
+            for res in self.places.values_mut() {
+                if let Ok(places) = res {
+                    for place in places.iter_mut() {
+                        if place.id == place_id {
+                            place.name = trimmed.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(o) = self.live_origin.as_mut().filter(|o| o.place_id == place_id) {
+            o.name = trimmed.to_string();
+        }
+        if let Some(live) = self.live.as_mut() {
+            if let Some(o) = live.origin.as_mut().filter(|o| o.place_id == place_id) {
+                o.name = trimmed.to_string();
             }
         }
     }
@@ -1446,7 +1489,7 @@ impl Editor {
                         ctx.request_repaint();
                     }
                 }
-                Msg::UniverseConfigSaved { universe_id, new_name, avatar_type, result } => {
+                Msg::UniverseConfigSaved { universe_id, root_place_id, new_name, avatar_type, result } => {
                     if self.cloud.exp_settings.loaded_universe == Some(universe_id) {
                         self.cloud.exp_settings.saving = false;
                     }
@@ -1454,15 +1497,17 @@ impl Editor {
                         Ok(()) => {
                             if let Some(name) = new_name {
                                 let mut updated_place_id = 0;
-                                let mut updated_root_place_id = 0;
+                                let mut updated_root_place_id = root_place_id;
                                 let mut is_root_place = false;
                                 let mut is_local_copy = false;
                                 if let Some(o) = self.game.doc.cloud.as_mut().filter(|o| o.universe_id == universe_id) {
                                     o.experience = name.clone();
                                     updated_place_id = o.place_id;
-                                    updated_root_place_id = o.root_place_id;
+                                    if updated_root_place_id == 0 {
+                                        updated_root_place_id = o.root_place_id;
+                                    }
                                     is_local_copy = o.local_copy;
-                                    is_root_place = o.root_place_id > 0 && o.place_id == o.root_place_id;
+                                    is_root_place = updated_root_place_id > 0 && o.place_id == updated_root_place_id;
                                     if is_root_place {
                                         o.name = name.clone();
                                     }
@@ -1477,23 +1522,31 @@ impl Editor {
                                 for tab in &mut self.open_places {
                                     if let Some(o) = tab.cloud_origin.as_mut().filter(|o| o.universe_id == universe_id) {
                                         o.experience = name.clone();
-                                        if o.root_place_id > 0 && o.place_id == o.root_place_id {
+                                        if updated_root_place_id == 0 && o.root_place_id > 0 {
+                                            updated_root_place_id = o.root_place_id;
+                                        }
+                                        if updated_root_place_id > 0 && o.place_id == updated_root_place_id {
                                             o.name = name.clone();
                                             tab.title = name.clone();
-                                            if updated_root_place_id == 0 {
-                                                updated_root_place_id = o.root_place_id;
-                                            }
                                         }
                                     }
                                 }
+                                let cache_place_id = if updated_root_place_id > 0 {
+                                    updated_root_place_id
+                                } else {
+                                    updated_place_id
+                                };
                                 let _ = self.cloud.cache.update_name(
-                                    updated_place_id,
+                                    cache_place_id,
                                     universe_id,
-                                    is_root_place.then_some(name.as_str()),
+                                    (updated_root_place_id > 0).then_some(name.as_str()),
                                     Some(name.as_str()),
                                 );
                                 self.cloud.rename_experience(universe_id, updated_root_place_id, &name);
                                 self.start.rename_experience(universe_id, &name);
+                                if updated_root_place_id > 0 {
+                                    self.asset_manager.rename_place(universe_id, updated_root_place_id, &name);
+                                }
                             }
                             if let Some(av) = avatar_type {
                                 if self.cloud.exp_settings.loaded_universe == Some(universe_id) {
@@ -5060,6 +5113,7 @@ impl Editor {
                         });
                     let _ = tx.send(Msg::UniverseConfigSaved {
                         universe_id: u,
+                        root_place_id,
                         new_name: Some(name),
                         avatar_type: None,
                         result,
@@ -5085,6 +5139,7 @@ impl Editor {
                         .and_then(|a| a.patch_universe_config(u, patch).map_err(|e| e.0));
                     let _ = tx.send(Msg::UniverseConfigSaved {
                         universe_id: u,
+                        root_place_id: 0,
                         new_name: None,
                         avatar_type: None,
                         result,
@@ -5126,6 +5181,7 @@ impl Editor {
                         .and_then(|a| a.patch_universe_config(u, patch).map_err(|e| e.0));
                     let _ = tx.send(Msg::UniverseConfigSaved {
                         universe_id: u,
+                        root_place_id: 0,
                         new_name: None,
                         avatar_type: Some(v),
                         result,

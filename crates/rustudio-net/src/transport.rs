@@ -48,7 +48,13 @@ impl DialPlan {
             relays: js
                 .udmux_endpoints
                 .iter()
-                .map(|e| (e.address.clone(), e.port))
+                .map(|e| {
+                    let relay_port = match choice {
+                        TransportChoice::RbxTransport => port,
+                        TransportChoice::RakNet => e.port,
+                    };
+                    (e.address.clone(), relay_port)
+                })
                 .collect(),
             direct_server_return: js.direct_server_return,
         }
@@ -86,7 +92,8 @@ impl QuicTarget {
         let b64 = base64::engine::general_purpose::STANDARD;
         let port = js
             .net_stack_port
-            .ok_or_else(|| NetError::JoinScript("no NetStackPort".into()))?;
+            .filter(|&p| p != 0)
+            .ok_or_else(|| NetError::JoinScript("no valid NetStackPort".into()))?;
         let rcc_ip: std::net::Ipv4Addr = js
             .machine_address
             .parse()
@@ -108,16 +115,33 @@ impl QuicTarget {
                     .collect()
             })
             .unwrap_or_default();
-        let mut relays: Vec<std::net::SocketAddr> = Vec::new();
+        let mut v4_relays: Vec<std::net::SocketAddr> = Vec::new();
+        let mut v6_relays: Vec<std::net::SocketAddr> = Vec::new();
         for e in &js.udmux_endpoints {
-            let ip: std::net::IpAddr = e
-                .address
-                .parse()
-                .map_err(|_| NetError::JoinScript("bad UDMUX address".into()))?;
+            let trimmed = e.address.trim();
+            let Ok(parsed) = trimmed.parse::<std::net::IpAddr>() else {
+                log::warn!("Skipping unparseable UDMUX endpoint address");
+                continue;
+            };
+            // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to IPv4 so RuppSocket
+            // (IPv4 UDP) can dial it and duplicate entries collapse cleanly.
+            let ip = match parsed {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map(std::net::IpAddr::V4)
+                    .unwrap_or(std::net::IpAddr::V6(v6)),
+                v4 => v4,
+            };
             let addr = std::net::SocketAddr::new(ip, port);
-            if !relays.contains(&addr) {
-                relays.push(addr);
+            let bucket = if addr.is_ipv4() { &mut v4_relays } else { &mut v6_relays };
+            if !bucket.contains(&addr) {
+                bucket.push(addr);
             }
+        }
+        let mut relays = v4_relays;
+        relays.extend(v6_relays);
+        if !js.udmux_endpoints.is_empty() && relays.is_empty() {
+            return Err(NetError::JoinScript("bad UDMUX address".into()));
         }
         if relays.is_empty() {
             relays.push(std::net::SocketAddr::new(std::net::IpAddr::V4(rcc_ip), port));
@@ -408,5 +432,67 @@ mod tests {
             err.to_string().contains("timed out") || err.to_string().contains("QUIC handshake"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn quic_target_rejects_zero_port_and_normalizes_ipv4_ipv6_relays() {
+        let zero_port = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":0,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg=="}"#,
+        )
+        .unwrap();
+        assert!(QuicTarget::all_from_join(&zero_port).is_err());
+
+        // Mix of IPv6, IPv4-mapped IPv6, duplicate IPv4, and a malformed entry:
+        // must normalize IPv4-mapped IPv6, dedupe, keep IPv4 first, and always use NetStackPort.
+        let mixed = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[
+                    {"Address":"2606:4700::1","Port":53640},
+                    {"Address":"not-an-ip","Port":53641},
+                    {"Address":"::ffff:128.116.63.33","Port":53642},
+                    {"Address":" 128.116.63.33 ","Port":53643},
+                    {"Address":"2606:4700::1","Port":53644}
+                ]}"#,
+        )
+        .unwrap();
+        let all = QuicTarget::all_from_join(&mixed).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].relay.to_string(), "128.116.63.33:64852");
+        assert_eq!(all[1].relay.to_string(), "[2606:4700::1]:64852");
+
+        // All-malformed UDMUX endpoints fail explicitly.
+        let all_bad = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"bad-host","Port":53640}]}"#,
+        )
+        .unwrap();
+        assert!(QuicTarget::all_from_join(&all_bad).is_err());
+    }
+
+    #[test]
+    fn pinned_cert_verifier_accepts_pinned_and_rejects_unpinned_or_empty() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let cert_bytes = b"synthetic-rcc-der-certificate";
+        let digest = ring::digest::digest(&ring::digest::SHA256, cert_bytes);
+        let hash: [u8; 32] = digest.as_ref().try_into().unwrap();
+        let cert = CertificateDer::from(&cert_bytes[..]);
+        let name = ServerName::try_from("10.1.2.3").unwrap();
+        let now = UnixTime::now();
+
+        let pinned = PinnedCert { hashes: vec![hash], algs };
+        assert!(pinned.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
+
+        let wrong = PinnedCert { hashes: vec![[0xaa; 32]], algs };
+        assert!(wrong.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+
+        let empty = PinnedCert { hashes: vec![], algs };
+        assert!(empty.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+        assert_eq!(ALPN, b"rbx-rtcio");
     }
 }

@@ -999,7 +999,7 @@ impl CloudApi {
                     }
                 });
         }
-        if is_placeholder_place_name(&origin.name) {
+        if is_placeholder_place_name(&origin.name) || origin.name == format!("Place {place_id}") {
             if let Ok(cfg) = self.get_place_config(place_id) {
                 let cfg_name = cfg.name.trim();
                 if !is_placeholder_place_name(cfg_name) {

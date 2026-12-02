@@ -1010,7 +1010,14 @@ impl Editor {
                 ui.close();
             }
             ui.separator();
-            let has_scene_parts = !self.game.scene.parts.is_empty();
+            let can_export_selection = can_export_explorer_row(
+                &self.game.doc,
+                &self.game.scene,
+                &self.game.doc.selection,
+                r,
+                selected,
+                self.explorer.multi_select,
+            );
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
@@ -1021,11 +1028,11 @@ impl Editor {
                     ui.close();
                 }
                 ui.separator();
-                if item(ui, "Export Selection as .obj…", has_scene_parts) {
+                if item(ui, "Export Selection as .obj…", can_export_selection) {
                     actions.push(RowAction::ExportSelectionObj);
                     ui.close();
                 }
-                if item(ui, "Export Selection as .glb…", has_scene_parts) {
+                if item(ui, "Export Selection as .glb…", can_export_selection) {
                     actions.push(RowAction::ExportSelectionGlb);
                     ui.close();
                 }
@@ -1178,6 +1185,27 @@ impl Editor {
             RowAction::CsgSeparate => self.csg_separate(),
         }
     }
+}
+
+/// Returns true if the effective Explorer selection for right-clicked row `r`
+/// contains at least one exportable 3D world part in `scene`.
+fn can_export_explorer_row(
+    doc: &Document,
+    scene: &rustudio_render::scene::Scene,
+    selection: &[Ref],
+    r: Ref,
+    selected: bool,
+    multi_select: bool,
+) -> bool {
+    if selected {
+        return crate::export_3d::selection_has_parts(doc, scene, selection);
+    }
+    if multi_select && !selection.is_empty() {
+        let mut effective = selection.to_vec();
+        effective.push(r);
+        return crate::export_3d::selection_has_parts(doc, scene, &effective);
+    }
+    crate::export_3d::selection_has_parts(doc, scene, &[r])
 }
 
 /// Formats an instance's full dot-separated path (e.g. `game.Workspace.Model.Part`).
@@ -1370,5 +1398,28 @@ mod tests {
             format_luau_path(&doc, part),
             r#"game:GetService("Workspace"):WaitForChild("My Model"):WaitForChild("Door \"A\"")"#
         );
+    }
+
+    #[test]
+    fn explorer_export_selection_enables_only_when_row_has_parts() {
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        let base_part = doc.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        let folder_with_mesh = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Props"));
+        let mesh_part = doc.insert(folder_with_mesh, InstanceBuilder::new("MeshPart").with_name("Crate"));
+        let empty_folder = doc.insert(ws, InstanceBuilder::new("Folder").with_name("Empty"));
+        let script = doc.insert(ws, InstanceBuilder::new("Script").with_name("Init"));
+        let mut scene = rustudio_render::scene::Scene::default();
+        scene.sync(&mut doc);
+
+        assert!(can_export_explorer_row(&doc, &scene, &[], model, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], base_part, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], folder_with_mesh, false, false));
+        assert!(can_export_explorer_row(&doc, &scene, &[], mesh_part, false, false));
+        assert!(!can_export_explorer_row(&doc, &scene, &[], empty_folder, false, false));
+        assert!(!can_export_explorer_row(&doc, &scene, &[], script, false, false));
+        // Multi-selecting an empty folder alongside an already-selected part stays enabled.
+        assert!(can_export_explorer_row(&doc, &scene, &[base_part], empty_folder, false, true));
     }
 }

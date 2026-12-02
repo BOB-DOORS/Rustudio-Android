@@ -2607,4 +2607,35 @@ Connections: {{\n\
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].mesh.positions.len(), 3);
     }
+
+    #[test]
+    fn detect_model_format_supports_stl_ply_and_ascii_fbx() {
+        // ASCII STL (even without extension, e.g. Android SAF)
+        let ascii_stl = b"solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n";
+        assert_eq!(Editor::detect_model_format(Path::new("cached_blob"), ascii_stl), "stl");
+        assert_eq!(Editor::detect_model_format(Path::new("part.STL"), b"not-yet-parsed"), "stl");
+
+        // Binary STL (80-byte header + 4-byte tri count=1 + 50-byte triangle = 134 bytes)
+        let mut bin_stl = vec![0u8; 80 + 4 + 50];
+        bin_stl[80..84].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(Editor::detect_model_format(Path::new("cached_blob"), &bin_stl), "stl");
+
+        // PLY (magic header without extension and by extension)
+        let ascii_ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+        assert_eq!(Editor::detect_model_format(Path::new("cached_blob"), ascii_ply), "ply");
+        assert_eq!(Editor::detect_model_format(Path::new("scan.PLY"), b"ply\r\n"), "ply");
+
+        // ASCII FBX without .fbx extension
+        let ascii_fbx = b"; FBX 7.4.0 project file\nObjects: {}\n";
+        assert_eq!(Editor::detect_model_format(Path::new("cached_blob"), ascii_fbx), "fbx");
+
+        // End-to-end parse_stl and parse_ply into ImportedMesh
+        let stl_meshes = crate::export_3d::parse_stl(Path::new("tri.stl"), ascii_stl).expect("parse_stl");
+        assert_eq!(stl_meshes.len(), 1);
+        assert_eq!(stl_meshes[0].positions.len(), 3);
+
+        let ply_meshes = crate::export_3d::parse_ply(Path::new("tri.ply"), ascii_ply).expect("parse_ply");
+        assert_eq!(ply_meshes.len(), 1);
+        assert_eq!(ply_meshes[0].positions.len(), 3);
+    }
 }

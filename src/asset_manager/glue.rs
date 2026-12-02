@@ -227,13 +227,22 @@ impl Editor {
             return;
         }
         let mut effective_universe = universe_id;
+        let mut updated_open_doc = None;
         if let Some(o) = self.game.doc.cloud.as_mut() {
             if o.place_id == place_id {
                 o.name = trimmed.to_string();
+                updated_open_doc = Some(o.local_copy);
                 if effective_universe == 0 {
                     effective_universe = o.universe_id;
                 }
             }
+        }
+        if let Some(is_local_copy) = updated_open_doc {
+            self.game.doc.title = if is_local_copy {
+                format!("{trimmed} (local copy)")
+            } else {
+                trimmed.to_string()
+            };
         }
         for tab in &mut self.open_places {
             if tab.place_id == place_id {
@@ -246,6 +255,7 @@ impl Editor {
                 }
             }
         }
+        self.cloud.rename_place(effective_universe, place_id, trimmed);
         let _ = self
             .cloud
             .cache

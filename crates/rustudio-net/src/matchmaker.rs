@@ -83,8 +83,7 @@ impl GameJoinResponse {
         let has_script = match self.join_script.as_ref() {
             Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
             Some(serde_json::Value::Object(map)) => !map.is_empty(),
-            Some(serde_json::Value::Null) | None => false,
-            Some(_) => true,
+            _ => false,
         };
         let has_url = self
             .join_script_url
@@ -350,6 +349,9 @@ impl<'a> Matchmaker<'a> {
                 Some(place_id),
                 remaining.min(std::time::Duration::from_secs(10)),
             );
+            if cancel.load(Ordering::Acquire) {
+                return Err(NetError::Other("Cancelled".into()));
+            }
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
                     last = format!("Temporary server error (HTTP {status}); retrying");
@@ -397,8 +399,7 @@ impl<'a> Matchmaker<'a> {
                 if resp.join_script.as_ref().is_some_and(|v| match v {
                     serde_json::Value::String(s) => !s.trim().is_empty(),
                     serde_json::Value::Object(m) => !m.is_empty(),
-                    serde_json::Value::Null => false,
-                    _ => true,
+                    _ => false,
                 }) {
                     let js = resp.join_script.as_ref().unwrap();
                     let raw = match js {
@@ -408,9 +409,15 @@ impl<'a> Matchmaker<'a> {
                     return Ok(JoinResult { join: resp.parse_join_script()?, raw: crate::Redacted::new(raw) });
                 }
                 if let Some(url) = resp.join_script_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(NetError::Other("Cancelled".into()));
+                    }
                     let owned = team_create_headers(self.session.profile.id, universe_id, Some(place_id));
                     let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
                     let (st, fetched) = self.session.get_with_headers(url, &borrowed)?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(NetError::Other("Cancelled".into()));
+                    }
                     if st == 200 {
                         let join = JoinScript::parse(&fetched).map_err(NetError::JoinScript)?;
                         return Ok(JoinResult { join, raw: crate::Redacted::new(fetched) });
@@ -627,6 +634,7 @@ fn describe_matchmaker_status(
     status_data: Option<&str>,
 ) -> String {
     let reason = match status {
+        2 => "Team Create server reported ready without join information",
         3 => "Team Create is disabled for this place",
         4 => "Roblox server error starting Team Create",
         5 => "Team Create session ended",
@@ -883,9 +891,28 @@ mod tests {
             "Too many join requests; please wait a moment (status 18: retryAfter=5)"
         );
         assert_eq!(
+            describe_matchmaker_status(2, None, None),
+            "Team Create server reported ready without join information (status 2)"
+        );
+        assert_eq!(
             describe_matchmaker_status(99, None, None),
             "Roblox rejected the Team Create request (status 99)"
         );
+    }
+
+    #[test]
+    fn non_object_join_script_values_are_not_treated_as_ready() {
+        for raw in [
+            r#"{"status":0,"joinScript":false}"#,
+            r#"{"status":0,"joinScript":0}"#,
+            r#"{"status":0,"joinScript":[]}"#,
+            r#"{"status":0,"joinScript":null}"#,
+            r#"{"status":0,"joinScript":"   "}"#,
+        ] {
+            let resp: GameJoinResponse = serde_json::from_str(raw).unwrap();
+            assert!(!resp.is_ready(), "must not treat {raw} as ready");
+            assert!(resp.is_waiting(), "must keep polling for {raw}");
+        }
     }
 
     #[test]

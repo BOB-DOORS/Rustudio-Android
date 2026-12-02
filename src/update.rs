@@ -9,7 +9,7 @@
 //! points it at another release feed (for testing).
 
 use crate::studio_ui::theme;
-use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+use egui::{CornerRadius, RichText, Sense, Stroke, Vec2};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -123,19 +123,20 @@ pub enum Action {
 
 /// Full-width primary accent button with a centered Tabler icon and bold label.
 fn hero_primary_button(ui: &mut egui::Ui, width: f32, icon: &str, label: &str) -> egui::Response {
+    let pal = theme::current();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
     let p = ui.painter();
     let fill = if resp.is_pointer_button_down_on() {
-        theme::SELECT_BG
+        pal.accent.gamma_multiply(0.85)
     } else if resp.hovered() {
-        theme::ACCENT_HOVER
+        pal.accent_hover
     } else {
-        theme::ACCENT
+        pal.accent
     };
     p.rect_filled(rect, CornerRadius::same(8), fill);
 
     let font = egui::FontId::proportional(14.0);
-    let galley = p.layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let galley = p.layout_no_wrap(label.to_string(), font, pal.text_on_accent);
     let icon_sz = 16.0;
     let gap = 8.0;
     let total_w = icon_sz + gap + galley.size().x;
@@ -144,42 +145,43 @@ fn hero_primary_button(ui: &mut egui::Ui, width: f32, icon: &str, label: &str) -
         egui::pos2(start_x + icon_sz * 0.5, rect.center().y),
         Vec2::splat(icon_sz),
     );
-    rustudio_engine::ti::paint(p, icon_rect, icon, Color32::WHITE);
+    rustudio_engine::ti::paint(p, icon_rect, icon, pal.text_on_accent);
     p.galley(
         egui::pos2(start_x + icon_sz + gap, rect.center().y - galley.size().y * 0.5),
         galley,
-        Color32::WHITE,
+        pal.text_on_accent,
     );
     resp
 }
 
-/// Full-width dark secondary button matching the Update Available hero card.
+/// Full-width secondary button matching the Update Available hero card.
 fn hero_secondary_button(ui: &mut egui::Ui, width: f32, label: &str) -> egui::Response {
+    let pal = theme::current();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
     let p = ui.painter();
     let fill = if resp.is_pointer_button_down_on() {
-        theme::ACTIVE_TAB
+        pal.tab_active
     } else if resp.hovered() {
-        theme::PILL_HOVER
+        pal.pill_hover
     } else {
-        Color32::from_rgb(34, 38, 49)
+        pal.pill_bg
     };
     p.rect_filled(rect, CornerRadius::same(8), fill);
     p.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, Color32::from_rgb(47, 53, 69)),
+        Stroke::new(1.0, pal.border),
         egui::StrokeKind::Inside,
     );
     let font = egui::FontId::proportional(13.5);
-    let galley = p.layout_no_wrap(label.to_string(), font, theme::TEXT);
+    let galley = p.layout_no_wrap(label.to_string(), font, pal.text);
     p.galley(
         egui::pos2(
             rect.center().x - galley.size().x * 0.5,
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        theme::TEXT,
+        pal.text,
     );
     resp
 }
@@ -235,6 +237,7 @@ impl Updater {
             Stage::Downloading(_) => ctx.request_repaint_after(Duration::from_millis(100)),
             _ => {}
         }
+        let pal = theme::current();
         let mut action = Action::None;
         let mut close = false;
         let ours = env!("CARGO_PKG_VERSION");
@@ -247,9 +250,9 @@ impl Updater {
                 ui.set_min_size(screen.size());
                 ui.set_max_size(screen.size());
 
-                // Full-panel deep #0F1117 backdrop (consumes pointer events beneath).
+                // Full-panel themed canvas backdrop (consumes pointer events beneath).
                 let bg_resp = ui.allocate_rect(screen, Sense::click_and_drag());
-                ui.painter().rect_filled(bg_resp.rect, 0.0, theme::BG);
+                ui.painter().rect_filled(bg_resp.rect, 0.0, pal.canvas);
 
                 // Top-left Rustudio brand lockup (own bundled app icon + bold "rustudio").
                 let brand_pos = screen.min + Vec2::new(18.0, 14.0);
@@ -262,7 +265,7 @@ impl Updater {
                             RichText::new("rustudio")
                                 .size(15.5)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text),
                         );
                     });
                 });
@@ -297,12 +300,12 @@ impl Updater {
                                     Stage::Available(_) => (
                                         "Update Available",
                                         "A new version of Rustudio is ready to install.",
-                                        Color32::WHITE,
+                                        pal.text,
                                     ),
                                     Stage::Downloading(_) => (
                                         "Downloading Update",
                                         "Downloading the latest version of Rustudio…",
-                                        Color32::WHITE,
+                                        pal.text,
                                     ),
                                     Stage::Installed(_) => (
                                         "Update Ready",
@@ -311,12 +314,12 @@ impl Updater {
                                         } else {
                                             "Restart Rustudio to finish installing the update."
                                         },
-                                        Color32::WHITE,
+                                        pal.text,
                                     ),
                                     Stage::Failed(..) => (
                                         "Update Failed",
                                         "Something went wrong. Nothing was changed.",
-                                        theme::ERROR,
+                                        pal.danger,
                                     ),
                                     _ => unreachable!(),
                                 };
@@ -330,11 +333,11 @@ impl Updater {
                                 ui.label(
                                     RichText::new(subtitle)
                                         .size(13.5)
-                                        .color(theme::TEXT_DIM),
+                                        .color(pal.text_muted),
                                 );
                                 ui.add_space(22.0);
 
-                                // Rounded version info card (#191C24, 1px #2A2F3D border, 10px radius).
+                                // Rounded version info card.
                                 let rel = match &stage {
                                     Stage::Available(r)
                                     | Stage::Downloading(r)
@@ -344,8 +347,8 @@ impl Updater {
                                 };
 
                                 egui::Frame::new()
-                                    .fill(theme::CARD_BG)
-                                    .stroke(Stroke::new(1.0, theme::CARD_BORDER))
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(egui::Margin::symmetric(18, 14))
                                     .show(ui, |ui| {
@@ -357,7 +360,7 @@ impl Updater {
                                                     RichText::new(format!("Rustudio {}", rel.version))
                                                         .size(16.0)
                                                         .strong()
-                                                        .color(Color32::WHITE),
+                                                        .color(pal.text),
                                                 );
                                                 let meta = match rel.asset_size.filter(|&b| b > 0) {
                                                     Some(sz) => format!(
@@ -369,7 +372,7 @@ impl Updater {
                                                 ui.label(
                                                     RichText::new(meta)
                                                         .size(12.5)
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(pal.text_muted),
                                                 );
                                             });
                                             ui.with_layout(
@@ -378,16 +381,16 @@ impl Updater {
                                                     let notes_btn = egui::Button::new(
                                                         RichText::new("Release Notes")
                                                             .size(12.5)
-                                                            .color(theme::TEXT),
+                                                            .color(pal.text),
                                                     )
                                                     .fill(if self.show_notes {
-                                                        theme::ACTIVE_TAB
+                                                        pal.tab_active
                                                     } else {
-                                                        Color32::from_rgb(34, 38, 49)
+                                                        pal.pill_bg
                                                     })
                                                     .stroke(Stroke::new(
                                                         1.0,
-                                                        Color32::from_rgb(52, 58, 74),
+                                                        pal.border,
                                                     ))
                                                     .corner_radius(CornerRadius::same(6))
                                                     .min_size(Vec2::new(0.0, 30.0));
@@ -419,7 +422,7 @@ impl Updater {
                                                                 ui.label(
                                                                     RichText::new(notes.trim())
                                                                         .size(12.0)
-                                                                        .color(theme::TEXT),
+                                                                        .color(pal.text),
                                                                 );
                                                             },
                                                         );
@@ -433,7 +436,7 @@ impl Updater {
                                                                 egui::Button::new(
                                                                     RichText::new("Open on GitHub")
                                                                         .size(11.5)
-                                                                        .color(theme::ACCENT),
+                                                                        .color(pal.accent),
                                                                 )
                                                                 .frame(false),
                                                             )
@@ -453,14 +456,14 @@ impl Updater {
                                                 let f = self.progress.fraction();
                                                 let bar = egui::ProgressBar::new(f.unwrap_or(0.0))
                                                     .desired_height(6.0)
-                                                    .fill(theme::ACCENT)
+                                                    .fill(pal.accent)
                                                     .corner_radius(3);
                                                 ui.add(if f.is_none() { bar.animate(true) } else { bar });
                                                 ui.add_space(6.0);
                                                 ui.label(
                                                     RichText::new(progress_text(&self.progress))
                                                         .size(12.0)
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(pal.text_muted),
                                                 );
                                             }
                                             Stage::Failed(_, e) => {
@@ -468,7 +471,7 @@ impl Updater {
                                                 ui.label(
                                                     RichText::new(e)
                                                         .size(12.0)
-                                                        .color(theme::ERROR),
+                                                        .color(pal.danger),
                                                 );
                                             }
                                             Stage::Available(_) if source_build() => {
@@ -476,12 +479,12 @@ impl Updater {
                                                 ui.label(
                                                     RichText::new("This copy was built from source. Update it with:")
                                                         .size(12.0)
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(pal.text_muted),
                                                 );
                                                 ui.add_space(6.0);
                                                 egui::Frame::new()
-                                                    .fill(theme::BG)
-                                                    .stroke(Stroke::new(1.0, theme::DIVIDER))
+                                                    .fill(pal.panel_alt)
+                                                    .stroke(Stroke::new(1.0, pal.border))
                                                     .corner_radius(CornerRadius::same(6))
                                                     .inner_margin(egui::Margin::symmetric(10, 6))
                                                     .show(ui, |ui| {
@@ -490,7 +493,7 @@ impl Updater {
                                                             RichText::new("git pull && cargo build --release")
                                                                 .monospace()
                                                                 .size(12.0)
-                                                                .color(theme::TEXT),
+                                                                .color(pal.text),
                                                         );
                                                     });
                                             }
@@ -499,7 +502,7 @@ impl Updater {
                                                 ui.label(
                                                     RichText::new("There's no download for this platform yet.")
                                                         .size(12.0)
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(pal.text_muted),
                                                 );
                                             }
                                             _ => {}
@@ -535,7 +538,7 @@ impl Updater {
                                         ui.label(
                                             RichText::new("Please keep Rustudio open while downloading…")
                                                 .size(12.0)
-                                                .color(theme::TEXT_DIM),
+                                                .color(pal.text_muted),
                                         );
                                     }
                                     Stage::Installed(_) => {

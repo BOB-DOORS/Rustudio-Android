@@ -64,6 +64,10 @@ pub enum Purpose {
     ExportObj(Vec<Ref>),
     /// File > Export as glTF (the selection when the dialog opened).
     ExportGltf(Vec<Ref>),
+    /// Studio Settings > Themes > Import XML Theme File.
+    ImportXmlTheme,
+    /// Studio Settings > Themes > Export XML Documentation.
+    ExportXmlThemeDocs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

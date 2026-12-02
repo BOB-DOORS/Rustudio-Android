@@ -17,7 +17,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder};
 use rustudio_core::doc::Document;
 use rustudio_core::math::{v3, Xform};
 use rustudio_engine::rig::{write_pose, Rig};
-use rustudio_engine::{theme, ti};
+use rustudio_engine::ti;
 
 use crate::app::Editor;
 
@@ -68,21 +68,10 @@ struct UgcCheckResult {
     level: CheckLevel,
 }
 
-// Eclipse-inspired dark-violet palette for RuANIMATOR
-const ECLIPSE_BG: Color32 = Color32::from_rgb(19, 18, 28);
-const ECLIPSE_HEADER: Color32 = Color32::from_rgb(28, 25, 42);
-const ECLIPSE_TOOLBAR: Color32 = Color32::from_rgb(24, 22, 36);
-const ECLIPSE_ROW_EVEN: Color32 = Color32::from_rgb(23, 22, 34);
-const ECLIPSE_ROW_ODD: Color32 = Color32::from_rgb(29, 27, 42);
-const ECLIPSE_ROW_SEL: Color32 = Color32::from_rgb(56, 42, 92);
-const ECLIPSE_BORDER: Color32 = Color32::from_rgb(54, 48, 78);
-const ECLIPSE_ACCENT: Color32 = Color32::from_rgb(156, 112, 255);
-const ECLIPSE_ACCENT_DARK: Color32 = Color32::from_rgb(46, 33, 78);
-const ECLIPSE_PLAYHEAD: Color32 = Color32::from_rgb(198, 140, 255);
-const ECLIPSE_EVENT_COL: Color32 = Color32::from_rgb(76, 220, 245);
-const ECLIPSE_LOCK_COL: Color32 = Color32::from_rgb(245, 170, 75);
-const ECLIPSE_MUTE_COL: Color32 = Color32::from_rgb(230, 95, 110);
-const ECLIPSE_RECORD_COL: Color32 = Color32::from_rgb(240, 82, 98);
+#[inline]
+fn anim_pal() -> crate::studio_ui::theme::ThemePalette {
+    crate::studio_ui::theme::current()
+}
 
 const FPS_OPTIONS: [u32; 3] = [24, 30, 60];
 
@@ -1734,36 +1723,37 @@ fn icon_btn(
     enabled: bool,
     size: Vec2,
 ) -> egui::Response {
+    let pal = anim_pal();
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
         let fill = if !enabled {
-            Color32::from_rgb(20, 19, 30)
+            pal.panel_alt
         } else if active {
             accent
         } else if hovered {
-            Color32::from_rgb(44, 38, 66)
+            pal.pill_hover
         } else {
-            ECLIPSE_BG
+            pal.pill_bg
         };
         let stroke_col = if !enabled {
-            Color32::from_rgb(38, 34, 54)
+            pal.border_subtle
         } else if active {
             accent
         } else if hovered {
-            ECLIPSE_ACCENT
+            pal.anim_accent
         } else {
-            ECLIPSE_BORDER
+            pal.border
         };
         let fg = if !enabled {
-            Color32::from_gray(90)
+            pal.text_dim
         } else if active {
-            Color32::WHITE
+            pal.text_on_accent
         } else if hovered {
-            Color32::from_rgb(235, 226, 255)
+            pal.text
         } else {
-            Color32::from_rgb(192, 186, 214)
+            pal.text_muted
         };
         let p = ui.painter();
         p.rect_filled(rect, 4.0, fill);
@@ -1788,13 +1778,14 @@ fn icon_label_btn(
     enabled: bool,
     btn_h: f32,
 ) -> egui::Response {
+    let pal = anim_pal();
     let font = FontId::proportional(11.5);
     let fg = if !enabled {
-        Color32::from_gray(90)
+        pal.text_dim
     } else if active {
-        Color32::WHITE
+        pal.text_on_accent
     } else {
-        Color32::from_rgb(200, 194, 222)
+        pal.text
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
     let icon_side = (btn_h * 0.60).clamp(12.0, 16.0);
@@ -1806,22 +1797,22 @@ fn icon_label_btn(
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
         let fill = if !enabled {
-            Color32::from_rgb(20, 19, 30)
+            pal.panel_alt
         } else if active {
             accent
         } else if hovered {
-            Color32::from_rgb(44, 38, 66)
+            pal.pill_hover
         } else {
-            ECLIPSE_BG
+            pal.pill_bg
         };
         let stroke_col = if !enabled {
-            Color32::from_rgb(38, 34, 54)
+            pal.border_subtle
         } else if active {
             accent
         } else if hovered {
-            ECLIPSE_ACCENT
+            pal.anim_accent
         } else {
-            ECLIPSE_BORDER
+            pal.border
         };
         let p = ui.painter();
         p.rect_filled(rect, 4.0, fill);
@@ -1844,11 +1835,12 @@ fn inline_icon_btn(
     color: Color32,
     size: Vec2,
 ) -> egui::Response {
+    let pal = anim_pal();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(156, 112, 255, 38));
+            p.rect_filled(rect, 3.0, pal.accent_soft);
         }
         let icon_side = (size.x.min(size.y) * 0.78).clamp(11.0, 16.0);
         ti::paint(p, Rect::from_center_size(rect.center(), Vec2::splat(icon_side)), icon, color);
@@ -3490,8 +3482,8 @@ impl Editor {
         // Compact Toolbar Row 1: Brand | Rig & Clip | Clip Actions | View | 3D Tools
         // -------------------------------------------------------------------
         egui::Frame::new()
-            .fill(ECLIPSE_HEADER)
-            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .fill(anim_pal().anim_header)
+            .stroke(Stroke::new(1.0, anim_pal().border))
             .corner_radius(5.0)
             .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
@@ -3500,8 +3492,8 @@ impl Editor {
 
                     // Crisp RuANIMATOR brand badge
                     egui::Frame::new()
-                        .fill(ECLIPSE_ACCENT_DARK)
-                        .stroke(Stroke::new(1.0, ECLIPSE_ACCENT))
+                        .fill(anim_pal().accent_soft)
+                        .stroke(Stroke::new(1.0, anim_pal().anim_accent))
                         .corner_radius(4.0)
                         .inner_margin(egui::Margin::symmetric(6, 2))
                         .show(ui, |ui| {
@@ -3509,7 +3501,7 @@ impl Editor {
                                 RichText::new("RuANIMATOR")
                                     .strong()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(235, 224, 255)),
+                                    .color(anim_pal().text),
                             );
                         });
 
@@ -3559,12 +3551,12 @@ impl Editor {
 
                     // Clip file operations: New / Dup / Import / Save / Publish
                     if let Some(rr) = rig_r {
-                        if icon_btn(ui, "plus", "New animation clip", false, ECLIPSE_ACCENT, true, sq).clicked() {
+                        if icon_btn(ui, "plus", "New animation clip", false, anim_pal().anim_accent, true, sq).clicked() {
                             self.create_new_clip(rr);
                         }
                     }
                     if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
-                        if icon_btn(ui, "copy", "Duplicate active clip", false, ECLIPSE_ACCENT, true, sq).clicked() {
+                        if icon_btn(ui, "copy", "Duplicate active clip", false, anim_pal().anim_accent, true, sq).clicked() {
                             self.duplicate_active_clip(rr, cr);
                         }
                     }
@@ -3573,7 +3565,7 @@ impl Editor {
                         "download",
                         "Import Roblox animation via rbxassetid://",
                         self.ui.anim.import_bar_open,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         true,
                         sq,
                     )
@@ -3582,12 +3574,12 @@ impl Editor {
                         self.ui.anim.import_bar_open = !self.ui.anim.import_bar_open;
                     }
                     if let Some(cr) = clip_r {
-                        if icon_btn(ui, "device-floppy", "Save / Export clip as .rbxm", false, ECLIPSE_ACCENT, true, sq)
+                        if icon_btn(ui, "device-floppy", "Save / Export clip as .rbxm", false, anim_pal().anim_accent, true, sq)
                             .clicked()
                         {
                             self.export_active_clip(cr);
                         }
-                        if icon_btn(ui, "cloud-upload", "Publish Animation to Roblox Cloud", false, ECLIPSE_ACCENT, true, sq)
+                        if icon_btn(ui, "cloud-upload", "Publish Animation to Roblox Cloud", false, anim_pal().anim_accent, true, sq)
                             .clicked()
                         {
                             let cname = self
@@ -3610,7 +3602,7 @@ impl Editor {
                         && (!is_mobile || !self.ui.anim.pose_drawer_open);
                     let pose_active = self.ui.anim.pose_drawer_open;
 
-                    if icon_label_btn(ui, "timeline", "Dope", dope_active, ECLIPSE_ACCENT, true, btn_h)
+                    if icon_label_btn(ui, "timeline", "Dope", dope_active, anim_pal().anim_accent, true, btn_h)
                         .on_hover_text("Dope Sheet timeline")
                         .clicked()
                     {
@@ -3619,7 +3611,7 @@ impl Editor {
                             self.ui.anim.pose_drawer_open = false;
                         }
                     }
-                    if icon_label_btn(ui, "chart-line", "Graph", graph_active, ECLIPSE_ACCENT, true, btn_h)
+                    if icon_label_btn(ui, "chart-line", "Graph", graph_active, anim_pal().anim_accent, true, btn_h)
                         .on_hover_text("Curve Graph Editor")
                         .clicked()
                     {
@@ -3628,7 +3620,7 @@ impl Editor {
                             self.ui.anim.pose_drawer_open = false;
                         }
                     }
-                    if icon_label_btn(ui, "adjustments", "Pose", pose_active, ECLIPSE_ACCENT, true, btn_h)
+                    if icon_label_btn(ui, "adjustments", "Pose", pose_active, anim_pal().anim_accent, true, btn_h)
                         .on_hover_text("Precision Pose Inspector")
                         .clicked()
                     {
@@ -3640,10 +3632,10 @@ impl Editor {
                     // 3D Gizmo Tool Icons: Rotate / Move + Local / World
                     let is_rot = self.tool == crate::app::Tool::Rotate;
                     let is_mov = self.tool == crate::app::Tool::Move;
-                    if icon_btn(ui, "rotate-360", "Rotate limb gizmo", is_rot, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, "rotate-360", "Rotate limb gizmo", is_rot, anim_pal().anim_accent, true, sq).clicked() {
                         self.tool = crate::app::Tool::Rotate;
                     }
-                    if icon_btn(ui, "arrows-move", "Move limb gizmo", is_mov, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, "arrows-move", "Move limb gizmo", is_mov, anim_pal().anim_accent, true, sq).clicked() {
                         self.tool = crate::app::Tool::Move;
                     }
                     let (space_icon, space_tip) = if self.game.local_space {
@@ -3651,7 +3643,7 @@ impl Editor {
                     } else {
                         ("world", "World gizmo space (click for Local)")
                     };
-                    if icon_btn(ui, space_icon, space_tip, self.game.local_space, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, space_icon, space_tip, self.game.local_space, anim_pal().anim_accent, true, sq).clicked() {
                         self.game.local_space = !self.game.local_space;
                     }
                 });
@@ -3664,13 +3656,13 @@ impl Editor {
         {
             ui.add_space(2.0);
             egui::Frame::new()
-                .fill(ECLIPSE_TOOLBAR)
-                .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                .fill(anim_pal().bar)
+                .stroke(Stroke::new(1.0, anim_pal().border))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Import ID:").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Import ID:").small().color(anim_pal().text_dim));
                         let importing = self.ui.anim.import_rx.is_some();
                         let resp = ui.add_enabled(
                             !importing,
@@ -3692,15 +3684,15 @@ impl Editor {
                         }
                         if let Some(status) = self.ui.anim.import_status.as_deref() {
                             let col = if status.starts_with("Imported") {
-                                Color32::from_rgb(90, 225, 130)
+                                anim_pal().success
                             } else if status.starts_with("Fetching") {
-                                theme::TEXT_DIM
+                                anim_pal().text_dim
                             } else {
-                                theme::WARN
+                                anim_pal().warning
                             };
                             ui.label(RichText::new(status).small().color(col));
                         }
-                        if inline_icon_btn(ui, "x", "Close import bar", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
+                        if inline_icon_btn(ui, "x", "Close import bar", anim_pal().text_dim, Vec2::splat(18.0)).clicked() {
                             self.ui.anim.import_bar_open = false;
                             if self.ui.anim.import_rx.is_none() {
                                 self.ui.anim.import_status = None;
@@ -3715,15 +3707,15 @@ impl Editor {
         let Some(rig_r) = self.ui.anim.rig_ref else {
             ui.label(
                 RichText::new("No Rig found in Workspace. Select or insert an R6 / R15 character Model.")
-                    .color(theme::TEXT_DIM),
+                    .color(anim_pal().text_dim),
             );
             return;
         };
 
         let Some(clip_r) = self.ui.anim.clip_ref else {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("No KeyframeSequence selected.").color(theme::TEXT_DIM));
-                if icon_label_btn(ui, "plus", "New Clip", true, ECLIPSE_ACCENT, true, btn_h).clicked() {
+                ui.label(RichText::new("No KeyframeSequence selected.").color(anim_pal().text_dim));
+                if icon_label_btn(ui, "plus", "New Clip", true, anim_pal().anim_accent, true, btn_h).clicked() {
                     self.create_new_clip(rig_r);
                 }
             });
@@ -3777,8 +3769,8 @@ impl Editor {
         // Compact Toolbar Row 2: Transport | Toggles | FPS/Speed/Readout | Key Actions | Easing | Zoom
         // -------------------------------------------------------------------
         egui::Frame::new()
-            .fill(ECLIPSE_TOOLBAR)
-            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .fill(anim_pal().bar)
+            .stroke(Stroke::new(1.0, anim_pal().border))
             .corner_radius(5.0)
             .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
@@ -3786,7 +3778,7 @@ impl Editor {
                     ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
 
                     // Compact Icon Transport
-                    if icon_btn(ui, "player-skip-back-filled", "Jump to start (0.00s)", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "player-skip-back-filled", "Jump to start (0.00s)", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.ui.anim.time = 0.0;
@@ -3795,13 +3787,13 @@ impl Editor {
                         self.ui.anim.last_tick = None;
                         self.apply_live_pose(rig_r, clip_r);
                     }
-                    if icon_btn(ui, "player-track-prev-filled", "Previous keyframe", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "player-track-prev-filled", "Previous keyframe", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.jump_prev_keyframe(rig_r, clip_r, &kfs);
                     }
                     if !self.ui.anim.playing {
-                        if icon_btn(ui, "player-play-filled", "Play animation", true, ECLIPSE_ACCENT, true, sq)
+                        if icon_btn(ui, "player-play-filled", "Play animation", true, anim_pal().anim_accent, true, sq)
                             .clicked()
                         {
                             self.ui.anim.playing = true;
@@ -3817,7 +3809,7 @@ impl Editor {
                         "player-pause-filled",
                         "Pause animation",
                         true,
-                        Color32::from_rgb(185, 110, 55),
+                        anim_pal().warning,
                         true,
                         sq,
                     )
@@ -3826,19 +3818,19 @@ impl Editor {
                         self.ui.anim.playing = false;
                         self.ui.anim.last_tick = None;
                     }
-                    if icon_btn(ui, "player-stop-filled", "Stop & restore rest pose", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "player-stop-filled", "Stop & restore rest pose", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.ui.anim.time = 0.0;
                         self.ui.anim.ping_pong_reverse = false;
                         self.stop_anim_preview();
                     }
-                    if icon_btn(ui, "player-track-next-filled", "Next keyframe", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "player-track-next-filled", "Next keyframe", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.jump_next_keyframe(rig_r, clip_r, &kfs);
                     }
-                    if icon_btn(ui, "player-skip-forward-filled", "Jump to end", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "player-skip-forward-filled", "Jump to end", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.ui.anim.time = duration;
@@ -3850,7 +3842,7 @@ impl Editor {
                     ui.separator();
 
                     // Playback & Recording Toggles
-                    if icon_btn(ui, "repeat", "Loop playback", self.ui.anim.looping, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, "repeat", "Loop playback", self.ui.anim.looping, anim_pal().anim_accent, true, sq).clicked() {
                         self.ui.anim.looping = !self.ui.anim.looping;
                         self.game.doc.set_props(
                             "Toggle Animation Loop",
@@ -3863,7 +3855,7 @@ impl Editor {
                         "arrows-exchange",
                         "Ping-Pong (bounce forward & backward)",
                         self.ui.anim.ping_pong,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         true,
                         sq,
                     )
@@ -3877,7 +3869,7 @@ impl Editor {
                         "player-record-filled",
                         "Auto-Key (record pose edits into keyframes)",
                         self.ui.anim.auto_key,
-                        ECLIPSE_RECORD_COL,
+                        anim_pal().danger,
                         true,
                         sq,
                     )
@@ -3890,7 +3882,7 @@ impl Editor {
                         "magnet",
                         "Snap keyframes to FPS frame grid",
                         self.ui.anim.snap_frames,
-                        Color32::from_rgb(72, 152, 220),
+                        anim_pal().info,
                         true,
                         sq,
                     )
@@ -3954,10 +3946,10 @@ impl Editor {
                                 RichText::new(readout)
                                     .monospace()
                                     .small()
-                                    .color(Color32::from_rgb(220, 205, 255)),
+                                    .color(anim_pal().text),
                             )
-                            .fill(ECLIPSE_BG)
-                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                            .fill(anim_pal().anim_bg)
+                            .stroke(Stroke::new(1.0, anim_pal().border))
                             .min_size(Vec2::new(0.0, btn_h)),
                         )
                         .on_hover_text("Click to toggle ruler between Frames and Seconds")
@@ -3969,7 +3961,7 @@ impl Editor {
                     ui.separator();
 
                     // Keyframe & Pose Icon Actions: +Key / Copy / Paste / Mirror / Reverse / Del
-                    if icon_btn(ui, "keyframe-filled", "Insert keyframe at playhead", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "keyframe-filled", "Insert keyframe at playhead", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         let t = snap_time_to_fps(
@@ -3985,7 +3977,7 @@ impl Editor {
                         "copy",
                         "Copy keyframe & pose at playhead",
                         false,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         true,
                         sq,
                     )
@@ -4002,7 +3994,7 @@ impl Editor {
                         "clipboard",
                         "Paste copied keyframe / pose at playhead",
                         false,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         can_paste,
                         sq,
                     )
@@ -4020,7 +4012,7 @@ impl Editor {
                         "flip-horizontal",
                         "Mirror pose Left/Right at playhead",
                         false,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         true,
                         sq,
                     )
@@ -4036,7 +4028,7 @@ impl Editor {
                         "arrows-left-right",
                         "Reverse all keyframe timestamps in clip",
                         false,
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                         kfs.len() >= 2,
                         sq,
                     )
@@ -4051,7 +4043,7 @@ impl Editor {
                         "trash",
                         "Delete keyframe at playhead",
                         false,
-                        ECLIPSE_MUTE_COL,
+                        anim_pal().danger,
                         near_kf_ref.is_some(),
                         sq,
                     )
@@ -4098,13 +4090,13 @@ impl Editor {
                     ui.separator();
 
                     // Timeline Zoom: - / + / Fit
-                    if icon_btn(ui, "zoom-out", "Zoom out timeline", false, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, "zoom-out", "Zoom out timeline", false, anim_pal().anim_accent, true, sq).clicked() {
                         self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 0.75).clamp(0.5, 16.0);
                     }
-                    if icon_btn(ui, "zoom-in", "Zoom in timeline", false, ECLIPSE_ACCENT, true, sq).clicked() {
+                    if icon_btn(ui, "zoom-in", "Zoom in timeline", false, anim_pal().anim_accent, true, sq).clicked() {
                         self.ui.anim.timeline_zoom = (self.ui.anim.timeline_zoom * 1.35).clamp(0.5, 16.0);
                     }
-                    if icon_btn(ui, "arrows-maximize", "Fit entire clip in view", false, ECLIPSE_ACCENT, true, sq)
+                    if icon_btn(ui, "arrows-maximize", "Fit entire clip in view", false, anim_pal().anim_accent, true, sq)
                         .clicked()
                     {
                         self.ui.anim.timeline_zoom = 1.0;
@@ -4166,8 +4158,8 @@ impl Editor {
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         egui::Frame::new()
-                            .fill(ECLIPSE_BG)
-                            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+                            .fill(anim_pal().anim_bg)
+                            .stroke(Stroke::new(1.0, anim_pal().border))
                             .corner_radius(5.0)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
@@ -4244,8 +4236,8 @@ impl Editor {
         let mut toggle_mute: Option<String> = None;
 
         egui::Frame::new()
-            .fill(ECLIPSE_BG)
-            .stroke(Stroke::new(1.0, ECLIPSE_BORDER))
+            .fill(anim_pal().anim_bg)
+            .stroke(Stroke::new(1.0, anim_pal().border))
             .corner_radius(5.0)
             .inner_margin(egui::Margin::same(2))
             .show(ui, |ui| {
@@ -4256,21 +4248,21 @@ impl Editor {
                     // Left header cell
                     let (h_rect, _) = ui.allocate_exact_size(Vec2::new(tree_w, row_h), Sense::hover());
                     let hp = ui.painter_at(h_rect);
-                    hp.rect_filled(h_rect, 0.0, ECLIPSE_HEADER);
+                    hp.rect_filled(h_rect, 0.0, anim_pal().anim_header);
                     hp.line_segment(
                         [Pos2::new(h_rect.min.x, h_rect.max.y), Pos2::new(h_rect.max.x, h_rect.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
                     hp.line_segment(
                         [Pos2::new(h_rect.max.x, h_rect.min.y), Pos2::new(h_rect.max.x, h_rect.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
                     hp.text(
                         Pos2::new(h_rect.min.x + 8.0, h_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         format!("Rig Joints ({})", joints.len()),
                         FontId::proportional(11.0),
-                        Color32::from_rgb(215, 205, 240),
+                        anim_pal().text,
                     );
 
                     // Right ruler cell (click/drag to scrub)
@@ -4278,10 +4270,10 @@ impl Editor {
                         ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click_and_drag());
                     self.game.touch.zones.direct_drag.push(r_rect.expand(4.0));
                     let rp = ui.painter_at(r_rect);
-                    rp.rect_filled(r_rect, 0.0, ECLIPSE_HEADER);
+                    rp.rect_filled(r_rect, 0.0, anim_pal().anim_header);
                     rp.line_segment(
                         [Pos2::new(r_rect.min.x, r_rect.max.y), Pos2::new(r_rect.max.x, r_rect.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
 
                     for i in 0..=grid_steps {
@@ -4291,7 +4283,7 @@ impl Editor {
                         if x >= r_rect.min.x - 16.0 && x <= r_rect.max.x + 16.0 {
                             rp.line_segment(
                                 [Pos2::new(x, r_rect.max.y - 6.0), Pos2::new(x, r_rect.max.y)],
-                                Stroke::new(1.0, ECLIPSE_BORDER),
+                                Stroke::new(1.0, anim_pal().border),
                             );
                             let lbl = if self.ui.anim.ruler_in_frames {
                                 format!("{}", time_to_frame(t_tick, self.ui.anim.fps))
@@ -4303,7 +4295,7 @@ impl Editor {
                                 egui::Align2::CENTER_TOP,
                                 lbl,
                                 FontId::proportional(9.5),
-                                theme::TEXT_DIM,
+                                anim_pal().text_dim,
                             );
                         }
                     }
@@ -4318,8 +4310,8 @@ impl Editor {
                         ];
                         rp.add(egui::Shape::convex_polygon(
                             cap,
-                            ECLIPSE_PLAYHEAD,
-                            Stroke::new(1.0, Color32::WHITE),
+                            anim_pal().anim_playhead,
+                            Stroke::new(1.0, if anim_pal().is_light { anim_pal().border_strong } else { anim_pal().text_on_accent }),
                         ));
                     }
 
@@ -4342,19 +4334,19 @@ impl Editor {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             let bg = ui.max_rect();
-                            ui.painter().rect_filled(bg, 0.0, Color32::from_rgb(24, 28, 42));
+                            ui.painter().rect_filled(bg, 0.0, anim_pal().panel);
                             ui.painter().line_segment(
                                 [Pos2::new(bg.min.x, bg.max.y), Pos2::new(bg.max.x, bg.max.y)],
-                                Stroke::new(1.0, ECLIPSE_BORDER),
+                                Stroke::new(1.0, anim_pal().border),
                             );
                             ui.painter().line_segment(
                                 [Pos2::new(bg.max.x, bg.min.y), Pos2::new(bg.max.x, bg.max.y)],
-                                Stroke::new(1.0, ECLIPSE_BORDER),
+                                Stroke::new(1.0, anim_pal().border),
                             );
                             ui.add_space(6.0);
                             let (ev_icon_r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            ti::paint(ui.painter(), ev_icon_r, "flag", ECLIPSE_EVENT_COL);
-                            ui.label(RichText::new("Events").small().strong().color(ECLIPSE_EVENT_COL));
+                            ti::paint(ui.painter(), ev_icon_r, "flag", anim_pal().anim_event);
+                            ui.label(RichText::new("Events").small().strong().color(anim_pal().anim_event));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(4.0);
                                 if ui
@@ -4372,10 +4364,10 @@ impl Editor {
                     let (e_rect, e_resp) =
                         ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click());
                     let ep = ui.painter_at(e_rect);
-                    ep.rect_filled(e_rect, 0.0, Color32::from_rgb(22, 26, 38));
+                    ep.rect_filled(e_rect, 0.0, anim_pal().anim_track_odd);
                     ep.line_segment(
                         [Pos2::new(e_rect.min.x, e_rect.max.y), Pos2::new(e_rect.max.x, e_rect.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
 
                     for kf in kfs {
@@ -4393,8 +4385,8 @@ impl Editor {
                         ];
                         ep.add(egui::Shape::convex_polygon(
                             flag,
-                            ECLIPSE_EVENT_COL,
-                            Stroke::new(1.0, Color32::BLACK),
+                            anim_pal().anim_event,
+                            Stroke::new(1.0, if anim_pal().is_light { anim_pal().border_strong } else { Color32::BLACK }),
                         ));
                         if let Some(first) = kf.markers.first() {
                             let tag = if kf.markers.len() > 1 {
@@ -4407,7 +4399,7 @@ impl Editor {
                                 egui::Align2::LEFT_CENTER,
                                 tag,
                                 FontId::proportional(9.5),
-                                ECLIPSE_EVENT_COL,
+                                anim_pal().anim_event,
                             );
                         }
                     }
@@ -4417,7 +4409,7 @@ impl Editor {
                     if px >= e_rect.min.x && px <= e_rect.max.x {
                         ep.line_segment(
                             [Pos2::new(px, e_rect.min.y), Pos2::new(px, e_rect.max.y)],
-                            Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                            Stroke::new(1.5, anim_pal().anim_playhead),
                         );
                     }
 
@@ -4454,11 +4446,11 @@ impl Editor {
                 if self.ui.anim.adding_marker_inline {
                     let mut do_add = false;
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(26, 34, 48))
+                        .fill(anim_pal().card)
                         .inner_margin(egui::Margin::symmetric(6, 3))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("New Event:").small().color(ECLIPSE_EVENT_COL));
+                                ui.label(RichText::new("New Event:").small().color(anim_pal().anim_event));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.ui.anim.new_marker_name)
                                         .hint_text("Name (e.g. Footstep)")
@@ -4473,7 +4465,7 @@ impl Editor {
                                 if ui.add_enabled(ok, egui::Button::new("Add")).clicked() {
                                     do_add = true;
                                 }
-                                if inline_icon_btn(ui, "x", "Close", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
+                                if inline_icon_btn(ui, "x", "Close", anim_pal().text_dim, Vec2::splat(18.0)).clicked() {
                                     self.ui.anim.adding_marker_inline = false;
                                 }
                             });
@@ -4504,11 +4496,11 @@ impl Editor {
                     let mut do_del = false;
                     let mut do_close = false;
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(26, 34, 48))
+                        .fill(anim_pal().card)
                         .inner_margin(egui::Margin::symmetric(6, 3))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Edit Event:").small().color(ECLIPSE_EVENT_COL));
+                                ui.label(RichText::new("Edit Event:").small().color(anim_pal().anim_event));
                                 ui.add(egui::TextEdit::singleline(&mut mname).desired_width(110.0));
                                 ui.add(egui::TextEdit::singleline(&mut mval).desired_width(95.0));
                                 if ui.button("Save").clicked() {
@@ -4517,7 +4509,7 @@ impl Editor {
                                 if ui.button("Delete").clicked() {
                                     do_del = true;
                                 }
-                                if inline_icon_btn(ui, "x", "Close", theme::TEXT_DIM, Vec2::splat(18.0)).clicked() {
+                                if inline_icon_btn(ui, "x", "Close", anim_pal().text_dim, Vec2::splat(18.0)).clicked() {
                                     do_close = true;
                                 }
                             });
@@ -4550,37 +4542,37 @@ impl Editor {
                 ui.horizontal(|ui| {
                     let (m_lbl, _) = ui.allocate_exact_size(Vec2::new(tree_w, row_h), Sense::hover());
                     let mp = ui.painter_at(m_lbl);
-                    mp.rect_filled(m_lbl, 0.0, Color32::from_rgb(34, 29, 52));
+                    mp.rect_filled(m_lbl, 0.0, anim_pal().panel_alt);
                     mp.line_segment(
                         [Pos2::new(m_lbl.min.x, m_lbl.max.y), Pos2::new(m_lbl.max.x, m_lbl.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
                     mp.line_segment(
                         [Pos2::new(m_lbl.max.x, m_lbl.min.y), Pos2::new(m_lbl.max.x, m_lbl.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
                     ti::paint(
                         &mp,
                         Rect::from_center_size(Pos2::new(m_lbl.min.x + 13.0, m_lbl.center().y), Vec2::splat(12.0)),
                         "diamond-filled",
-                        ECLIPSE_ACCENT,
+                        anim_pal().anim_accent,
                     );
                     mp.text(
                         Pos2::new(m_lbl.min.x + 23.0, m_lbl.center().y),
                         egui::Align2::LEFT_CENTER,
                         "Summary (All Keys)",
                         FontId::proportional(10.5),
-                        Color32::from_rgb(225, 208, 255),
+                        anim_pal().text,
                     );
 
                     let (m_rect, m_resp) =
                         ui.allocate_exact_size(Vec2::new(lane_view_w, row_h), Sense::click_and_drag());
                     self.game.touch.zones.direct_drag.push(m_rect.expand(4.0));
                     let lp = ui.painter_at(m_rect);
-                    lp.rect_filled(m_rect, 0.0, Color32::from_rgb(31, 27, 46));
+                    lp.rect_filled(m_rect, 0.0, anim_pal().anim_header);
                     lp.line_segment(
                         [Pos2::new(m_rect.min.x, m_rect.max.y), Pos2::new(m_rect.max.x, m_rect.max.y)],
-                        Stroke::new(1.0, ECLIPSE_BORDER),
+                        Stroke::new(1.0, anim_pal().border),
                     );
 
                     // Vertical grid lines
@@ -4589,7 +4581,7 @@ impl Editor {
                         if x >= m_rect.min.x && x <= m_rect.max.x {
                             lp.line_segment(
                                 [Pos2::new(x, m_rect.min.y), Pos2::new(x, m_rect.max.y)],
-                                Stroke::new(0.75, Color32::from_rgb(42, 38, 60)),
+                                Stroke::new(0.75, anim_pal().border_subtle),
                             );
                         }
                     }
@@ -4612,12 +4604,16 @@ impl Editor {
                                 .selected_kf_time
                                 .is_some_and(|st| (kt - st).abs() < 0.012);
                         let r = if is_sel { 6.0 } else { 4.8 };
+                        let pal = anim_pal();
                         let fill = if is_sel {
-                            Color32::WHITE
+                            pal.anim_keyframe_selected
                         } else {
-                            ECLIPSE_ACCENT
+                            pal.anim_keyframe
                         };
-                        let stroke = Stroke::new(if is_sel { 1.5 } else { 1.0 }, Color32::BLACK);
+                        let stroke = Stroke::new(
+                            if is_sel { 1.5 } else { 1.0 },
+                            if pal.is_light { pal.border_strong } else { Color32::BLACK },
+                        );
                         let pts = vec![
                             Pos2::new(x, cy - r),
                             Pos2::new(x + r, cy),
@@ -4631,7 +4627,7 @@ impl Editor {
                     if px >= m_rect.min.x && px <= m_rect.max.x {
                         lp.line_segment(
                             [Pos2::new(px, m_rect.min.y), Pos2::new(px, m_rect.max.y)],
-                            Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                            Stroke::new(1.5, anim_pal().anim_playhead),
                         );
                     }
 
@@ -4712,7 +4708,7 @@ impl Editor {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new("No Motor6D / AnimationConstraint / Bone joints found on this rig.")
-                                    .color(theme::TEXT_DIM),
+                                    .color(anim_pal().text_dim),
                             );
                         }
 
@@ -4725,11 +4721,11 @@ impl Editor {
                             let is_collapsed = self.ui.anim.collapsed_joints.contains(&j.part1_name);
 
                             let row_bg = if is_sel_joint {
-                                ECLIPSE_ROW_SEL
+                                anim_pal().selection
                             } else if visual_idx % 2 == 0 {
-                                ECLIPSE_ROW_EVEN
+                                anim_pal().anim_track_even
                             } else {
-                                ECLIPSE_ROW_ODD
+                                anim_pal().anim_track_odd
                             };
 
                             ui.horizontal(|ui| {
@@ -4746,14 +4742,14 @@ impl Editor {
                                                 Pos2::new(cell_rect.min.x, cell_rect.max.y),
                                                 Pos2::new(cell_rect.max.x, cell_rect.max.y),
                                             ],
-                                            Stroke::new(0.5, Color32::from_rgb(38, 34, 54)),
+                                            Stroke::new(0.5, anim_pal().border_subtle),
                                         );
                                         cp.line_segment(
                                             [
                                                 Pos2::new(cell_rect.max.x, cell_rect.min.y),
                                                 Pos2::new(cell_rect.max.x, cell_rect.max.y),
                                             ],
-                                            Stroke::new(1.0, ECLIPSE_BORDER),
+                                            Stroke::new(1.0, anim_pal().border),
                                         );
 
                                         let indent = (row.depth as f32 * 10.0).min(40.0);
@@ -4765,7 +4761,7 @@ impl Editor {
                                                 ui,
                                                 chev_icon,
                                                 "Expand / collapse child joints",
-                                                theme::TEXT_DIM,
+                                                anim_pal().text_dim,
                                                 Vec2::new(15.0, row_h - 4.0),
                                             )
                                             .clicked()
@@ -4777,14 +4773,15 @@ impl Editor {
                                         }
 
                                         // Joint name button
+                                        let pal = anim_pal();
                                         let name_col = if is_muted {
-                                            Color32::from_gray(115)
+                                            pal.text_dim
                                         } else if is_locked {
-                                            ECLIPSE_LOCK_COL
+                                            pal.warning
                                         } else if is_sel_joint {
-                                            Color32::WHITE
+                                            pal.selection_text
                                         } else {
-                                            Color32::from_rgb(210, 205, 230)
+                                            pal.text
                                         };
                                         let max_lbl_w = (tree_w - indent - 82.0).max(36.0);
                                         let mut lbl_rt = RichText::new(&j.part1_name).small().color(name_col);
@@ -4812,7 +4809,7 @@ impl Editor {
                                                 ui,
                                                 "keyframe-filled",
                                                 "Add keyframe for this joint at playhead",
-                                                ECLIPSE_ACCENT,
+                                                anim_pal().anim_accent,
                                                 Vec2::new(17.0, row_h - 4.0),
                                             )
                                             .clicked()
@@ -4823,7 +4820,7 @@ impl Editor {
                                                 ui,
                                                 if is_muted { "eye-off" } else { "eye" },
                                                 if is_muted { "Unmute joint animation" } else { "Mute / hide joint animation" },
-                                                if is_muted { ECLIPSE_MUTE_COL } else { Color32::from_gray(125) },
+                                                if is_muted { anim_pal().danger } else { anim_pal().text_dim },
                                                 Vec2::new(17.0, row_h - 4.0),
                                             )
                                             .clicked()
@@ -4834,7 +4831,7 @@ impl Editor {
                                                 ui,
                                                 if is_locked { "lock" } else { "lock-open" },
                                                 if is_locked { "Unlock joint" } else { "Lock joint against edits" },
-                                                if is_locked { ECLIPSE_LOCK_COL } else { Color32::from_gray(125) },
+                                                if is_locked { anim_pal().warning } else { anim_pal().text_dim },
                                                 Vec2::new(17.0, row_h - 4.0),
                                             )
                                             .clicked()
@@ -4858,7 +4855,7 @@ impl Editor {
                                         Pos2::new(lane_rect.min.x, lane_rect.max.y),
                                         Pos2::new(lane_rect.max.x, lane_rect.max.y),
                                     ],
-                                    Stroke::new(0.5, Color32::from_rgb(38, 34, 54)),
+                                    Stroke::new(0.5, anim_pal().border_subtle),
                                 );
 
                                 // Vertical grid lines
@@ -4870,7 +4867,7 @@ impl Editor {
                                     if x >= lane_rect.min.x && x <= lane_rect.max.x {
                                         lp.line_segment(
                                             [Pos2::new(x, lane_rect.min.y), Pos2::new(x, lane_rect.max.y)],
-                                            Stroke::new(0.75, Color32::from_rgb(38, 34, 55)),
+                                            Stroke::new(0.75, anim_pal().border_subtle),
                                         );
                                     }
                                 }
@@ -4903,16 +4900,19 @@ impl Editor {
                                                 .anim
                                                 .selected_kf_time
                                                 .is_some_and(|st| (kt - st).abs() < 0.012));
+                                    let pal = anim_pal();
                                     let fill = if is_muted {
-                                        Color32::from_gray(95)
+                                        pal.text_dim
+                                    } else if is_sel {
+                                        pal.anim_keyframe_selected
                                     } else {
                                         pose.easing_style.color()
                                     };
                                     let r = if is_sel { 5.8 } else { 4.5 };
                                     let stroke = if is_sel {
-                                        Stroke::new(1.5, Color32::WHITE)
+                                        Stroke::new(1.5, if pal.is_light { pal.border_strong } else { Color32::WHITE })
                                     } else {
-                                        Stroke::new(1.0, Color32::BLACK)
+                                        Stroke::new(1.0, if pal.is_light { pal.border_strong } else { Color32::BLACK })
                                     };
                                     let pts = vec![
                                         Pos2::new(x, cy - r),
@@ -4928,7 +4928,7 @@ impl Editor {
                                 if px >= lane_rect.min.x && px <= lane_rect.max.x {
                                     lp.line_segment(
                                         [Pos2::new(px, lane_rect.min.y), Pos2::new(px, lane_rect.max.y)],
-                                        Stroke::new(1.5, ECLIPSE_PLAYHEAD),
+                                        Stroke::new(1.5, anim_pal().anim_playhead),
                                     );
                                 }
 
@@ -5024,7 +5024,7 @@ impl Editor {
                 if max_pan_px > 1.0 {
                     ui.horizontal(|ui| {
                         ui.add_space(tree_w + 4.0);
-                        ui.label(RichText::new("Pan:").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Pan:").small().color(anim_pal().text_dim));
                         let sl = ui.add(
                             egui::Slider::new(&mut self.ui.anim.timeline_pan, 0.0..=1.0)
                                 .show_value(false),
@@ -5133,7 +5133,7 @@ impl Editor {
         let Some(joint_name) = self.ui.anim.selected_joint.clone() else {
             ui.label(
                 RichText::new("Tap a joint in the Dope Sheet or 3D viewport to edit its pose.")
-                    .color(theme::TEXT_DIM),
+                    .color(anim_pal().text_dim),
             );
             return;
         };
@@ -5145,9 +5145,9 @@ impl Editor {
             .map(|j| j.motor_name.clone());
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("Pose: {joint_name}")).strong().color(Color32::WHITE));
+            ui.label(RichText::new(format!("Pose: {joint_name}")).strong().color(anim_pal().text));
             if is_locked {
-                ui.label(RichText::new("[LOCKED]").small().color(ECLIPSE_LOCK_COL));
+                ui.label(RichText::new("[LOCKED]").small().color(anim_pal().warning));
                 if ui.small_button("Unlock").clicked() {
                     self.ui.anim.locked_joints.remove(&joint_name);
                 }
@@ -5247,13 +5247,13 @@ impl Editor {
             });
         };
 
-        ui.label(RichText::new("Rotation (deg)").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Rotation (deg)").small().color(anim_pal().text_dim));
         axis_row(ui, "RX", Color32::from_rgb(240, 100, 100), &mut rot.x, -180.0..=180.0, 15.0, "°", 1);
         axis_row(ui, "RY", Color32::from_rgb(100, 220, 120), &mut rot.y, -180.0..=180.0, 15.0, "°", 1);
         axis_row(ui, "RZ", Color32::from_rgb(100, 160, 250), &mut rot.z, -180.0..=180.0, 15.0, "°", 1);
 
         ui.add_space(4.0);
-        ui.label(RichText::new("Position (studs)").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Position (studs)").small().color(anim_pal().text_dim));
         axis_row(ui, "PX", Color32::from_rgb(245, 165, 80), &mut pos.x, -5.0..=5.0, 0.25, "", 2);
         axis_row(ui, "PY", Color32::from_rgb(80, 215, 205), &mut pos.y, -5.0..=5.0, 0.25, "", 2);
         axis_row(ui, "PZ", Color32::from_rgb(185, 130, 250), &mut pos.z, -5.0..=5.0, 0.25, "", 2);
@@ -5287,14 +5287,14 @@ impl Editor {
                     .partial_cmp(&(b.time - self.ui.anim.time).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
-        ui.label(RichText::new("Keyframe Events").small().strong().color(ECLIPSE_EVENT_COL));
+        ui.label(RichText::new("Keyframe Events").small().strong().color(anim_pal().anim_event));
         let mut del_m: Option<Ref> = None;
         if let Some(kf) = current_kf {
             if kf.markers.is_empty() {
                 ui.label(
                     RichText::new(format!("No events at {:.2}s", kf.time))
                         .small()
-                        .color(theme::TEXT_DIM),
+                        .color(anim_pal().text_dim),
                 );
             } else {
                 for m in &kf.markers {
@@ -5304,8 +5304,8 @@ impl Editor {
                         } else {
                             format!("{} = \"{}\"", m.name, m.value)
                         };
-                        ui.label(RichText::new(txt).small().color(ECLIPSE_EVENT_COL));
-                        if inline_icon_btn(ui, "x", "Delete event", ECLIPSE_MUTE_COL, Vec2::splat(16.0)).clicked() {
+                        ui.label(RichText::new(txt).small().color(anim_pal().anim_event));
+                        if inline_icon_btn(ui, "x", "Delete event", anim_pal().danger, Vec2::splat(16.0)).clicked() {
                             del_m = Some(m.marker_ref);
                         }
                     });
@@ -5333,7 +5333,7 @@ impl Editor {
         let Some(joint_name) = self.ui.anim.selected_joint.clone() else {
             ui.label(
                 RichText::new("Select a joint to inspect and edit its animation curves.")
-                    .color(theme::TEXT_DIM),
+                    .color(anim_pal().text_dim),
             );
             return;
         };
@@ -5374,9 +5374,9 @@ impl Editor {
                     RichText::new(*lbl)
                         .small()
                         .strong()
-                        .color(if on { Color32::WHITE } else { *col }),
+                        .color(if on { anim_pal().text_on_accent } else { *col }),
                 )
-                .fill(if on { *col } else { ECLIPSE_BG })
+                .fill(if on { *col } else { anim_pal().pill_bg })
                 .stroke(Stroke::new(1.0, *col))
                 .min_size(Vec2::new(28.0, 20.0));
                 if ui.add(btn).clicked() {
@@ -5391,8 +5391,8 @@ impl Editor {
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
-        painter.rect_filled(rect, 5.0, ECLIPSE_BG);
-        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, ECLIPSE_BORDER), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 5.0, anim_pal().anim_bg);
+        painter.rect_stroke(rect, 5.0, Stroke::new(1.0, anim_pal().border), egui::StrokeKind::Inside);
 
         let any_rot = self.ui.anim.graph_channels[0]
             || self.ui.anim.graph_channels[1]
@@ -5426,9 +5426,9 @@ impl Editor {
         for step in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
             let y = plot.max.y - ((step + 1.0) * 0.5) * plot.height();
             let col = if step == 0.0 {
-                Color32::from_rgb(95, 86, 130)
+                anim_pal().border_strong
             } else {
-                Color32::from_rgb(38, 35, 56)
+                anim_pal().border_subtle
             };
             painter.line_segment(
                 [Pos2::new(plot.min.x, y), Pos2::new(plot.max.x, y)],
@@ -5440,7 +5440,7 @@ impl Editor {
                     egui::Align2::RIGHT_CENTER,
                     format!("{:.0}°", step * 180.0),
                     FontId::proportional(9.5),
-                    theme::TEXT_DIM,
+                    anim_pal().text_dim,
                 );
             } else {
                 painter.text(
@@ -5448,7 +5448,7 @@ impl Editor {
                     egui::Align2::RIGHT_CENTER,
                     format!("{:.1}", step * 5.0),
                     FontId::proportional(9.5),
-                    theme::TEXT_DIM,
+                    anim_pal().text_dim,
                 );
             }
             if any_pos && any_rot {
@@ -5457,7 +5457,7 @@ impl Editor {
                     egui::Align2::LEFT_CENTER,
                     format!("{:.1}", step * 5.0),
                     FontId::proportional(9.5),
-                    Color32::from_rgb(165, 155, 200),
+                    anim_pal().text_muted,
                 );
             }
         }
@@ -5469,7 +5469,7 @@ impl Editor {
             let x = plot.min.x + frac * plot.width();
             painter.line_segment(
                 [Pos2::new(x, plot.min.y), Pos2::new(x, plot.max.y)],
-                Stroke::new(1.0, Color32::from_rgb(38, 35, 56)),
+                Stroke::new(1.0, anim_pal().border_subtle),
             );
             let lbl = if self.ui.anim.ruler_in_frames {
                 format!("F{}", time_to_frame(t_tick, self.ui.anim.fps))
@@ -5481,7 +5481,7 @@ impl Editor {
                 egui::Align2::CENTER_TOP,
                 lbl,
                 FontId::proportional(9.5),
-                theme::TEXT_DIM,
+                anim_pal().text_dim,
             );
         }
 
@@ -5572,7 +5572,7 @@ impl Editor {
                 painter.circle_stroke(
                     pt,
                     r,
-                    Stroke::new(if is_dragged { 1.8 } else { 1.0 }, if is_dragged { Color32::WHITE } else { Color32::BLACK }),
+                    Stroke::new(if is_dragged { 1.8 } else { 1.0 }, if is_dragged { anim_pal().text } else if anim_pal().is_light { anim_pal().border_strong } else { Color32::BLACK }),
                 );
                 hit_points.push((pt, ch, s.kf_ref, s.pose_ref, s.time, s.xf, s.vals[ch]));
             }
@@ -5582,7 +5582,7 @@ impl Editor {
         let px = t_to_x(self.ui.anim.time);
         painter.line_segment(
             [Pos2::new(px, plot.min.y), Pos2::new(px, plot.max.y)],
-            Stroke::new(1.8, ECLIPSE_PLAYHEAD),
+            Stroke::new(1.8, anim_pal().anim_playhead),
         );
 
         // Interactive point drag (smooth relative value + optional horizontal time) & scrubbing
@@ -5841,7 +5841,7 @@ impl Editor {
         ui.separator();
 
         let Some(rig_r) = self.ui.anim.rig_ref else {
-            ui.label(RichText::new("No Rig selected or found in Workspace.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("No Rig selected or found in Workspace.").color(anim_pal().text_dim));
             return;
         };
 
@@ -5901,7 +5901,7 @@ impl Editor {
                     ui.end_row();
                 });
         } else {
-            ui.label(RichText::new("No Humanoid child found on this rig.").color(theme::WARN));
+            ui.label(RichText::new("No Humanoid child found on this rig.").color(anim_pal().warning));
         }
 
         ui.add_space(6.0);
@@ -5912,7 +5912,7 @@ impl Editor {
                     ui.label(RichText::new(&j.motor_name).strong());
                     ui.label(
                         RichText::new(format!("{} -> {}", j.part0_name, j.part1_name))
-                            .color(theme::TEXT_DIM)
+                            .color(anim_pal().text_dim)
                             .small(),
                     );
                 });
@@ -5957,7 +5957,7 @@ impl Editor {
         let Some(acc_r) = selected_acc else {
             ui.label(
                 RichText::new("No Accessory selected or found in Workspace. Select an Accessory to inspect or fit it.")
-                    .color(theme::TEXT_DIM),
+                    .color(anim_pal().text_dim),
             );
             return;
         };
@@ -5978,7 +5978,7 @@ impl Editor {
             } else {
                 "Handle: Missing (required for fitting)"
             })
-            .color(if handle_r.is_some() { theme::TEXT_DIM } else { theme::WARN }),
+            .color(if handle_r.is_some() { anim_pal().text_dim } else { anim_pal().warning }),
         );
 
         ui.separator();
@@ -6116,7 +6116,7 @@ impl Editor {
         let root_r = self.ui.anim.rig_ref.or_else(|| self.game.doc.workspace());
 
         let Some(root_r) = root_r else {
-            ui.label(RichText::new("No Rig or Workspace available.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("No Rig or Workspace available.").color(anim_pal().text_dim));
             return;
         };
 
@@ -6151,7 +6151,7 @@ impl Editor {
         if wraps.is_empty() {
             ui.label(
                 RichText::new("No WrapLayer or WrapTarget instances found on the selected rig.")
-                    .color(theme::TEXT_DIM),
+                    .color(anim_pal().text_dim),
             );
             return;
         }
@@ -6161,8 +6161,8 @@ impl Editor {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&name).strong());
-                        ui.label(RichText::new(format!("[{class}]")).color(theme::SELECT).small());
-                        ui.label(RichText::new(format!("on {parent_name}")).color(theme::TEXT_DIM).small());
+                        ui.label(RichText::new(format!("[{class}]")).color(anim_pal().accent).small());
+                        ui.label(RichText::new(format!("on {parent_name}")).color(anim_pal().text_dim).small());
                     });
                     if class == "WrapLayer" {
                         let mut order = match self.game.doc.prop(wr, "Order") {
@@ -6370,7 +6370,7 @@ impl Editor {
             }
             if let Some(tr) = self.ui.anim.ugc_last_target {
                 if let Some(inst) = self.game.doc.dom.get_by_ref(tr) {
-                    ui.label(RichText::new(format!("Target: {}", inst.name)).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(format!("Target: {}", inst.name)).color(anim_pal().text_dim));
                 }
             }
         });
@@ -6391,14 +6391,14 @@ impl Editor {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for res in &self.ui.anim.ugc_results {
                 let (badge, col) = match res.level {
-                    CheckLevel::Pass => ("PASS", Color32::from_rgb(90, 210, 120)),
-                    CheckLevel::Warn => ("WARN", theme::WARN),
-                    CheckLevel::Fail => ("FAIL", theme::ERROR),
+                    CheckLevel::Pass => ("PASS", anim_pal().success),
+                    CheckLevel::Warn => ("WARN", anim_pal().warning),
+                    CheckLevel::Fail => ("FAIL", anim_pal().danger),
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("[{badge}]")).color(col).strong());
                     ui.label(RichText::new(&res.label).strong());
-                    ui.label(RichText::new(&res.detail).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(&res.detail).color(anim_pal().text_dim));
                 });
             }
         });
@@ -6432,7 +6432,7 @@ impl Editor {
             .show(ctx, |ui| {
             if !rustudio_core::studio_content::builtin_plugins_installed() {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(44, 48, 62))
+                    .fill(anim_pal().card)
                     .corner_radius(4.0)
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
@@ -6440,7 +6440,7 @@ impl Editor {
                             ui.label(
                                 egui::RichText::new("Built-in Animation Editor (official Roblox plugin not downloaded — get online to download).")
                                     .small()
-                                    .color(egui::Color32::from_rgb(245, 200, 95)),
+                                    .color(anim_pal().warning),
                             );
                             if ui.small_button("Download Official").clicked() {
                                 self.ui.anim.plugin_popup_dismissed = false;
@@ -6475,7 +6475,7 @@ impl Editor {
                         let id_val = *id;
                         ui.label(
                             RichText::new(format!("Published! rbxassetid://{id_val}"))
-                                .color(Color32::from_rgb(90, 220, 120))
+                                .color(anim_pal().success)
                                 .strong(),
                         );
                         ui.horizontal(|ui| {
@@ -6488,7 +6488,7 @@ impl Editor {
                         });
                     }
                     PublishStatus::Error(err) => {
-                        ui.label(RichText::new(format!("Upload failed: {err}")).color(theme::ERROR));
+                        ui.label(RichText::new(format!("Upload failed: {err}")).color(anim_pal().danger));
                         if ui.button("Retry Upload").clicked() {
                             do_upload = true;
                         }
@@ -6496,7 +6496,7 @@ impl Editor {
                     PublishStatus::NotSignedIn => {
                         ui.label(
                             RichText::new("You are not signed in to a Roblox account. Sign in first to publish.")
-                                .color(theme::WARN),
+                                .color(anim_pal().warning),
                         );
                         if ui.button("Sign In with Browser").clicked() {
                             do_sign_in = true;
@@ -6545,12 +6545,12 @@ impl Editor {
                             ui.label(egui::RichText::new("Fetching official Roblox Studio plugins…").strong());
                         });
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(msg).small().color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new(msg).small().color(anim_pal().text_dim));
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new("Once complete, restart or reopen Clip Editor to use the official plugin. You can also continue offline with the built-in editor.")
                                 .small()
-                                .color(theme::TEXT_DIM),
+                                .color(anim_pal().text_dim),
                         );
                         ui.add_space(8.0);
                         if ui.button("Continue in Background").clicked() {
@@ -6574,10 +6574,10 @@ impl Editor {
                         ui.label(
                             egui::RichText::new("Rustudio will use its built-in Animation Editor & Avatar tools for now. Connect to the internet and tap Retry to download the official plugins.")
                                 .small()
-                                .color(theme::TEXT_DIM),
+                                .color(anim_pal().text_dim),
                         );
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(format!("Details: {err}")).small().color(theme::ERROR));
+                        ui.label(egui::RichText::new(format!("Details: {err}")).small().color(anim_pal().danger));
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Retry Download").clicked() {

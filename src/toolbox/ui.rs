@@ -13,18 +13,14 @@ use super::preview::PState;
 use super::thumbs::{self, Thumb};
 use super::{Ask, Nav};
 use crate::app::Editor;
-use rustudio_engine::theme;
 
 /// The drag payload of a card (drop on the 3D view or an Explorer row).
 #[derive(Debug, Clone, Copy)]
 pub struct ToolboxDrag(pub u64);
 
-/// Studio's link blue on the dark theme.
-const LINK: Color32 = Color32::from_rgb(82, 156, 255);
-const GOOD: Color32 = Color32::from_rgb(57, 196, 104);
-const TILE: Color32 = Color32::from_rgb(44, 45, 51);
-const TILE_HOVER: Color32 = Color32::from_rgb(56, 58, 66);
-const CHIP: Color32 = Color32::from_rgb(52, 54, 61);
+fn current_pal() -> crate::studio_ui::theme::ThemePalette {
+    crate::studio_ui::theme::current()
+}
 const PAD: f32 = 8.0;
 const GAP: f32 = 8.0;
 
@@ -130,18 +126,18 @@ pub fn open_url(url: &str) {
 fn toolbox_popup(
     ui: &egui::Ui, id: &str, pos: Pos2, add: impl FnOnce(&mut egui::Ui),
 ) -> egui::InnerResponse<()> {
+    let pal = current_pal();
     let frame = egui::Frame::new()
-        .fill(theme::PANEL_DARK)
-        .stroke(Stroke::new(1.0, theme::DIVIDER))
-        .corner_radius(4.0)
+        .fill(pal.popup_bg)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(8.0)
         .inner_margin(6.0);
     egui::Popup::new(ui.id().with(id), ui.ctx().clone(), pos, ui.layer_id())
         .kind(egui::PopupKind::Menu)
         .align_alternatives(&[])
         .frame(frame)
         .show(|ui| {
-            ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
-            ui.visuals_mut().override_text_color = Some(theme::TEXT);
+            ui.visuals_mut().override_text_color = Some(pal.text);
             add(ui);
         })
         .expect("toolbox popup is open")
@@ -157,23 +153,28 @@ fn icon(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
 
 /// An icon button (square), returns the response.
 fn icon_button(ui: &mut egui::Ui, name: &str, size: f32, active: bool, tip: &str) -> egui::Response {
+    let pal = current_pal();
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let bg = if active { theme::SELECT_BG } else if resp.hovered() { TILE_HOVER } else { TILE };
-    ui.painter().rect_filled(r, 4.0, bg);
-    icon(ui.painter(), r.shrink(size * 0.22), name, if active { Color32::WHITE } else { theme::TEXT });
+    let bg = if active { pal.accent } else if resp.hovered() { pal.card_hover } else { pal.card };
+    ui.painter().rect_filled(r, 6.0, bg);
+    ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, if active { pal.accent } else { pal.border }), StrokeKind::Inside);
+    icon(ui.painter(), r.shrink(size * 0.22), name, if active { pal.text_on_accent } else { pal.text });
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
 /// A rounded pill button ("Sort: Relevance ▾").
 fn pill(ui: &mut egui::Ui, text: &str, open: bool, chevron: bool) -> egui::Response {
+    let pal = current_pal();
     let font = FontId::proportional(13.0);
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), theme::TEXT).size().x) + if chevron { 34.0 } else { 22.0 };
+    let fg = if open { pal.text_on_accent } else { pal.text };
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), fg).size().x) + if chevron { 34.0 } else { 22.0 };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-    let bg = if open { theme::SELECT_BG } else if resp.hovered() { TILE_HOVER } else { CHIP };
+    let bg = if open { pal.accent } else if resp.hovered() { pal.pill_hover } else { pal.pill_bg };
     ui.painter().rect_filled(r, 13.0, bg);
-    ui.painter().text(Pos2::new(r.min.x + 11.0, r.center().y), Align2::LEFT_CENTER, text, font, theme::TEXT);
+    ui.painter().rect_stroke(r, 13.0, Stroke::new(1.0, if open { pal.accent } else { pal.border }), StrokeKind::Inside);
+    ui.painter().text(Pos2::new(r.min.x + 11.0, r.center().y), Align2::LEFT_CENTER, text, font, fg);
     if chevron {
-        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(12.0)), if open { "chevron-up" } else { "chevron-down" }, theme::TEXT);
+        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(12.0)), if open { "chevron-up" } else { "chevron-down" }, fg);
     }
     resp
 }
@@ -190,7 +191,7 @@ fn clipped(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, 
 fn skeleton(ui: &egui::Ui, r: Rect) {
     let t = ui.input(|i| i.time) as f32;
     let a = 0.55 + 0.25 * (t * 3.0).sin().abs();
-    ui.painter().rect_filled(r, 6.0, TILE.gamma_multiply(a));
+    ui.painter().rect_filled(r, 6.0, current_pal().card.gamma_multiply(a));
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
 }
 
@@ -305,14 +306,15 @@ impl Editor {
             let r = Rect::from_min_size(Pos2::new(rect.min.x + w * i as f32 / n, rect.min.y), Vec2::new(w / n, h));
             let resp = ui.interact(r, ui.id().with(("tbtab", i)), Sense::click()).on_hover_text(t.label());
             let sel = self.toolbox.st.tab == *t;
-            let bg = if sel { theme::ACTIVE_TAB } else if resp.hovered() { theme::HOVER_BG } else { theme::PANEL_DARK };
+            let pal = current_pal();
+            let bg = if sel { pal.tab_active } else if resp.hovered() { pal.tab_hover } else { pal.bar };
             ui.painter().rect_filled(r.shrink2(Vec2::new(0.5, 0.0)), 0.0, bg);
             if sel {
-                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width(), 2.0)), 0.0, theme::ACCENT);
+                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width(), 2.0)), 0.0, pal.accent);
             }
             let name = if sel { format!("{}-filled", icons[i]) } else { icons[i].to_string() };
             let name = if rustudio_engine::ti::has(&name) { name } else { icons[i].to_string() };
-            icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(18.0)), &name, if sel { LINK } else { theme::TEXT });
+            icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(18.0)), &name, if sel { pal.accent } else { pal.text_muted });
             if resp.clicked() {
                 self.toolbox.st.tab = *t;
                 self.toolbox.ui.dropdown = None;
@@ -330,7 +332,7 @@ impl Editor {
                 if icon_button(ui, "menu-2", 24.0, self.toolbox.ui.hamburger, "Categories").clicked() {
                     self.toolbox.ui.hamburger = !self.toolbox.ui.hamburger;
                 }
-                ui.label(egui::RichText::new("Creator Store").font(bold(14.0)).color(theme::TEXT));
+                ui.label(egui::RichText::new("Creator Store").font(bold(14.0)).color(current_pal().text));
             })
             .response
             .rect
@@ -342,10 +344,11 @@ impl Editor {
                 ui.add_space(4.0);
                 let w = (ui.available_width() - 70.0).max(60.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-                ui.painter().rect(r, 4.0, theme::PANEL_DARK, Stroke::new(1.0, if self.toolbox.ui.search_focused { theme::SELECT } else { theme::DIVIDER }), StrokeKind::Inside);
+                let pal = current_pal();
+                ui.painter().rect(r, 6.0, pal.input_bg, Stroke::new(1.0, if self.toolbox.ui.search_focused { pal.accent } else { pal.border }), StrokeKind::Inside);
                 let sr_icon = Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(22.0));
                 let sr_click = ui.interact(sr_icon, ui.id().with("tbsearch_go"), Sense::click());
-                icon(ui.painter(), sr_icon.shrink(3.5), "search", if sr_click.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+                icon(ui.painter(), sr_icon.shrink(3.5), "search", if sr_click.hovered() { current_pal().text } else { current_pal().text_muted });
                 let text_r = Rect::from_min_max(Pos2::new(r.min.x + 26.0, r.min.y + 2.0), Pos2::new(r.max.x - 26.0, r.max.y - 2.0));
                 let te = egui::TextEdit::singleline(&mut self.toolbox.st.query).hint_text("Search").frame(egui::Frame::NONE).desired_width(text_r.width()).vertical_align(egui::Align::Center);
                 let resp = ui.put(text_r, te);
@@ -360,7 +363,7 @@ impl Editor {
                 if !self.toolbox.st.query.is_empty() {
                     let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
                     let x = ui.interact(xr, ui.id().with("tbclear"), Sense::click());
-                    icon(ui.painter(), xr.shrink(2.0), "x", if x.hovered() { theme::TEXT } else { theme::TEXT_DIM });
+                    icon(ui.painter(), xr.shrink(2.0), "x", if x.hovered() { current_pal().text } else { current_pal().text_muted });
                     if x.clicked() {
                         self.toolbox.st.query.clear();
                         self.toolbox.suggest = Default::default();
@@ -375,7 +378,7 @@ impl Editor {
                 let active = self.toolbox.st.filters.active();
                 let fb = icon_button(ui, "adjustments-horizontal", 28.0, self.toolbox.ui.filters_open, "Filters");
                 if active {
-                    ui.painter().circle_filled(fb.rect.right_top() + Vec2::new(-4.0, 4.0), 3.5, theme::ACCENT);
+                    ui.painter().circle_filled(fb.rect.right_top() + Vec2::new(-4.0, 4.0), 3.5, current_pal().accent);
                 }
                 if fb.clicked() {
                     self.toolbox.ui.filters_open = !self.toolbox.ui.filters_open;
@@ -422,14 +425,14 @@ impl Editor {
             for s in rows.iter().take(8) {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
                 if resp.hovered() {
-                    ui.painter().rect_filled(r, 3.0, theme::HOVER_BG);
+                    ui.painter().rect_filled(r, 3.0, current_pal().hover);
                 }
-                icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(14.0)), cat_icon(s.icon), theme::TEXT_DIM);
+                icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(14.0)), cat_icon(s.icon), current_pal().text_muted);
                 let tw = r.width() - 32.0;
-                let q = clipped(ui, &s.query, bold(13.0), theme::TEXT, tw, 1);
-                ui.painter().galley(Pos2::new(r.min.x + 28.0, r.min.y + 3.0), q, theme::TEXT);
-                let under = clipped(ui, &format!("in {}", s.label), FontId::proportional(11.5), theme::TEXT_DIM, tw, 1);
-                ui.painter().galley(Pos2::new(r.min.x + 28.0, r.max.y - 3.0 - under.size().y), under, theme::TEXT_DIM);
+                let q = clipped(ui, &s.query, bold(13.0), current_pal().text, tw, 1);
+                ui.painter().galley(Pos2::new(r.min.x + 28.0, r.min.y + 3.0), q, current_pal().text);
+                let under = clipped(ui, &format!("in {}", s.label), FontId::proportional(11.5), current_pal().text_muted, tw, 1);
+                ui.painter().galley(Pos2::new(r.min.x + 28.0, r.max.y - 3.0 - under.size().y), under, current_pal().text_muted);
                 // (pressed while the text field still has focus)
                 if resp.is_pointer_button_down_on() || resp.clicked() {
                     self.toolbox.suggest = Default::default();
@@ -450,12 +453,12 @@ impl Editor {
                     let kids = categories::children(t.key);
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 3.0, theme::HOVER_BG);
+                        ui.painter().rect_filled(r, 3.0, current_pal().hover);
                     }
-                    icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), cat_icon(t.icon), theme::TEXT);
-                    ui.painter().text(Pos2::new(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, t.label, bold(13.0), theme::TEXT);
+                    icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), cat_icon(t.icon), current_pal().text);
+                    ui.painter().text(Pos2::new(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, t.label, bold(13.0), current_pal().text);
                     if !kids.is_empty() {
-                        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(12.0)), if open { "chevron-down" } else { "chevron-right" }, theme::TEXT_DIM);
+                        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(12.0)), if open { "chevron-down" } else { "chevron-right" }, current_pal().text_muted);
                     }
                     if resp.clicked() {
                         if kids.is_empty() {
@@ -478,9 +481,9 @@ impl Editor {
                         for (label, nav) in rows {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
                             if resp.hovered() {
-                                ui.painter().rect_filled(r, 3.0, theme::HOVER_BG);
+                                ui.painter().rect_filled(r, 3.0, current_pal().hover);
                             }
-                            ui.painter().text(Pos2::new(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), theme::TEXT);
+                            ui.painter().text(Pos2::new(r.min.x + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), current_pal().text);
                             if resp.clicked() {
                                 cmds.push(Cmd::Home);
                                 if !matches!(nav, Nav::Category(_)) {
@@ -532,17 +535,19 @@ impl Editor {
     fn store_home(&mut self, ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
         self.scroll_view(ui, |ed, ui, _vp| {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Categories").font(bold(14.0)).color(theme::TEXT));
+            ui.label(egui::RichText::new("Categories").font(bold(14.0)).color(current_pal().text));
             let w = ui.available_width() - PAD;
             let (n, cw) = tile_cols(w);
             ed.toolbox.ui.layout.tile_cols = n;
             for row in categories::TOP.chunks(n) {
                 ui.horizontal(|ui| {
                     for c in row {
+                        let pal = current_pal();
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 46.0), Sense::click());
-                        ui.painter().rect_filled(r, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
-                        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.min.y + 15.0), Vec2::splat(15.0)), cat_icon(c.icon), theme::TEXT);
-                        ui.painter().text(Pos2::new(r.center().x, r.max.y - 12.0), Align2::CENTER_CENTER, c.label, FontId::proportional(13.0), theme::TEXT);
+                        ui.painter().rect_filled(r, 8.0, if resp.hovered() { pal.card_hover } else { pal.card });
+                        ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), StrokeKind::Inside);
+                        icon(ui.painter(), Rect::from_center_size(Pos2::new(r.center().x, r.min.y + 15.0), Vec2::splat(15.0)), cat_icon(c.icon), pal.text);
+                        ui.painter().text(Pos2::new(r.center().x, r.max.y - 12.0), Align2::CENTER_CENTER, c.label, FontId::proportional(13.0), pal.text);
                         if resp.clicked() {
                             cmds.push(Cmd::Nav(Nav::Category(c.key.into())));
                         }
@@ -561,12 +566,12 @@ impl Editor {
             ui.add_space(8.0);
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(PAD);
-                let resp = ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(theme::TEXT)).sense(Sense::click()));
+                let resp = ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(current_pal().text)).sense(Sense::click()));
                 if resp.clicked() {
                     cmds.push(Cmd::Nav(see_all));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(title).font(bold(14.0)).color(theme::TEXT)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(title).font(bold(14.0)).color(current_pal().text)).truncate());
                 });
             });
             let l = self.toolbox.ensure(r).clone();
@@ -577,14 +582,14 @@ impl Editor {
             ui.horizontal(|ui| {
                 if ids.is_empty() {
                     if let Some(e) = &l.error {
-                        ui.colored_label(theme::ERROR, e.describe());
+                        ui.colored_label(current_pal().danger, e.describe());
                     } else if l.loading {
                         for _ in 0..n {
                             let (r, _) = ui.allocate_exact_size(Vec2::new(cell, cell + 44.0), Sense::hover());
                             skeleton(ui, Rect::from_min_size(r.min, Vec2::splat(cell)));
                         }
                     } else {
-                        ui.colored_label(theme::TEXT_DIM, "Nothing here yet.");
+                        ui.colored_label(current_pal().text_muted, "Nothing here yet.");
                     }
                 }
                 for id in ids {
@@ -603,7 +608,7 @@ impl Editor {
         self.scroll_view(ui, |ed, ui, _vp| {
             breadcrumb(ui, &["Home", c.label], cmds);
             if !c.blurb.is_empty() {
-                ui.add(egui::Label::new(egui::RichText::new(c.blurb).size(12.5).color(theme::TEXT_DIM)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(c.blurb).size(12.5).color(current_pal().text_muted)).wrap());
             }
             if key == "audio" {
                 ed.audio_page(ui, cmds);
@@ -615,9 +620,11 @@ impl Editor {
             for row in kids.chunks(n) {
                 ui.horizontal(|ui| {
                     for k in row {
+                        let pal = current_pal();
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 28.0), Sense::click());
-                        ui.painter().rect_filled(r, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, k.label, FontId::proportional(13.0), theme::TEXT);
+                        ui.painter().rect_filled(r, 6.0, if resp.hovered() { pal.pill_hover } else { pal.pill_bg });
+                        ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), StrokeKind::Inside);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, k.label, FontId::proportional(13.0), pal.text);
                         if resp.clicked() {
                             cmds.push(Cmd::Nav(Nav::Results { cat: k.key.into(), query: String::new(), tile: None }));
                         }
@@ -637,10 +644,10 @@ impl Editor {
         for (title, tiles) in categories::AUDIO_SECTIONS {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(*title).font(bold(14.0)).color(theme::TEXT));
+                ui.label(egui::RichText::new(*title).font(bold(14.0)).color(current_pal().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(PAD);
-                    if ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(theme::TEXT)).sense(Sense::click())).clicked() {
+                    if ui.add(egui::Label::new(egui::RichText::new("See All  ›").size(13.0).color(current_pal().text)).sense(Sense::click())).clicked() {
                         let atype = if title.starts_with("SFX") { "SoundEffect" } else { "Music" };
                         self.toolbox.st.filters.audio_type = Some(atype.to_string());
                         cmds.push(Cmd::Nav(Nav::Results { cat: "audio".into(), query: String::new(), tile: Some(format!("section:{atype}")) }));
@@ -701,7 +708,7 @@ impl Editor {
             if let Some(c) = &c {
                 let b = categories::blurb(c.key);
                 if !b.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(b).size(12.5).color(theme::TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(b).size(12.5).color(current_pal().text_muted)).wrap());
                 }
             }
             if !cat.starts_with("home:") {
@@ -726,15 +733,15 @@ impl Editor {
             }
             if let Some(cq) = &l.corrected {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Did you mean").font(bold(15.0)).color(theme::ERROR));
-                    if ui.add(egui::Label::new(egui::RichText::new(cq).font(bold(15.0)).color(LINK)).sense(Sense::click())).clicked() {
+                    ui.label(egui::RichText::new("Did you mean").font(bold(15.0)).color(current_pal().danger));
+                    if ui.add(egui::Label::new(egui::RichText::new(cq).font(bold(15.0)).color(current_pal().accent)).sense(Sense::click())).clicked() {
                         cmds.push(Cmd::Search(cq.clone()));
                     }
                 });
             }
             if let Some(t) = l.total {
                 if !query.is_empty() {
-                    ui.label(egui::RichText::new(format!("Showing {t} results for {query}")).size(12.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(format!("Showing {t} results for {query}")).size(12.5).color(current_pal().text_muted));
                 }
             }
             ed.results_grid(ui, &req, &l, kind, vp, cmds);
@@ -805,7 +812,7 @@ impl Editor {
                 }
                 if open == Some("price") {
                     popup_below(ui, &p, "tbprice", |ui| {
-                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(current_pal().text));
                         price_editor(ui, &mut self.toolbox.st.filters);
                     });
                 }
@@ -866,7 +873,7 @@ impl Editor {
                 }
                 if open == Some("price") {
                     popup_below(ui, &p, "tbprice", |ui| {
-                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(current_pal().text));
                         price_editor(ui, &mut self.toolbox.st.filters);
                     });
                 }
@@ -939,10 +946,10 @@ impl Editor {
                 error_state(ui, &e.describe(), || cmds.push(Cmd::Retry(req.clone())));
             } else if l.pages > 0 {
                 ui.vertical_centered(|ui| {
-                    icon(ui.painter(), Rect::from_center_size(ui.cursor().center_top() + Vec2::new(0.0, 18.0), Vec2::splat(30.0)), "search", theme::TEXT_DIM);
+                    icon(ui.painter(), Rect::from_center_size(ui.cursor().center_top() + Vec2::new(0.0, 18.0), Vec2::splat(30.0)), "search", current_pal().text_muted);
                     ui.add_space(40.0);
-                    ui.label(egui::RichText::new("No results found").font(bold(14.0)).color(theme::TEXT));
-                    ui.label(egui::RichText::new("Try different keywords or remove filters.").size(12.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("No results found").font(bold(14.0)).color(current_pal().text));
+                    ui.label(egui::RichText::new("Try different keywords or remove filters.").size(12.5).color(current_pal().text_muted));
                 });
             }
         } else if let Some(e) = &l.error {
@@ -961,33 +968,35 @@ impl Editor {
         }
         let resp = ui.interact(r, ui.id().with(("tbcard", id, small)), Sense::click_and_drag());
         let hovered = resp.hovered() || resp.dragged() || self.toolbox.ui.force_hover == Some(id);
+        let pal = current_pal();
         let thumb_r = Rect::from_min_size(r.min, Vec2::splat(cell));
-        ui.painter().rect_filled(thumb_r, 6.0, if hovered { TILE_HOVER } else { TILE });
+        ui.painter().rect_filled(thumb_r, 8.0, if hovered { pal.card_hover } else { pal.card });
+        ui.painter().rect_stroke(thumb_r, 8.0, Stroke::new(1.0, if hovered { pal.accent } else { pal.border }), StrokeKind::Inside);
         self.paint_thumb(ui, id, thumb_r.shrink(cell * 0.06), thumbs::SIZE);
         // (Studio's store cards carry no script badge; the detail page warns.)
         if false {
             let br = Rect::from_min_size(thumb_r.left_bottom() + Vec2::new(4.0, -20.0), Vec2::splat(16.0));
-            ui.painter().rect_filled(br, 3.0, Color32::from_black_alpha(150));
-            icon(ui.painter(), br.shrink(2.0), "code", Color32::WHITE);
+            ui.painter().rect_filled(br, 4.0, pal.overlay_scrim);
+            icon(ui.painter(), br.shrink(2.0), "code", pal.text_on_accent);
         }
         let mut y = thumb_r.max.y + 4.0;
         let verified = a.creator.verified;
         let name = if a.name.is_empty() { "…".to_string() } else { a.name.clone() };
-        let g = clipped(ui, &name, FontId::proportional(12.5), LINK, cell, 2);
+        let g = clipped(ui, &name, FontId::proportional(12.5), pal.accent, cell, 2);
         let gh = g.size().y;
-        ui.painter().galley(Pos2::new(r.min.x + 2.0, y), g, LINK);
+        ui.painter().galley(Pos2::new(r.min.x + 2.0, y), g, pal.accent);
         y += gh + 1.0;
         // (Studio's decal / video / font cards show no price line)
         let price = if matches!(Kind::from_asset_type(a.type_id), Some(Kind::Decal | Kind::Video | Kind::Font)) { String::new() } else { a.price.label(true) };
-        ui.painter().text(Pos2::new(r.min.x + 2.0, y), Align2::LEFT_TOP, &price, FontId::proportional(11.5), theme::TEXT);
+        ui.painter().text(Pos2::new(r.min.x + 2.0, y), Align2::LEFT_TOP, &price, FontId::proportional(11.5), pal.text_muted);
         let show_touch_info = cfg!(target_os = "android");
         if show_touch_info || (hovered && !small) {
             let btn_sz = if small { 20.0 } else { 24.0 };
             let mr = Rect::from_min_size(Pos2::new(thumb_r.max.x - btn_sz - 2.0, thumb_r.min.y + 2.0), Vec2::splat(btn_sz));
             let m = ui.interact(mr, ui.id().with(("tbmag", id, small)), Sense::click());
-            let bg = if m.hovered() { theme::SELECT_BG } else { Color32::from_black_alpha(if show_touch_info { 125 } else { 140 }) };
-            ui.painter().rect_filled(mr, 4.0, bg);
-            icon(ui.painter(), mr.shrink(if small { 3.5 } else { 4.0 }), "zoom-in", Color32::WHITE);
+            let bg = if m.hovered() { pal.accent } else { pal.overlay_scrim };
+            ui.painter().rect_filled(mr, 5.0, bg);
+            icon(ui.painter(), mr.shrink(if small { 3.5 } else { 4.0 }), "zoom-in", pal.text_on_accent);
             if m.clicked() {
                 cmds.push(Cmd::Open(id));
                 return;
@@ -995,20 +1004,20 @@ impl Editor {
         }
         if hovered && !small {
             // Studio's hover: a border, creator and votes.
-            ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
+            ui.painter().rect_stroke(r.expand(2.0), 8.0, Stroke::new(1.5, pal.accent), StrokeKind::Outside);
             // creator + votes drawn on a panel below the card
             let extra = Rect::from_min_size(Pos2::new(r.min.x - 2.0, r.max.y + 2.0), Vec2::new(cell + 4.0, 36.0));
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with(("tbhover", id))));
-            p.rect(extra, 4.0, theme::PANEL, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Inside);
-            let cn = clipped(ui, &a.creator.name, FontId::proportional(11.5), LINK, cell - 18.0, 1);
-            p.galley(extra.min + Vec2::new(6.0, 3.0), cn.clone(), LINK);
+            p.rect(extra, 6.0, pal.popup_bg, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+            let cn = clipped(ui, &a.creator.name, FontId::proportional(11.5), pal.accent, cell - 18.0, 1);
+            p.galley(extra.min + Vec2::new(6.0, 3.0), cn.clone(), pal.accent);
             if verified {
-                icon(&p, Rect::from_min_size(extra.min + Vec2::new(8.0 + cn.size().x, 3.0), Vec2::splat(12.0)), "rosette-discount-check-filled", LINK);
+                icon(&p, Rect::from_min_size(extra.min + Vec2::new(8.0 + cn.size().x, 3.0), Vec2::splat(12.0)), "rosette-discount-check-filled", pal.accent);
             }
             if let Some(pct) = a.votes.percent.filter(|_| a.votes.show) {
-                icon(&p, Rect::from_min_size(extra.min + Vec2::new(6.0, 19.0), Vec2::splat(12.0)), "thumb-up-filled", GOOD);
-                p.text(extra.min + Vec2::new(22.0, 19.0), Align2::LEFT_TOP, format!("{pct}%"), FontId::proportional(11.5), GOOD);
-                p.text(extra.min + Vec2::new(52.0, 19.0), Align2::LEFT_TOP, model::short_count(a.votes.count), FontId::proportional(11.5), theme::TEXT_DIM);
+                icon(&p, Rect::from_min_size(extra.min + Vec2::new(6.0, 19.0), Vec2::splat(12.0)), "thumb-up-filled", pal.success);
+                p.text(extra.min + Vec2::new(22.0, 19.0), Align2::LEFT_TOP, format!("{pct}%"), FontId::proportional(11.5), pal.success);
+                p.text(extra.min + Vec2::new(52.0, 19.0), Align2::LEFT_TOP, model::short_count(a.votes.count), FontId::proportional(11.5), pal.text_muted);
             }
         }
         self.toolbox.ui.card_rects.push((id, resp.rect));
@@ -1033,7 +1042,8 @@ impl Editor {
             return;
         }
         let resp = ui.interact(r, ui.id().with(("tbaudiorow", id)), Sense::click_and_drag());
-        let bg = if resp.hovered() { TILE_HOVER } else if index % 2 == 0 { TILE } else { theme::PANEL };
+        let pal = current_pal();
+        let bg = if resp.hovered() { pal.card_hover } else if index % 2 == 0 { pal.panel_alt } else { pal.panel };
         ui.painter().rect_filled(r, 0.0, bg);
         let cols = audio_cols(w);
         let au = a.audio.clone().unwrap_or_default();
@@ -1043,7 +1053,7 @@ impl Editor {
         let pb = ui.interact(pr, ui.id().with(("tbplay", id)), Sense::click());
         let music = au.audio_type == "Music";
         let glyph = if loading { "dots" } else if playing { "player-pause-filled" } else if pb.hovered() { "player-play-filled" } else if music { "music" } else { "wave-sine" };
-        icon(ui.painter(), pr.shrink(1.0), glyph, Color32::from_rgb(240, 140, 60));
+        icon(ui.painter(), pr.shrink(1.0), glyph, pal.warning);
         if pb.clicked() {
             cmds.push(if playing { Cmd::Pause(id) } else { Cmd::Play(id) });
         }
@@ -1051,14 +1061,14 @@ impl Editor {
             let g = clipped(ui, t, FontId::proportional(12.0), c, w - 4.0, 1);
             ui.painter().galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, c);
         };
-        cell(ui, r.min.x + cols[0], cols[1] - cols[0], if a.name.is_empty() { "…" } else { &a.name }, LINK);
+        cell(ui, r.min.x + cols[0], cols[1] - cols[0], if a.name.is_empty() { "…" } else { &a.name }, pal.accent);
         let who = if au.artist.is_empty() { a.creator.name.clone() } else { au.artist.clone() };
-        cell(ui, r.min.x + cols[1], cols[2] - cols[1], &who, theme::TEXT);
-        cell(ui, r.min.x + cols[2], cols[3] - cols[2], &capital(&au.genre), theme::TEXT);
-        ui.painter().text(Pos2::new(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, model::duration_label(au.duration), FontId::proportional(12.0), theme::TEXT);
+        cell(ui, r.min.x + cols[1], cols[2] - cols[1], &who, current_pal().text);
+        cell(ui, r.min.x + cols[2], cols[3] - cols[2], &capital(&au.genre), current_pal().text);
+        ui.painter().text(Pos2::new(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, model::duration_label(au.duration), FontId::proportional(12.0), current_pal().text);
         if self.toolbox.player.playing == Some(id) && au.duration > 0.0 {
             let t = (self.toolbox.player.position(id) / au.duration).clamp(0.0, 1.0) as f32;
-            ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width() * t, 2.0)), 0.0, theme::ACCENT);
+            ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width() * t, 2.0)), 0.0, current_pal().accent);
         }
         if let Some((eid, e)) = &self.toolbox.player.error {
             if *eid == id {
@@ -1087,7 +1097,7 @@ impl Editor {
             }
             Thumb::Loading => skeleton(ui, r),
             Thumb::Failed => {
-                icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(r.width() * 0.35)), "photo", theme::TEXT_DIM);
+                icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(r.width() * 0.35)), "photo", current_pal().text_muted);
             }
         }
     }
@@ -1126,13 +1136,13 @@ impl Editor {
                 error_state(ui, "This asset doesn't exist, was removed or moderated, or is private.", || cmds.push(Cmd::Back));
                 return;
             }
-            ui.add(egui::Label::new(egui::RichText::new(if a.name.is_empty() { "Loading…" } else { &a.name }).font(bold(16.0)).color(theme::TEXT)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(if a.name.is_empty() { "Loading…" } else { &a.name }).font(bold(16.0)).color(current_pal().text)).wrap());
             if !a.creator.name.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("By @{}", a.creator.name)).size(12.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(format!("By @{}", a.creator.name)).size(12.5).color(current_pal().text_muted));
                     if a.creator.verified {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icon(ui.painter(), r, "rosette-discount-check-filled", LINK);
+                        icon(ui.painter(), r, "rosette-discount-check-filled", current_pal().accent);
                     }
                 });
             }
@@ -1144,9 +1154,9 @@ impl Editor {
             ui.horizontal(|ui| {
                 if let Some(pct) = a.votes.percent.filter(|_| a.votes.show) {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    icon(ui.painter(), r, "thumb-up-filled", GOOD);
-                    ui.label(egui::RichText::new(format!("{pct}%")).color(GOOD).size(12.5));
-                    ui.label(egui::RichText::new(format!("({} votes)", model::short_count(a.votes.count))).size(12.5).color(theme::TEXT_DIM));
+                    icon(ui.painter(), r, "thumb-up-filled", current_pal().success);
+                    ui.label(egui::RichText::new(format!("{pct}%")).color(current_pal().success).size(12.5));
+                    ui.label(egui::RichText::new(format!("({} votes)", model::short_count(a.votes.count))).size(12.5).color(current_pal().text_muted));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(PAD);
@@ -1171,17 +1181,17 @@ impl Editor {
             });
             if a.has_scripts {
                 ui.add_space(4.0);
-                egui::Frame::new().fill(Color32::from_rgb(70, 58, 24)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+                egui::Frame::new().fill(current_pal().warning.gamma_multiply(0.18)).stroke(Stroke::new(1.0, current_pal().warning.gamma_multiply(0.55))).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(w - 12.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("⚠").color(theme::WARN));
+                        ui.label(egui::RichText::new("⚠").color(current_pal().warning));
                         let n = a.count("script").unwrap_or(a.script_count);
                         ui.label(egui::RichText::new(if n > 0 { format!("This {} contains {n} script(s). Scripts can change your experience; insert only if you trust the creator.", kind.noun().to_lowercase()) } else { "This asset contains scripts. Insert only if you trust the creator.".into() }).size(12.0));
                     });
                 });
             }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(format!("{} Details", kind.noun())).font(bold(14.0)).color(theme::TEXT));
+            ui.label(egui::RichText::new(format!("{} Details", kind.noun())).font(bold(14.0)).color(current_pal().text));
             let mut rows: Vec<(String, String)> = Vec::new();
             rows.push(("Creator".into(), a.creator.name.clone()));
             rows.push(("Created".into(), model::short_date(&a.created)));
@@ -1211,10 +1221,10 @@ impl Editor {
             for (k, v) in rows {
                 ui.horizontal(|ui| {
                     ui.set_width(w);
-                    ui.label(egui::RichText::new(k).size(12.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(k).size(12.5).color(current_pal().text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let link = v == a.creator.name && !v.is_empty();
-                        let t = egui::RichText::new(&v).size(12.5).color(if link { LINK } else { theme::TEXT });
+                        let t = egui::RichText::new(&v).size(12.5).color(if link { current_pal().accent } else { current_pal().text });
                         if ui.add(egui::Label::new(t).sense(Sense::click())).clicked() && link {
                             let profile = if a.creator.kind == 2 { format!("https://www.roblox.com/groups/{}", a.creator.id) } else { format!("https://www.roblox.com/users/{}/profile", a.creator.id) };
                             cmds.push(Cmd::Url(profile));
@@ -1225,7 +1235,7 @@ impl Editor {
             }
             if !a.description.trim().is_empty() {
                 let open = ed.toolbox.ui.show_description;
-                if ui.add(egui::Label::new(egui::RichText::new(format!("{} Description", if open { "▾" } else { "▸" })).font(bold(13.0)).color(theme::TEXT)).sense(Sense::click())).clicked() {
+                if ui.add(egui::Label::new(egui::RichText::new(format!("{} Description", if open { "▾" } else { "▸" })).font(bold(13.0)).color(current_pal().text)).sense(Sense::click())).clicked() {
                     ed.toolbox.ui.show_description = !open;
                 }
                 if open {
@@ -1258,7 +1268,7 @@ impl Editor {
         let fr = Rect::from_min_max(Pos2::new(avail.min.x, avail.max.y - footer_h + 4.0), avail.max);
         let mut f = ui.new_child(egui::UiBuilder::new().max_rect(fr).layout(egui::Layout::left_to_right(egui::Align::Center)));
         f.add_space(8.0);
-        let more = f.add_sized(Vec2::new(56.0, 30.0), egui::Button::new("•••").fill(TILE));
+        let more = f.add_sized(Vec2::new(56.0, 30.0), egui::Button::new("•••").fill(current_pal().card));
         if more.clicked() {
             self.toolbox.ui.more_menu = !self.toolbox.ui.more_menu;
         }
@@ -1289,7 +1299,7 @@ impl Editor {
         }
         let (label, enabled) = self.main_button(&a, kind);
         let bw = (f.available_width() - 8.0).max(60.0);
-        let b = f.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).font(bold(13.0)).color(Color32::WHITE)).fill(theme::ACCENT).min_size(Vec2::new(bw, 30.0)));
+        let b = f.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).font(bold(13.0)).color(current_pal().text_on_accent)).fill(current_pal().accent).min_size(Vec2::new(bw, 30.0)));
         if b.clicked() {
             cmds.push(Cmd::Insert(id));
         }
@@ -1324,7 +1334,7 @@ impl Editor {
         let id = a.id;
         let side = w.max(80.0);
         let (r, resp) = ui.allocate_exact_size(Vec2::new(side, side), Sense::click_and_drag());
-        ui.painter().rect_filled(r, 6.0, TILE);
+        ui.painter().rect_filled(r, 6.0, current_pal().card);
         if three_d {
             let px = ui.ctx().pixels_per_point();
             self.toolbox.preview.show(id, [(r.width() * px) as u32, (r.height() * px) as u32]);
@@ -1345,11 +1355,11 @@ impl Editor {
                 }
                 (_, Err(e)) => {
                     self.paint_thumb(ui, id, r.shrink(r.width() * 0.08), 420);
-                    ui.painter().text(r.center_bottom() - Vec2::new(0.0, 10.0), Align2::CENTER_BOTTOM, &e, FontId::proportional(11.0), theme::TEXT_DIM);
+                    ui.painter().text(r.center_bottom() - Vec2::new(0.0, 10.0), Align2::CENTER_BOTTOM, &e, FontId::proportional(11.0), current_pal().text_muted);
                 }
                 _ => {
                     self.paint_thumb(ui, id, r.shrink(r.width() * 0.08), 420);
-                    ui.painter().text(r.center_bottom() - Vec2::new(0.0, 10.0), Align2::CENTER_BOTTOM, "Loading 3D preview…", FontId::proportional(11.0), theme::TEXT_DIM);
+                    ui.painter().text(r.center_bottom() - Vec2::new(0.0, 10.0), Align2::CENTER_BOTTOM, "Loading 3D preview…", FontId::proportional(11.0), current_pal().text_muted);
                 }
             }
             if resp.dragged() {
@@ -1375,28 +1385,28 @@ impl Editor {
                 let playing = self.toolbox.player.playing == Some(id) && !self.toolbox.player.paused;
                 let pr = Rect::from_center_size(r.center(), Vec2::splat(56.0));
                 let pb = ui.interact(pr, ui.id().with(("tbbigplay", id)), Sense::click());
-                ui.painter().circle_filled(pr.center(), 28.0, if pb.hovered() { theme::ACCENT } else { Color32::from_black_alpha(170) });
+                ui.painter().circle_filled(pr.center(), 28.0, if pb.hovered() { current_pal().accent } else { current_pal().overlay_scrim });
                 icon(ui.painter(), pr.shrink(14.0), if self.toolbox.player.loading == Some(id) { "dots" } else if playing { "player-pause-filled" } else { "player-play-filled" }, Color32::WHITE);
                 if pb.clicked() {
                     cmds.push(if playing { Cmd::Pause(id) } else { Cmd::Play(id) });
                 }
                 let pos = self.toolbox.player.position(id);
                 let bar = Rect::from_min_size(Pos2::new(r.min.x + 10.0, r.max.y - 18.0), Vec2::new(r.width() - 20.0, 4.0));
-                ui.painter().rect_filled(bar, 2.0, theme::DIVIDER);
+                ui.painter().rect_filled(bar, 2.0, current_pal().border);
                 if au.duration > 0.0 {
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * (pos / au.duration).clamp(0.0, 1.0) as f32, 4.0)), 2.0, theme::ACCENT);
+                    ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * (pos / au.duration).clamp(0.0, 1.0) as f32, 4.0)), 2.0, current_pal().accent);
                 }
-                ui.painter().text(bar.left_top() - Vec2::new(0.0, 4.0), Align2::LEFT_BOTTOM, format!("{} / {}", model::duration_label(pos), model::duration_label(au.duration)), FontId::proportional(11.0), theme::TEXT);
+                ui.painter().text(bar.left_top() - Vec2::new(0.0, 4.0), Align2::LEFT_BOTTOM, format!("{} / {}", model::duration_label(pos), model::duration_label(au.duration)), FontId::proportional(11.0), current_pal().text);
                 if let Some((eid, e)) = &self.toolbox.player.error {
                     if *eid == id {
-                        ui.colored_label(theme::ERROR, e);
+                        ui.colored_label(current_pal().danger, e);
                     }
                 }
             }
             Kind::Video => {
-                ui.painter().circle_filled(r.center(), 26.0, Color32::from_black_alpha(150));
+                ui.painter().circle_filled(r.center(), 26.0, current_pal().overlay_scrim);
                 icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(26.0)), "player-play-filled", Color32::WHITE);
-                ui.painter().text(r.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Video", FontId::proportional(11.0), theme::TEXT);
+                ui.painter().text(r.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Video", FontId::proportional(11.0), current_pal().text);
             }
             _ => {}
         }
@@ -1455,7 +1465,7 @@ impl Editor {
             self.toolbox.st.group = g;
         }
         if !self.toolbox.st.banner_closed {
-            egui::Frame::new().fill(Color32::from_rgb(72, 62, 30)).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::new().fill(current_pal().warning.gamma_multiply(0.18)).stroke(Stroke::new(1.0, current_pal().warning.gamma_multiply(0.55))).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width() - 24.0);
@@ -1472,7 +1482,7 @@ impl Editor {
         }
         let Some(req) = self.toolbox.tab_req(tab) else {
             ui.add_space(20.0);
-            ui.vertical_centered(|ui| ui.label(egui::RichText::new("You aren't in a group that can create assets.").color(theme::TEXT_DIM)));
+            ui.vertical_centered(|ui| ui.label(egui::RichText::new("You aren't in a group that can create assets.").color(current_pal().text_muted)));
             return;
         };
         self.toolbox.ensure(&req);
@@ -1528,23 +1538,25 @@ impl Editor {
                             continue;
                         }
                         let resp = ui.interact(r, ui.id().with(("tbsmall", id)), Sense::click_and_drag());
+                        let pal = current_pal();
                         let tr = Rect::from_min_size(r.min, Vec2::splat(cell));
-                        ui.painter().rect_filled(tr, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
+                        ui.painter().rect_filled(tr, 8.0, if resp.hovered() { pal.card_hover } else { pal.card });
+                        ui.painter().rect_stroke(tr, 8.0, Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border }), StrokeKind::Inside);
                         self.paint_thumb(ui, id, tr.shrink(3.0), thumbs::SIZE);
                         if kind == Kind::Model && a.has_scripts {
                             let br = Rect::from_min_size(tr.left_bottom() + Vec2::new(4.0, -20.0), Vec2::splat(16.0));
-                            ui.painter().rect_filled(br, 3.0, Color32::from_black_alpha(170));
-                            icon(ui.painter(), br.shrink(2.0), "code", Color32::WHITE);
+                            ui.painter().rect_filled(br, 4.0, pal.overlay_scrim);
+                            icon(ui.painter(), br.shrink(2.0), "code", pal.text_on_accent);
                         }
-                        let g = clipped(ui, if a.name.is_empty() { "…" } else { &a.name }, FontId::proportional(12.0), LINK, cell, 2);
+                        let g = clipped(ui, if a.name.is_empty() { "…" } else { &a.name }, FontId::proportional(12.0), pal.accent, cell, 2);
                         let gh = g.size().y;
-                        ui.painter().galley(Pos2::new(r.min.x + 1.0, tr.max.y + 3.0), g, LINK);
+                        ui.painter().galley(Pos2::new(r.min.x + 1.0, tr.max.y + 3.0), g, pal.accent);
                         let price = a.price.label(false);
                         if !price.is_empty() {
-                            ui.painter().text(Pos2::new(r.min.x + 1.0, tr.max.y + 5.0 + gh), Align2::LEFT_TOP, price, FontId::proportional(11.5), theme::TEXT);
+                            ui.painter().text(Pos2::new(r.min.x + 1.0, tr.max.y + 5.0 + gh), Align2::LEFT_TOP, price, FontId::proportional(11.5), pal.text_muted);
                         }
                         if resp.hovered() {
-                            ui.painter().rect_stroke(r.expand(1.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
+                            ui.painter().rect_stroke(r.expand(1.0), 8.0, Stroke::new(1.5, pal.accent), StrokeKind::Outside);
                         }
                         self.toolbox.ui.card_rects.push((id, resp.rect));
                         if resp.drag_started() {
@@ -1590,7 +1602,7 @@ impl Editor {
             if let Some(e) = &l.error {
                 error_state(ui, &e.describe(), || cmds.push(Cmd::Retry(req.clone())));
             } else if l.pages > 0 {
-                ui.vertical_centered(|ui| ui.label(egui::RichText::new("No items to show.").color(theme::TEXT_DIM)));
+                ui.vertical_centered(|ui| ui.label(egui::RichText::new("No items to show.").color(current_pal().text_muted)));
             }
         } else if let Some(e) = &l.error {
             error_state(ui, &e.describe(), || cmds.push(Cmd::Retry(req.clone())));
@@ -1607,34 +1619,34 @@ impl Editor {
         let mut f = self.toolbox.st.filters.clone();
         let kind = self.toolbox.current_cat().and_then(|c| categories::find(&c)).map(|c| c.kind).unwrap_or(Kind::Model);
         egui::Area::new(ui.id().with("tbsheet")).order(egui::Order::Foreground).fixed_pos(full.min).show(ui.ctx(), |ui| {
-            ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
-            ui.visuals_mut().override_text_color = Some(theme::TEXT);
-            ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(120));
+            let pal = current_pal();
+            ui.visuals_mut().override_text_color = Some(pal.text);
+            ui.painter().rect_filled(full, 0.0, pal.overlay_scrim);
             let bg = ui.interact(full, ui.id().with("tbsheetclick"), Sense::click_and_drag());
             if bg.clicked() && !sheet.contains(bg.interact_pointer_pos().unwrap_or(Pos2::ZERO)) {
                 close = true;
             }
             let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(sheet));
             let ui = &mut inner;
-            egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::DIVIDER)).corner_radius(4.0).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.border)).corner_radius(8.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(sheet.width() - 20.0);
                 egui::ScrollArea::vertical().max_height(sheet.height() - 20.0).scroll_source(egui::scroll_area::ScrollSource { drag: if cfg!(target_os = "android") { egui::scroll_area::DragScroll::Never } else { egui::scroll_area::DragScroll::OnTouch }, ..Default::default() }).show(ui, |ui| {
-                    ui.label(egui::RichText::new("Sort By").font(bold(13.0)).color(theme::TEXT));
+                    ui.label(egui::RichText::new("Sort By").font(bold(13.0)).color(current_pal().text));
                     ui.radio_value(&mut f.sort, Sort::Relevance, "Relevance");
                     ui.radio_value(&mut f.sort, Sort::Ratings, "Rating");
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Creators").font(bold(13.0)).color(theme::TEXT));
+                    ui.label(egui::RichText::new("Creators").font(bold(13.0)).color(current_pal().text));
                     ui.checkbox(&mut f.include_unverified, "Include unverified creators");
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("⚠").color(theme::WARN));
-                        ui.label(egui::RichText::new("Assets from unverified sources add more risk of violative behavior").size(11.5).color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new("⚠").color(current_pal().warning));
+                        ui.label(egui::RichText::new("Assets from unverified sources add more risk of violative behavior").size(11.5).color(current_pal().text_muted));
                     });
                     ui.radio_value(&mut f.creators, CreatorFilter::All, "All Creators");
                     ui.radio_value(&mut f.creators, CreatorFilter::Roblox, "Roblox");
                     ui.add(egui::TextEdit::singleline(&mut self.toolbox.ui.creator_text).hint_text("Search by Creator").desired_width(f32::INFINITY));
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new("Search").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
+                            if ui.add(egui::Button::new(egui::RichText::new("Search").color(pal.text_on_accent)).fill(pal.accent)).clicked() {
                                 f.creator_name = self.toolbox.ui.creator_text.trim().to_string();
                                 f.creators = CreatorFilter::All;
                             }
@@ -1645,7 +1657,7 @@ impl Editor {
                     });
                     ui.add_space(6.0);
                     if kind == Kind::Audio {
-                        ui.label(egui::RichText::new("Length (seconds)").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Length (seconds)").font(bold(13.0)).color(current_pal().text));
                         let mut lo = f.audio_min_s.unwrap_or(0);
                         let mut hi = f.audio_max_s.unwrap_or(600);
                         ui.horizontal(|ui| {
@@ -1655,21 +1667,21 @@ impl Editor {
                         });
                         f.audio_min_s = (lo > 0).then_some(lo);
                         f.audio_max_s = (hi < 600).then_some(hi.max(lo));
-                        ui.label(egui::RichText::new("Artist").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Artist").font(bold(13.0)).color(current_pal().text));
                         ui.add(egui::TextEdit::singleline(&mut f.artist).hint_text("Artist").desired_width(f32::INFINITY));
-                        ui.label(egui::RichText::new("Album").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Album").font(bold(13.0)).color(current_pal().text));
                         ui.add(egui::TextEdit::singleline(&mut f.album).hint_text("Album").desired_width(f32::INFINITY));
                     } else if kind != Kind::Animation {
-                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::TEXT));
+                        ui.label(egui::RichText::new("Price").font(bold(13.0)).color(current_pal().text));
                         price_editor(ui, &mut f);
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Contains").font(bold(13.0)).color(theme::TEXT));
-                        ui.label(egui::RichText::new("Only show items that contain one or more of the following instances").size(11.5).color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new("Contains").font(bold(13.0)).color(current_pal().text));
+                        ui.label(egui::RichText::new("Only show items that contain one or more of the following instances").size(11.5).color(current_pal().text_muted));
                         contains_editor(ui, &mut f);
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("Reset filters").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new("Reset filters").color(pal.text_on_accent)).fill(pal.accent)).clicked() {
                             f = super::api::Filters::default();
                             self.toolbox.ui.creator_text.clear();
                         }
@@ -1700,7 +1712,7 @@ impl Editor {
         let h = 26.0 * jobs.len() as f32;
         let r = Rect::from_min_max(Pos2::new(clip.min.x, clip.max.y - h), clip.max);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
-        child.painter().rect_filled(r, 0.0, theme::PANEL_DARK);
+        child.painter().rect_filled(r, 0.0, current_pal().bar);
         for (job, id, name, stage, t) in jobs {
             child.horizontal(|ui| {
                 ui.add_space(6.0);
@@ -1752,7 +1764,7 @@ impl Editor {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 for (label, yes, starter) in buttons {
-                    let b = if yes && !starter { egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(theme::ACCENT) } else { egui::Button::new(label) };
+                    let b = if yes && !starter { egui::Button::new(egui::RichText::new(label).color(current_pal().text_on_accent)).fill(current_pal().accent) } else { egui::Button::new(label) };
                     let resp = ui.add(b);
                     self.toolbox.ui.ask_buttons.push((label.to_string(), resp.rect));
                     if resp.clicked() {
@@ -1769,7 +1781,7 @@ impl Editor {
         let t = self.toolbox.thumbs.get(p.0, thumbs::SIZE);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tbdragghost")));
         let r = Rect::from_min_size(pos + Vec2::new(8.0, 8.0), Vec2::splat(56.0));
-        painter.rect_filled(r, 4.0, TILE.gamma_multiply(0.9));
+        painter.rect_filled(r, 4.0, current_pal().card.gamma_multiply(0.9));
         if let Thumb::Ready(t) = t {
             painter.image(t.id(), r.shrink(3.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(220));
         }
@@ -1805,9 +1817,9 @@ fn audio_header(ui: &mut egui::Ui, w: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
     let c = audio_cols(w);
     for (x, t) in [(c[0], "Name"), (c[1], "Creator"), (c[2], "Tags")] {
-        ui.painter().text(Pos2::new(r.min.x + x, r.center().y), Align2::LEFT_CENTER, t, FontId::proportional(12.0), theme::TEXT_DIM);
+        ui.painter().text(Pos2::new(r.min.x + x, r.center().y), Align2::LEFT_CENTER, t, FontId::proportional(12.0), current_pal().text_muted);
     }
-    ui.painter().text(Pos2::new(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, "Length", FontId::proportional(12.0), theme::TEXT_DIM);
+    ui.painter().text(Pos2::new(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, "Length", FontId::proportional(12.0), current_pal().text_muted);
 }
 
 fn capital(s: &str) -> String {
@@ -1860,16 +1872,16 @@ fn breadcrumb(ui: &mut egui::Ui, parts: &[&str], cmds: &mut Vec<Cmd>) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-        icon(ui.painter(), r, "chevron-left", if resp.hovered() { LINK } else { theme::TEXT });
+        icon(ui.painter(), r, "chevron-left", if resp.hovered() { current_pal().accent } else { current_pal().text });
         if resp.clicked() {
             cmds.push(Cmd::Back);
         }
         for (i, p) in parts.iter().enumerate() {
             if i > 0 {
-                ui.label(egui::RichText::new("/").color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new("/").color(current_pal().text_muted));
             }
             let last = i + 1 == parts.len();
-            let t = egui::RichText::new(*p).font(bold(13.0)).color(if last { theme::TEXT } else { theme::TEXT });
+            let t = egui::RichText::new(*p).font(bold(13.0)).color(if last { current_pal().text } else { current_pal().text });
             let resp = ui.add(egui::Label::new(t).sense(Sense::click()));
             if resp.clicked() && !last {
                 if i == 0 {
@@ -1886,11 +1898,11 @@ fn signed_out(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-        icon(ui.painter(), r, "lock", theme::TEXT_DIM);
-        ui.label(egui::RichText::new("Sign in to use the Toolbox").font(bold(14.0)).color(theme::TEXT));
-        ui.add(egui::Label::new(egui::RichText::new("Browse the Creator Store, your inventory and your creations after you sign in to Roblox.").size(12.5).color(theme::TEXT_DIM)).wrap());
+        icon(ui.painter(), r, "lock", current_pal().text_muted);
+        ui.label(egui::RichText::new("Sign in to use the Toolbox").font(bold(14.0)).color(current_pal().text));
+        ui.add(egui::Label::new(egui::RichText::new("Browse the Creator Store, your inventory and your creations after you sign in to Roblox.").size(12.5).color(current_pal().text_muted)).wrap());
         ui.add_space(8.0);
-        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(Color32::WHITE)).fill(theme::ACCENT)).clicked() {
+        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(Color32::WHITE)).fill(current_pal().accent)).clicked() {
             cmds.push(Cmd::SignIn);
         }
     });
@@ -1900,7 +1912,7 @@ fn error_state(ui: &mut egui::Ui, msg: &str, mut retry: impl FnMut()) {
     ui.add_space(8.0);
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-        icon(ui.painter(), r, if msg.contains("connection") { "wifi-off" } else { "alert-triangle" }, theme::WARN);
+        icon(ui.painter(), r, if msg.contains("connection") { "wifi-off" } else { "alert-triangle" }, current_pal().warning);
         ui.add(egui::Label::new(egui::RichText::new(msg).size(12.5)).wrap());
         if ui.button("Retry").clicked() {
             retry();

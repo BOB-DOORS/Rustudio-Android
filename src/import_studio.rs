@@ -1477,6 +1477,161 @@ impl Editor {
         self.error(format!("Unsupported animation format: {}", path.display()));
     }
 
+    /// Automatically imports all embedded animations from a 3D model file (`.glb`, `.gltf`, `.fbx`)
+    /// into `rig_ref/AnimSaves/` as named `KeyframeSequence` instances. Returns the number of clips imported.
+    pub(crate) fn import_embedded_animations_into(
+        &mut self,
+        rig_ref: Ref,
+        bytes: &[u8],
+        base_dir: Option<&std::path::Path>,
+        fmt: &str,
+        fallback_stem: &str,
+    ) -> usize {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Variant, Vector3};
+
+        let mut anim_saves_ref: Option<Ref> = None;
+        let mut get_anim_saves = |doc: &mut rustudio_core::doc::Document| -> Ref {
+            if let Some(r) = anim_saves_ref {
+                return r;
+            }
+            let r = if let Some(existing) = doc.find_child(rig_ref, "AnimSaves") {
+                existing
+            } else {
+                doc.insert(rig_ref, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+            };
+            anim_saves_ref = Some(r);
+            r
+        };
+
+        let mut created_kfs: Vec<Ref> = Vec::new();
+        if matches!(fmt, "glb" | "gltf") {
+            if let Ok(clips) = parse_gltf_animations(bytes, base_dir, None) {
+                for clip in clips {
+                    if clip.frames.is_empty() || clip.bones.is_empty() {
+                        continue;
+                    }
+                    let child_bones: Vec<(&str, Vec3)> = clip
+                        .bones
+                        .iter()
+                        .filter(|b| b.parent.is_some())
+                        .map(|b| (b.name.as_str(), b.rest_local_pos))
+                        .collect();
+                    let scale_ratio = compute_rig_scale_ratio(&self.game.doc, rig_ref, &child_bones);
+                    let clip_name = if clip.name.is_empty() {
+                        fallback_stem.to_string()
+                    } else {
+                        clip.name
+                    };
+                    let parent = get_anim_saves(&mut self.game.doc);
+                    let kfs = self.game.doc.insert(
+                        parent,
+                        InstanceBuilder::new("KeyframeSequence")
+                            .with_name(clip_name)
+                            .with_property("Loop", true)
+                            .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
+                    );
+                    for (fi, kf) in clip.frames.iter().enumerate() {
+                        let kf_ref = self.game.doc.insert(
+                            kfs,
+                            InstanceBuilder::new("Keyframe")
+                                .with_name(if fi + 1 == clip.frames.len() { "End" } else { "Keyframe" })
+                                .with_property("Time", kf.time),
+                        );
+                        let mut made_poses: Vec<Ref> = Vec::with_capacity(clip.bones.len());
+                        for (bi, bone) in clip.bones.iter().enumerate() {
+                            let parent_ref = bone
+                                .parent
+                                .and_then(|pi| made_poses.get(pi).copied())
+                                .unwrap_or(kf_ref);
+                            let mut cf = kf.poses.get(&bi).copied().unwrap_or_else(|| {
+                                CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())
+                            });
+                            if (scale_ratio - 1.0).abs() > 1e-4 {
+                                cf.position = Vector3::new(
+                                    cf.position.x * scale_ratio,
+                                    cf.position.y * scale_ratio,
+                                    cf.position.z * scale_ratio,
+                                );
+                            }
+                            let pose_ref = self.game.doc.insert(
+                                parent_ref,
+                                InstanceBuilder::new("Pose")
+                                    .with_name(bone.name.clone())
+                                    .with_property("CFrame", cf)
+                                    .with_property("Weight", 1.0f32),
+                            );
+                            made_poses.push(pose_ref);
+                        }
+                    }
+                    created_kfs.push(kfs);
+                }
+            }
+        } else if fmt == "fbx" {
+            if let Ok(sc) = rustudio_core::fbx_anim::read_skinned_bones(bytes) {
+                if !sc.times.is_empty() && !sc.bones.is_empty() {
+                    let child_bones: Vec<(&str, Vec3)> = sc
+                        .bones
+                        .iter()
+                        .filter(|b| b.parent.is_some())
+                        .map(|b| (b.name.as_str(), b.rest_local.pos.as_vec3()))
+                        .collect();
+                    let scale_ratio = compute_rig_scale_ratio(&self.game.doc, rig_ref, &child_bones);
+                    let clip_name = if sc.name.is_empty() {
+                        fallback_stem.to_string()
+                    } else {
+                        sc.name
+                    };
+                    let parent = get_anim_saves(&mut self.game.doc);
+                    let kfs = self.game.doc.insert(
+                        parent,
+                        InstanceBuilder::new("KeyframeSequence")
+                            .with_name(clip_name)
+                            .with_property("Loop", true)
+                            .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
+                    );
+                    for (fi, &time) in sc.times.iter().enumerate() {
+                        let kf_ref = self.game.doc.insert(
+                            kfs,
+                            InstanceBuilder::new("Keyframe")
+                                .with_name(if fi + 1 == sc.times.len() { "End" } else { "Keyframe" })
+                                .with_property("Time", time as f32),
+                        );
+                        let mut made_poses: Vec<Ref> = Vec::with_capacity(sc.bones.len());
+                        for bone in &sc.bones {
+                            let parent_ref = bone
+                                .parent
+                                .and_then(|pi| made_poses.get(pi).copied())
+                                .unwrap_or(kf_ref);
+                            let cf = bone.poses.get(fi).map_or_else(
+                                || CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()),
+                                |xf| {
+                                    let pos = xf.pos.as_vec3() * scale_ratio;
+                                    let rot = xf.rot.as_mat3();
+                                    let safe_pos = if pos.is_finite() { pos } else { Vec3::ZERO };
+                                    let safe_rot = if rot.is_finite() { rot } else { Mat3::IDENTITY };
+                                    rustudio_core::math::Xform { pos: safe_pos, rot: safe_rot }.to_cframe()
+                                },
+                            );
+                            let pose_ref = self.game.doc.insert(
+                                parent_ref,
+                                InstanceBuilder::new("Pose")
+                                    .with_name(bone.name.clone())
+                                    .with_property("CFrame", cf)
+                                    .with_property("Weight", 1.0f32),
+                            );
+                            made_poses.push(pose_ref);
+                        }
+                    }
+                    created_kfs.push(kfs);
+                }
+            }
+        }
+        if let Some(saves) = anim_saves_ref {
+            self.explorer.expanded.insert(saves);
+        }
+        created_kfs.len()
+    }
+
     /// Phase 2A: Imports a local image (PNG/JPG/WEBP/BMP/TGA) as an `ImageLabel`
     /// (if a GUI container is selected), a `Decal` on a selected `BasePart`, or
     /// a new sized `Part` + `Decal` in front of the camera.
@@ -2198,5 +2353,26 @@ mod tests {
             &[("Spine", Vec3::new(0.0, 1.0, 0.0)), ("Head", Vec3::new(0.0, 2.0, 0.0))],
         );
         assert!((ratio - 3.5714).abs() < 1e-3, "expected 3.5714, got {ratio}");
+    }
+
+    #[test]
+    fn granny_7_glb_imports_all_9_animations_if_present() {
+        let p = std::path::Path::new(
+            "/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if !p.exists() {
+            return;
+        }
+        let bytes = std::fs::read(p).expect("read granny_7.glb");
+        let clips = parse_gltf_animations(&bytes, p.parent(), None).expect("parse granny_7.glb anims");
+        let names: Vec<&str> = clips.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(clips.len(), 9, "expected all 9 animations from granny_7.glb, got {:?}", names);
+        for expected in ["idle", "Hit", "Walk", "arrowHit", "Look", "lookBed", "idle_1", "pepperHit", "freezeTrap"] {
+            assert!(names.contains(&expected), "missing clip {expected} in {:?}", names);
+        }
+        for clip in &clips {
+            assert!(!clip.frames.is_empty(), "clip {} has no frames", clip.name);
+            assert!(!clip.bones.is_empty(), "clip {} has no bones", clip.name);
+        }
     }
 }

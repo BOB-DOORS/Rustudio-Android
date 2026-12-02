@@ -8,13 +8,12 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use egui::{Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
 use crate::app::Editor;
 use rustudio_core::doc::{DocKind, Document};
 use crate::icons;
-use rustudio_engine::theme;
 
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 14.0;
@@ -303,26 +302,28 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
 
 /// Draws a compact rounded checkbox (filled with checkmark when checked, hollow when unchecked).
 fn paint_checkbox(painter: &egui::Painter, rect: Rect, checked: bool) {
+    let pal = crate::studio_ui::theme::current();
     if checked {
-        painter.rect_filled(rect, 2.5, theme::SELECT);
+        painter.rect_filled(rect, 3.0, pal.accent);
         let c = rect.center();
         let w = rect.width();
         let h = rect.height();
         let p0 = Pos2::new(c.x - w * 0.28, c.y + h * 0.02);
         let p1 = Pos2::new(c.x - w * 0.06, c.y + h * 0.25);
         let p2 = Pos2::new(c.x + w * 0.30, c.y - h * 0.24);
-        let stroke = Stroke::new(1.6, Color32::WHITE);
+        let stroke = Stroke::new(1.6, pal.text_on_accent);
         painter.line_segment([p0, p1], stroke);
         painter.line_segment([p1, p2], stroke);
     } else {
-        painter.rect_filled(rect, 2.5, theme::PANEL_DARK);
-        painter.rect_stroke(rect, 2.5, Stroke::new(1.2, theme::TEXT_DIM), egui::StrokeKind::Inside);
+        painter.rect_filled(rect, 3.0, pal.input_bg);
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.2, pal.border_strong), egui::StrokeKind::Inside);
     }
 }
 
 impl Editor {
     pub fn explorer_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("explorer_build");
+        let pal = crate::studio_ui::theme::current();
         // The keyboard belongs to the Explorer after a click in it.
         let panel = ui.max_rect();
         if let Some(p) = ui.input(|i| if i.pointer.any_pressed() { i.pointer.press_origin() } else { None }) {
@@ -338,7 +339,7 @@ impl Editor {
             use rustudio_engine::runtime::Side;
             let mut pick = showing;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("View").small().color(theme::TEXT_DIM));
+                ui.label(RichText::new("View").small().color(pal.text_muted));
                 let r = ui
                     .selectable_value(&mut pick, Side::Server, "Server")
                     .on_hover_text("The server's DataModel: Scripts, ServerStorage, physics");
@@ -355,7 +356,7 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = self.explorer.multi_select;
-                let text_col = if active { Color32::WHITE } else { theme::TEXT };
+                let text_col = if active { pal.text_on_accent } else { pal.text };
                 let label_galley = ui.painter().layout_no_wrap(
                     "Multi".to_string(),
                     egui::FontId::proportional(12.0),
@@ -371,19 +372,19 @@ impl Editor {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Toggle multi-select mode (tap rows to add/remove from selection)");
                 let btn_fill = if active {
-                    theme::ACCENT
+                    pal.accent
                 } else if btn_resp.hovered() {
-                    theme::ACTIVE_TAB
+                    pal.pill_hover
                 } else {
-                    theme::PANEL_ALT
+                    pal.pill_bg
                 };
                 let btn_stroke = if active {
-                    Stroke::new(1.0, theme::SELECT)
+                    Stroke::new(1.0, pal.accent)
                 } else {
-                    Stroke::new(1.0, theme::DIVIDER)
+                    Stroke::new(1.0, pal.border)
                 };
-                ui.painter().rect_filled(btn_rect, 3.0, btn_fill);
-                ui.painter().rect_stroke(btn_rect, 3.0, btn_stroke, egui::StrokeKind::Inside);
+                ui.painter().rect_filled(btn_rect, 4.0, btn_fill);
+                ui.painter().rect_stroke(btn_rect, 4.0, btn_stroke, egui::StrokeKind::Inside);
                 let cb_rect = Rect::from_center_size(
                     Pos2::new(btn_rect.min.x + pad_x + box_sz * 0.5, btn_rect.center().y),
                     Vec2::splat(box_sz),
@@ -413,7 +414,7 @@ impl Editor {
                     );
                     let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
                     let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
-                    let col = if x.hovered() { Color32::WHITE } else { theme::TEXT_DIM };
+                    let col = if x.hovered() { pal.text } else { pal.text_muted };
                     rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
                     self.ui_rects.insert("explorer.search_clear", x_rect);
                     if x.clicked() {
@@ -425,10 +426,10 @@ impl Editor {
         if self.explorer.multi_select {
             ui.add_space(2.0);
             egui::Frame::new()
-                .fill(theme::PANEL_DARK)
-                .stroke(Stroke::new(1.0, theme::SELECT_BG))
-                .corner_radius(3.0)
-                .inner_margin(egui::Margin::symmetric(6, 2))
+                .fill(pal.panel_alt)
+                .stroke(Stroke::new(1.0, pal.accent))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::symmetric(6, 3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let count = self.game.doc.selection.len();
@@ -436,13 +437,13 @@ impl Editor {
                             RichText::new(format!("{count} selected"))
                                 .small()
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let done = ui.add(
-                                egui::Button::new(RichText::new("Done").small().strong().color(Color32::WHITE))
-                                    .fill(theme::ACCENT)
-                                    .corner_radius(3.0),
+                                egui::Button::new(RichText::new("Done").small().strong().color(pal.text_on_accent))
+                                    .fill(pal.accent)
+                                    .corner_radius(4.0),
                             );
                             self.ui_rects.insert("explorer.multi_done", done.rect);
                             if done.clicked() {
@@ -453,10 +454,10 @@ impl Editor {
                                 egui::Button::new(
                                     RichText::new("Clear")
                                         .small()
-                                        .color(if count > 0 { theme::TEXT } else { theme::TEXT_DIM }),
+                                        .color(if count > 0 { pal.text } else { pal.text_dim }),
                                 )
-                                .fill(theme::PANEL_ALT)
-                                .corner_radius(3.0),
+                                .fill(pal.pill_bg)
+                                .corner_radius(4.0),
                             );
                             self.ui_rects.insert("explorer.multi_clear", clear.rect);
                             if clear.clicked() {
@@ -554,7 +555,7 @@ impl Editor {
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, row_w, &mut actions);
+                self.explorer_row(ui, r, depth, i, row_w, &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + ROW_H))));
                 self.hud.explorer_rows += 1;
             }
@@ -658,7 +659,8 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_w: f32, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, actions: &mut Vec<RowAction>) {
+        let pal = crate::studio_ui::theme::current();
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
         };
@@ -695,9 +697,11 @@ impl Editor {
             drop_at(pos.y)
         });
         if selected {
-            painter.rect_filled(rect, 0.0, theme::SELECT_BG);
+            painter.rect_filled(rect, 3.0, pal.explorer_selected);
         } else if resp.hovered() || drop.is_some() {
-            painter.rect_filled(rect, 0.0, theme::HOVER_BG);
+            painter.rect_filled(rect, 3.0, pal.hover);
+        } else if row_idx % 2 == 1 {
+            painter.rect_filled(rect, 0.0, pal.explorer_row_alt);
         }
         let left_pad = if cfg!(target_os = "android") { 8.0 } else { 4.0 };
         let cb_w = if self.explorer.multi_select { 18.0 } else { 0.0 };
@@ -711,12 +715,12 @@ impl Editor {
         let x0 = rect.min.x + left_pad + cb_w + depth as f32 * INDENT;
         match drop {
             Some(Drop::Into) => {
-                painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Inside);
+                painter.rect_stroke(rect.shrink(1.0), 3.0, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
             }
             Some(d) => {
                 let y = if d == Drop::Above { rect.min.y + 1.0 } else { rect.max.y - 1.0 };
-                painter.line_segment([Pos2::new(x0, y), Pos2::new(rect.max.x - 4.0, y)], Stroke::new(2.0, theme::ACCENT));
-                painter.circle_filled(Pos2::new(x0, y), 3.0, theme::ACCENT);
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(rect.max.x - 4.0, y)], Stroke::new(2.0, pal.accent));
+                painter.circle_filled(Pos2::new(x0, y), 3.0, pal.accent);
             }
             None => {}
         }
@@ -735,7 +739,7 @@ impl Editor {
         let tri_rect = Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0));
         if has_children {
             let glyph = if expanded { "caret-down-filled" } else { "caret-right-filled" };
-            rustudio_engine::ti::paint(&painter, tri_rect, glyph, theme::TEXT_DIM);
+            rustudio_engine::ti::paint(&painter, tri_rect, glyph, pal.text_muted);
         }
         let icon_rect = Rect::from_center_size(Pos2::new(x0 + 22.0, rect.center().y), Vec2::splat(16.0));
         if !icons::paint_part_icon(&painter, icon_rect, &class, shape) {
@@ -744,7 +748,7 @@ impl Editor {
         let text_pos = Pos2::new(x0 + 34.0, rect.center().y);
         // The "+" just right of the name while the row is hovered (Studio's quick insert).
         let label = if name.is_empty() { format!("({class})") } else { name.clone() };
-        let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::TEXT).size().x);
+        let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), pal.text).size().x);
         let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - 10.0);
         let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
         let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
@@ -755,9 +759,9 @@ impl Editor {
         let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
         if let Some(p) = &plus {
             if p.hovered() {
-                painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::ACTIVE_TAB);
+                painter.rect_filled(plus_rect.expand(1.0), 4.0, pal.pill_hover);
             }
-            rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { Color32::WHITE } else { theme::TEXT });
+            rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { pal.text } else { pal.text_muted });
             self.explorer.plus_rect = Some((r, plus_rect));
         }
 
@@ -787,8 +791,8 @@ impl Editor {
                 self.explorer.renaming = Some((r, text));
             }
         } else {
-            let color = if selected { Color32::WHITE } else { theme::TEXT };
-            let (label, col) = if name.is_empty() { (format!("({class})"), theme::TEXT_DIM) } else { (name.clone(), color) };
+            let color = if selected { pal.selection_text } else { pal.text };
+            let (label, col) = if name.is_empty() { (format!("({class})"), pal.text_dim) } else { (name.clone(), color) };
             painter.text(text_pos, egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
         }
 
@@ -829,7 +833,7 @@ impl Editor {
         }
         // A Toolbox card dropped on this row: inserted into it.
         if resp.dnd_hover_payload::<crate::toolbox::ui::ToolboxDrag>().is_some() {
-            painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, rustudio_engine::theme::SELECT), egui::StrokeKind::Inside);
+            painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
         }
         // (egui's dnd_release_payload takes whatever payload there is, of
         // any type: ask only for the kind being carried, or an Explorer drag

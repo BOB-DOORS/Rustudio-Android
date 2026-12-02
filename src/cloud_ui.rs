@@ -19,7 +19,7 @@ use rustudio_account::{
 
 use crate::app::{Editor, Level, PendingAction};
 use rustudio_core::doc::{DocKind, Document};
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 type Listing = Option<Result<Vec<Experience>, String>>;
 
@@ -1509,7 +1509,7 @@ impl Editor {
         let Some(live)=self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)) else {return;};
         let Some(id)=live.model.server_id(reference) else {return;};
         let Some(draft)=live.drafts.get(id).cloned() else {
-            ui.label(egui::RichText::new("Live script edits are kept as private drafts until you commit them").small().color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("Live script edits are kept as private drafts until you commit them").small().color(theme::current().text_muted));
             return;
         };
         let conflict=live.drafts.conflict(id);
@@ -2845,24 +2845,16 @@ impl Editor {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+                let pal = theme::current();
                 if let Some((ok, msg)) = &self.cloud.collab_manage.feedback {
-                    let (fill, stroke, col) = if *ok {
-                        (
-                            egui::Color32::from_rgb(24, 46, 34),
-                            egui::Color32::from_rgb(60, 145, 92),
-                            egui::Color32::from_rgb(115, 230, 155),
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(52, 26, 28),
-                            egui::Color32::from_rgb(165, 68, 72),
-                            egui::Color32::from_rgb(245, 135, 135),
-                        )
-                    };
+                    let accent_col = if *ok { pal.success } else { pal.danger };
+                    let fill = accent_col.gamma_multiply(if pal.is_light { 0.14 } else { 0.22 });
+                    let stroke = accent_col.gamma_multiply(0.55);
+                    let col = if pal.is_light { pal.text } else { accent_col };
                     egui::Frame::new()
                         .fill(fill)
                         .stroke(egui::Stroke::new(1.0, stroke))
-                        .corner_radius(6.0)
+                        .corner_radius(8.0)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -2876,8 +2868,8 @@ impl Editor {
                     .show(ui, |ui| {
                         let Some(u) = universe else {
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(31, 35, 44))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 60, 74)))
+                                .fill(pal.card)
+                                .stroke(egui::Stroke::new(1.0, pal.border))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::same(14))
                                 .show(ui, |ui| {
@@ -2900,9 +2892,10 @@ impl Editor {
                                             egui::Button::new(
                                                 egui::RichText::new("Publish to Roblox…")
                                                     .strong()
-                                                    .color(egui::Color32::WHITE),
+                                                    .color(pal.text_on_accent),
                                             )
-                                            .fill(egui::Color32::from_rgb(38, 108, 224)),
+                                            .fill(pal.accent)
+                                            .corner_radius(6.0),
                                         )
                                         .clicked()
                                     {
@@ -2917,33 +2910,24 @@ impl Editor {
                                 egui::RichText::new(
                                     "Sign in to your Roblox account first to manage Team Create and invite collaborators.",
                                 )
-                                .color(egui::Color32::from_rgb(235, 175, 70)),
+                                .color(pal.warning),
                             );
                             ui.add_space(6.0);
                         }
 
                         // ── Section 1: Team Create Status Card ──
                         egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(31, 35, 44))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 60, 74)))
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     let (dot_col, status_txt) = match tc_enabled {
-                                        Some(true) => (
-                                            egui::Color32::from_rgb(72, 215, 128),
-                                            "Team Create ON",
-                                        ),
-                                        Some(false) => (
-                                            egui::Color32::from_rgb(140, 146, 160),
-                                            "Team Create OFF",
-                                        ),
-                                        None => (
-                                            egui::Color32::from_rgb(190, 175, 100),
-                                            "Checking…",
-                                        ),
+                                        Some(true) => (pal.success, "Team Create ON"),
+                                        Some(false) => (pal.text_dim, "Team Create OFF"),
+                                        None => (pal.warning, "Checking…"),
                                     };
                                     ui.label(egui::RichText::new("●").color(dot_col));
                                     ui.label(egui::RichText::new(status_txt).strong());
@@ -2953,7 +2937,7 @@ impl Editor {
                                             egui::RichText::new("• Live Session")
                                                 .small()
                                                 .strong()
-                                                .color(egui::Color32::from_rgb(90, 215, 140)),
+                                                .color(pal.success),
                                         );
                                     }
 
@@ -2980,9 +2964,10 @@ impl Editor {
                                                     egui::Button::new(
                                                         egui::RichText::new("Join Live Session")
                                                             .strong()
-                                                            .color(egui::Color32::WHITE),
+                                                            .color(pal.text_on_accent),
                                                     )
-                                                    .fill(egui::Color32::from_rgb(38, 108, 224)),
+                                                    .fill(pal.accent)
+                                                    .corner_radius(6.0),
                                                 )
                                                 .clicked()
                                             {
@@ -2997,8 +2982,8 @@ impl Editor {
 
                         // ── Section 2: Add Collaborator with Live Player Detection ──
                         egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(28, 31, 39))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 53, 66)))
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -3053,9 +3038,10 @@ impl Editor {
                                             egui::Button::new(
                                                 egui::RichText::new("Invite")
                                                     .strong()
-                                                    .color(egui::Color32::WHITE),
+                                                    .color(pal.text_on_accent),
                                             )
-                                            .fill(egui::Color32::from_rgb(38, 108, 224)),
+                                            .fill(pal.accent)
+                                            .corner_radius(6.0),
                                         )
                                         .clicked();
                                     if (clicked || enter)
@@ -3098,12 +3084,9 @@ impl Editor {
                                     if !suggestions.is_empty() {
                                         ui.add_space(6.0);
                                         egui::Frame::new()
-                                            .fill(egui::Color32::from_rgb(22, 25, 32))
-                                            .stroke(egui::Stroke::new(
-                                                1.0,
-                                                egui::Color32::from_rgb(56, 62, 78),
-                                            ))
-                                            .corner_radius(6.0)
+                                            .fill(pal.panel_alt)
+                                            .stroke(egui::Stroke::new(1.0, pal.border))
+                                            .corner_radius(8.0)
                                             .inner_margin(egui::Margin::symmetric(8, 5))
                                             .show(ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
@@ -3137,11 +3120,10 @@ impl Editor {
                                                                         egui::RichText::new("Edit")
                                                                             .size(11.0)
                                                                             .strong()
-                                                                            .color(egui::Color32::WHITE),
+                                                                            .color(pal.text_on_accent),
                                                                     )
-                                                                    .fill(egui::Color32::from_rgb(
-                                                                        38, 108, 224,
-                                                                    )),
+                                                                    .fill(pal.accent)
+                                                                    .corner_radius(6.0),
                                                                 )
                                                                 .clicked()
                                                             {
@@ -3179,9 +3161,7 @@ impl Editor {
                                                                             egui::RichText::new("Friend")
                                                                                 .size(10.0)
                                                                                 .strong()
-                                                                                .color(egui::Color32::from_rgb(
-                                                                                    84, 215, 138,
-                                                                                )),
+                                                                                .color(pal.success),
                                                                         );
                                                                     }
                                                                 },
@@ -3208,8 +3188,8 @@ impl Editor {
 
                         // ── Section 3: Collaborators List ──
                         egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(28, 31, 39))
-                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 53, 66)))
+                            .fill(pal.card)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
                             .corner_radius(8.0)
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -3272,9 +3252,9 @@ impl Editor {
                                                         |ui| {
                                                             ui.add(egui::Label::new(&c.name).truncate());
                                                             let badge_col = if c.action.eq_ignore_ascii_case("Edit") {
-                                                                egui::Color32::from_rgb(110, 175, 255)
+                                                                pal.accent_secondary
                                                             } else {
-                                                                egui::Color32::from_rgb(100, 215, 190)
+                                                                pal.success
                                                             };
                                                             ui.label(
                                                                 egui::RichText::new(format!("[{}]", c.action))
@@ -3294,8 +3274,8 @@ impl Editor {
                         if is_live {
                             ui.add_space(8.0);
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(28, 31, 39))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 53, 66)))
+                                .fill(pal.card)
+                                .stroke(egui::Stroke::new(1.0, pal.border))
                                 .corner_radius(8.0)
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
@@ -3501,7 +3481,7 @@ impl Editor {
                         ui.label(
                             RichText::new("Team Create is on for this experience. Reopen the live session to merge current changes.")
                                 .small()
-                                .color(theme::WARN),
+                                .color(theme::current().warning),
                         );
                     }
                 });
@@ -3647,7 +3627,7 @@ impl Editor {
                     ui.label(
                         RichText::new(format!("Place {} · Universe {}", banner.place_id, banner.universe_id))
                             .small()
-                            .color(theme::TEXT_DIM),
+                            .color(theme::current().text_muted),
                     );
                 });
             ui.add_space(8.0);
@@ -3696,7 +3676,7 @@ impl Editor {
                 .max_height(max_h)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Avatar Type Sync Warning").strong().color(theme::WARN));
+                    ui.label(RichText::new("Avatar Type Sync Warning").strong().color(theme::current().warning));
                     ui.add_space(4.0);
                     ui.label(&warning);
                     ui.add_space(6.0);
@@ -3705,7 +3685,7 @@ impl Editor {
                             "Your place changes were published, but the experience's live R6/R15 avatar setting on Roblox may still reflect the previous value.",
                         )
                         .small()
-                        .color(theme::TEXT_DIM),
+                        .color(theme::current().text_muted),
                     );
                 });
             ui.add_space(8.0);
@@ -3766,7 +3746,7 @@ impl Editor {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 action = Some(2);
             }
-            let title_color = if has_error { theme::ERROR } else { theme::WARN };
+            let title_color = if has_error { theme::current().danger } else { theme::current().warning };
             ui.label(
                 RichText::new(if has_error {
                     "Team Create Sync Failure"
@@ -3787,7 +3767,7 @@ impl Editor {
                     if total_occurrences == 1 { "" } else { "s" },
                 ))
                 .small()
-                .color(theme::TEXT_DIM),
+                .color(theme::current().text_muted),
             );
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
@@ -3797,17 +3777,17 @@ impl Editor {
                 .show(ui, |ui| {
                     for issue in &dialog.issues {
                         egui::Frame::new()
-                            .fill(theme::PANEL_DARK)
-                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .fill(theme::current().chrome)
+                            .stroke(egui::Stroke::new(1.0, theme::current().divider))
                             .corner_radius(egui::CornerRadius::same(4))
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
                                 ui.set_width((max_w - 24.0).max(200.0));
                                 ui.horizontal_wrapped(|ui| {
                                     let kind_color = if issue.kind.is_error() {
-                                        theme::ERROR
+                                        theme::current().danger
                                     } else {
-                                        theme::WARN
+                                        theme::current().warning
                                     };
                                     ui.label(
                                         RichText::new(format!("[{}]", issue.kind.label()))
@@ -3823,21 +3803,21 @@ impl Editor {
                                         None => issue.path.clone(),
                                     };
                                     if !target.is_empty() {
-                                        ui.label(RichText::new(target).strong().color(theme::TEXT));
+                                        ui.label(RichText::new(target).strong().color(theme::current().text));
                                     }
                                     if issue.count > 1 {
                                         ui.label(
                                             RichText::new(format!("×{}", issue.count))
                                                 .small()
                                                 .strong()
-                                                .color(theme::WARN),
+                                                .color(theme::current().warning),
                                         );
                                     }
                                 });
                                 ui.label(
                                     RichText::new(&issue.reason)
                                         .small()
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::current().text_muted),
                                 );
                             });
                         ui.add_space(4.0);
@@ -4089,22 +4069,23 @@ impl Editor {
         let win_w = (screen.width() - 32.0).clamp(320.0, 640.0);
         let win_h = (screen.height() - 28.0).clamp(240.0, 420.0);
 
+        let pal = theme::current();
         ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
             egui::Id::new("exp_settings_scrim"),
         ))
-        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(120));
+        .rect_filled(screen, 0.0, pal.overlay_scrim);
 
         let frame = egui::Frame::new()
-            .fill(theme::PANEL)
-            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-            .corner_radius(6.0)
+            .fill(pal.popup_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(10.0)
             .inner_margin(egui::Margin::same(8))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 8],
                 blur: 24,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(140),
+                color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
             });
 
         egui::Window::new("Experience Settings")
@@ -4129,8 +4110,8 @@ impl Editor {
                     |ui| {
                         // Left sidebar (Roblox Studio Game Settings style)
                         egui::Frame::new()
-                            .fill(theme::PANEL_DARK)
-                            .corner_radius(4.0)
+                            .fill(pal.chrome)
+                            .corner_radius(6.0)
                             .inner_margin(egui::Margin::symmetric(0, 4))
                             .show(ui, |ui| {
                                 ui.set_width(sidebar_w);
@@ -4144,23 +4125,23 @@ impl Editor {
                                             egui::Sense::click(),
                                         );
                                         if selected {
-                                            ui.painter().rect_filled(row_rect, 2.0, theme::ACTIVE_TAB);
+                                            ui.painter().rect_filled(row_rect, 4.0, pal.tab_active);
                                             let accent = egui::Rect::from_min_size(
                                                 row_rect.min,
                                                 egui::vec2(3.0, row_rect.height()),
                                             );
                                             ui.painter().rect_filled(
                                                 accent,
-                                                1.0,
-                                                egui::Color32::from_rgb(0, 122, 255),
+                                                1.5,
+                                                pal.accent,
                                             );
                                         } else if resp.hovered() {
-                                            ui.painter().rect_filled(row_rect, 2.0, theme::HOVER_BG);
+                                            ui.painter().rect_filled(row_rect, 4.0, pal.hover);
                                         }
                                         let text_color = if selected {
-                                            egui::Color32::WHITE
+                                            pal.text
                                         } else {
-                                            theme::TEXT
+                                            pal.text_muted
                                         };
                                         ui.painter().text(
                                             egui::pos2(row_rect.min.x + 14.0, row_rect.center().y),
@@ -4242,7 +4223,7 @@ impl Editor {
                                                     .spacing([14.0, 4.0])
                                                     .show(ui, |ui| {
                                                         let mut row = |k: &str, v: String| {
-                                                            ui.label(RichText::new(k).color(theme::TEXT_DIM));
+                                                            ui.label(RichText::new(k).color(theme::current().text_muted));
                                                             ui.label(v);
                                                             ui.end_row();
                                                         };
@@ -4310,11 +4291,11 @@ impl Editor {
                                                                 yn(st.can_cloud_edit)
                                                             ))
                                                             .small()
-                                                            .color(theme::TEXT_DIM),
+                                                            .color(theme::current().text_muted),
                                                         );
                                                     }
                                                     None => {
-                                                        ui.label(RichText::new("Not checked yet.").color(theme::TEXT_DIM));
+                                                        ui.label(RichText::new("Not checked yet.").color(theme::current().text_muted));
                                                     }
                                                 }
                                                 ui.add_space(4.0);
@@ -4331,7 +4312,7 @@ impl Editor {
                                                 ui.add_space(4.0);
                                                 ui.label(
                                                     RichText::new("Open one with File > Open from Roblox to edit its Roblox Basic Info here. Local Security, Avatar and World tabs still work.")
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(theme::current().text_muted),
                                                 );
                                             }
                                         }
@@ -4348,12 +4329,12 @@ impl Editor {
                                                 ui.label(
                                                     RichText::new("Controls studioAccessToApisAllowed on Roblox for DataStore and API access in Studio.")
                                                         .small()
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(theme::current().text_muted),
                                                 );
                                             } else {
                                                 ui.label(
                                                     RichText::new("Studio Access to API Services requires a place opened from or published to Roblox.")
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(theme::current().text_muted),
                                                 );
                                             }
                                             ui.add_space(8.0);
@@ -4376,7 +4357,7 @@ impl Editor {
                                             ui.label(
                                                 RichText::new("Saved with this place on HttpService.HttpEnabled (undoable).")
                                                     .small()
-                                                    .color(theme::TEXT_DIM),
+                                                    .color(theme::current().text_muted),
                                             );
                                         }
                                         SettingsTab::Avatar => {
@@ -4385,7 +4366,7 @@ impl Editor {
                                             ui.label(
                                                 RichText::new("Updates StarterPlayer.GameSettingsAvatar locally and syncs universeAvatarType on Roblox.")
                                                     .small()
-                                                    .color(theme::TEXT_DIM),
+                                                    .color(theme::current().text_muted),
                                             );
                                             ui.add_space(8.0);
                                             ui.add_enabled_ui(sp_ref.is_some() && !is_playing && !busy_cfg, |ui| {
@@ -4403,7 +4384,7 @@ impl Editor {
                                             });
                                             if sp_ref.is_none() {
                                                 ui.add_space(4.0);
-                                                ui.label(RichText::new("This place has no StarterPlayer.").color(theme::WARN));
+                                                ui.label(RichText::new("This place has no StarterPlayer.").color(theme::current().warning));
                                             }
                                             if origin.is_some() {
                                                 if let Some(cloud_av) = self.cloud.exp_settings.cloud_avatar_type {
@@ -4414,7 +4395,7 @@ impl Editor {
                                                             avatar_type_label(cloud_av)
                                                         ))
                                                         .small()
-                                                        .color(theme::TEXT_DIM),
+                                                        .color(theme::current().text_muted),
                                                     );
                                                 }
                                             }
@@ -4425,7 +4406,7 @@ impl Editor {
                                             ui.label(
                                                 RichText::new("Saved directly to Workspace and StarterPlayer with undo support.")
                                                     .small()
-                                                    .color(theme::TEXT_DIM),
+                                                    .color(theme::current().text_muted),
                                             );
                                             ui.add_space(8.0);
                                             ui.add_enabled_ui(!is_playing, |ui| {
@@ -4544,7 +4525,7 @@ impl Editor {
                                                 ui.label(
                                                     RichText::new("Some services (Workspace or StarterPlayer) are missing from this place.")
                                                         .small()
-                                                        .color(theme::WARN),
+                                                        .color(theme::current().warning),
                                                 );
                                             }
                                         }
@@ -4575,10 +4556,10 @@ impl Editor {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             if let Some(err) = &self.cloud.exp_settings.error {
-                                ui.add(egui::Label::new(RichText::new(err).small().color(theme::WARN)).truncate())
+                                ui.add(egui::Label::new(RichText::new(err).small().color(theme::current().warning)).truncate())
                                     .on_hover_text(err);
                             } else if let Some(msg) = &self.cloud.exp_settings.status_msg {
-                                ui.add(egui::Label::new(RichText::new(msg).small().color(theme::TEXT_DIM)).truncate())
+                                ui.add(egui::Label::new(RichText::new(msg).small().color(theme::current().text_muted)).truncate())
                                     .on_hover_text(msg);
                             }
                         },
@@ -4603,9 +4584,10 @@ impl Editor {
                             SettingsTab::World => !is_playing,
                         };
                         let save_btn = egui::Button::new(
-                            RichText::new("Save").strong().color(egui::Color32::WHITE),
+                            RichText::new("Save").strong().color(pal.text_on_accent),
                         )
-                        .fill(egui::Color32::from_rgb(0, 110, 230))
+                        .fill(pal.accent)
+                        .corner_radius(6.0)
                         .min_size(egui::vec2(76.0, 28.0));
                         if ui.add_enabled(can_save, save_btn).clicked() {
                             match self.cloud.exp_settings.tab {
@@ -4881,7 +4863,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{}: only places cached on this computer open.", self.game.account.status_short()))
-                        .color(theme::WARN),
+                        .color(theme::current().warning),
                 );
                 if ui.small_button("Roblox account…").clicked() {
                     todo.push(PickerDo::Account);
@@ -4906,10 +4888,10 @@ impl Editor {
                 ),
                 PickerTab::Groups => match c.groups.clone() {
                     None => {
-                        ui.label(RichText::new("Press Refresh to list your groups.").color(theme::TEXT_DIM));
+                        ui.label(RichText::new("Press Refresh to list your groups.").color(theme::current().text_muted));
                     }
                     Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(theme::WARN));
+                        ui.label(RichText::new(e).color(theme::current().warning));
                     }
                     Some(Ok(groups)) if groups.is_empty() => {
                         let msg = if c.busy() {
@@ -4917,7 +4899,7 @@ impl Editor {
                         } else {
                             "This account isn't in any group."
                         };
-                        ui.label(RichText::new(msg).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(msg).color(theme::current().text_muted));
                     }
                     Some(Ok(groups)) => {
                         let sel = c.group_sel.and_then(|g| groups.iter().find(|x| x.id == g)).cloned();
@@ -4946,7 +4928,7 @@ impl Editor {
                                         "Your role in {} is {}: it can't edit the group's experiences. A group owner can give the role the 'Edit group experiences' permission.",
                                         g.name, g.role
                                     ))
-                                    .color(theme::WARN),
+                                    .color(theme::current().warning),
                                 );
                             }
                             if c.lists.contains_key(&src) {
@@ -4966,7 +4948,7 @@ impl Editor {
                 let cached = c.cache.cached_versions(p);
                 if !cached.is_empty() {
                     let list: Vec<String> = cached.iter().map(|v| v.to_string()).collect();
-                    ui.label(RichText::new(format!("(cached here: {})", list.join(", "))).small().color(theme::TEXT_DIM));
+                    ui.label(RichText::new(format!("(cached here: {})", list.join(", "))).small().color(theme::current().text_muted));
                 }
             });
             match c.versions.get(&p) {
@@ -4999,7 +4981,7 @@ impl Editor {
                     });
                 }
                 Some(Err(e)) => {
-                    ui.label(RichText::new(e).small().color(theme::TEXT_DIM));
+                    ui.label(RichText::new(e).small().color(theme::current().text_muted));
                 }
                 None => {}
             }
@@ -5033,7 +5015,7 @@ impl Editor {
             }
         });
         if let Some(e) = c.url_error.as_ref().or(c.open_error.as_ref()) {
-            ui.label(RichText::new(e).color(theme::WARN));
+            ui.label(RichText::new(e).color(theme::current().warning));
         }
     }
 }
@@ -5061,7 +5043,7 @@ fn icon(ui: &mut egui::Ui, c: &CloudUi, universe: u64) {
         }
         None => {
             let (r, _) = ui.allocate_exact_size(egui::vec2(ICON, ICON), egui::Sense::hover());
-            ui.painter().rect_filled(r, 2.0, theme::PANEL_ALT);
+            ui.painter().rect_filled(r, 2.0, theme::current().panel_alt);
         }
     }
 }
@@ -5075,18 +5057,18 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
     let more = paged.is_some_and(|p| p.more);
     let exps = match paged.and_then(|p| p.list.as_ref()) {
         None => {
-            ui.label(RichText::new("Press Refresh to list them.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("Press Refresh to list them.").color(theme::current().text_muted));
             return;
         }
         Some(Err(e)) => {
-            ui.label(RichText::new(e).color(theme::WARN));
+            ui.label(RichText::new(e).color(theme::current().warning));
             return;
         }
         Some(Ok(v)) => v,
     };
     if exps.is_empty() {
         let msg = if c.busy() { "Loading…" } else { empty };
-        ui.label(RichText::new(msg).color(theme::TEXT_DIM));
+        ui.label(RichText::new(msg).color(theme::current().text_muted));
         return;
     }
     let h_id = ui.id().with("exp_row_h");
@@ -5119,7 +5101,7 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
                         if e.team_create == Some(true) { "  ·  Team Create" } else { "" }
                     ))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(theme::current().text_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5137,7 +5119,7 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
         if c.expanded.contains(&e.id) {
             ui.indent(("places", e.id), |ui| match c.places.get(&e.id) {
                 Some(Ok(ps)) if ps.is_empty() => {
-                    ui.label(RichText::new("Loading places…").small().color(theme::TEXT_DIM));
+                    ui.label(RichText::new("Loading places…").small().color(theme::current().text_muted));
                 }
                 Some(Ok(ps)) => {
                     for p in ps {
@@ -5158,7 +5140,7 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
                     }
                 }
                 Some(Err(err)) => {
-                    ui.label(RichText::new(err).small().color(theme::WARN));
+                    ui.label(RichText::new(err).small().color(theme::current().warning));
                 }
                 None => {}
             });
@@ -5173,7 +5155,7 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
 
     if more {
         let probe = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), row_h));
-        ui.label(RichText::new("Loading more…").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Loading more…").small().color(theme::current().text_muted));
         if ui.is_rect_visible(probe) {
             todo.push(PickerDo::More(src));
         }
@@ -5191,7 +5173,7 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
     if recent.is_empty() {
         ui.label(
             RichText::new("No places opened from Roblox yet. Open one from another tab, or by ID or URL below.")
-                .color(theme::TEXT_DIM),
+                .color(theme::current().text_muted),
         );
         return;
     }
@@ -5222,7 +5204,7 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
                         }
                     ))
                     .small()
-                    .color(theme::TEXT_DIM),
+                    .color(theme::current().text_muted),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

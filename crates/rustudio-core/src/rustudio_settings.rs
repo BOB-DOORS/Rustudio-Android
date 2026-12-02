@@ -1802,6 +1802,32 @@ pub fn set_path(key: &str, v: &str) {
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
 }
 
+/// Active UI theme ID (`"dark"`, `"light"`, `"christmas"`, or an imported XML theme ID).
+pub fn active_theme() -> String {
+    if let Some(v) = env("RUSTUDIO_THEME") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Some(v) = saved("active_theme").and_then(|v| v.as_str().map(str::trim).map(str::to_string)) {
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    "dark".to_string()
+}
+
+/// Persists the active UI theme ID (default `"dark"` removes the key from JSON).
+pub fn set_active_theme(id: &str) {
+    let t = id.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("dark") {
+        set("active_theme", None);
+    } else {
+        set("active_theme", Some(Value::String(t.to_string())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2216,5 +2242,23 @@ mod tests {
         assert_eq!(file_for(true, true, None), None);
         assert_eq!(file_for(false, true, Some("/x.json".into())), None);
         assert_eq!(file_for(false, false, Some("/x.json".into())), Some(PathBuf::from("/x.json")));
+    }
+
+    #[test]
+    fn active_theme_persists_and_defaults_to_dark() {
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
+
+        set_active_theme("light");
+        assert_eq!(active_theme(), "light");
+        assert_eq!(saved("active_theme"), Some(json!("light")));
+
+        set_active_theme("christmas");
+        assert_eq!(active_theme(), "christmas");
+
+        set_active_theme("dark");
+        assert_eq!(active_theme(), "dark");
+        assert_eq!(saved("active_theme"), None);
     }
 }

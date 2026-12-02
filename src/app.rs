@@ -464,6 +464,8 @@ pub struct RustudioApp {
     discord_rpc: crate::discord_rpc::DiscordRpc,
     discord_prompt_open: bool,
     prev_discord_rpc_enabled: bool,
+    /// Last applied theme generation from `theme::generation()` for live switching.
+    last_theme_gen: u64,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
     /// CPU governor is told (src/android/perf_hint.rs).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -548,7 +550,8 @@ impl RustudioApp {
     ) -> Self {
         crate::studio_hooks::install();
         rustudio_engine::ti::install(egui_ctx);
-        theme::apply(egui_ctx);
+        theme::init_from_settings();
+        theme::apply_to_egui(egui_ctx);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -841,6 +844,7 @@ impl RustudioApp {
                         .discord_refresh_token
                         .is_empty()),
             prev_discord_rpc_enabled: rustudio_core::rustudio_settings::discord_rpc_enabled(),
+            last_theme_gen: theme::generation(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
         }
@@ -1332,6 +1336,35 @@ impl Editor {
                     }
                 }
             }
+            Purpose::ImportXmlTheme => match theme::import_xml_theme_from_path(&path) {
+                Ok(imported) => {
+                    theme::set_active(&imported.id);
+                    if let Some(ctx) = &self.dialogs.ctx {
+                        theme::apply_to_egui(ctx);
+                        ctx.request_repaint();
+                    }
+                    let msg = format!("Imported and applied theme \"{}\"", imported.name);
+                    crate::studio_settings::set_theme_status(&msg, false);
+                    self.info(msg);
+                }
+                Err(e) => {
+                    let msg = format!("Failed to import XML theme: {e}");
+                    crate::studio_settings::set_theme_status(&msg, true);
+                    self.error(msg);
+                }
+            },
+            Purpose::ExportXmlThemeDocs => match theme::export_xml_documentation_to_path(&path) {
+                Ok(()) => {
+                    let msg = format!("Exported XML theme guide to {}", path.display());
+                    crate::studio_settings::set_theme_status(&msg, false);
+                    self.info(msg);
+                }
+                Err(e) => {
+                    let msg = format!("Failed to export XML theme guide: {e}");
+                    crate::studio_settings::set_theme_status(&msg, true);
+                    self.error(msg);
+                }
+            },
         }
     }
 
@@ -2028,7 +2061,7 @@ impl Editor {
                     }
                     let offset = placement_offset(min_all, max_all);
                     rustudio_core::assets::bump_mesh_generation();
-                    let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem));
+                    let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem.clone()));
                     let mut has_mesh_in_subtree = vec![false; nodes.len()];
                     let mut has_bone_in_subtree = vec![false; nodes.len()];
                     for i in (0..nodes.len()).rev() {
@@ -2218,18 +2251,30 @@ impl Editor {
                         };
                         made.push(r);
                     }
+                    let mut imported_anims = 0usize;
                     if any_skinned {
                         let ac = self.game.doc.insert(
                             root_model,
                             InstanceBuilder::new("AnimationController").with_name("AnimationController"),
                         );
                         let _ = self.game.doc.insert(ac, InstanceBuilder::new("Animator").with_name("Animator"));
+                        imported_anims = self.import_embedded_animations_into(
+                            root_model,
+                            &bytes,
+                            path.parent(),
+                            "fbx",
+                            &stem,
+                        );
                     }
                     self.explorer.expanded.insert(parent);
                     self.explorer.expanded.insert(root_model);
                     self.select(vec![root_model]);
                     let kind_label = if any_skinned { "FBX rig" } else { "FBX" };
-                    self.info(format!("Imported {kind_label} ({mesh_count} mesh(es)) from {}", path.display()));
+                    if imported_anims > 0 {
+                        self.info(format!("Imported {kind_label} ({mesh_count} mesh(es), {imported_anims} animation(s)) from {}", path.display()));
+                    } else {
+                        self.info(format!("Imported {kind_label} ({mesh_count} mesh(es)) from {}", path.display()));
+                    }
                 }
                 Err(e) => self.error(format!("Could not import FBX {}: {e}", path.display())),
             },
@@ -2259,7 +2304,7 @@ impl Editor {
                     }
                     let offset = placement_offset(min_all, max_all);
                     let container = if meshes.len() > 1 || any_skinned {
-                        Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem)))
+                        Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(&stem)))
                     } else {
                         None
                     };
@@ -2482,6 +2527,7 @@ impl Editor {
                         }
                         inserted.push(part_ref);
                     }
+                    let mut imported_anims = 0usize;
                     if any_skinned {
                         if let Some(c) = container {
                             let ac = self.game.doc.insert(
@@ -2489,6 +2535,13 @@ impl Editor {
                                 InstanceBuilder::new("AnimationController").with_name("AnimationController"),
                             );
                             let _ = self.game.doc.insert(ac, InstanceBuilder::new("Animator").with_name("Animator"));
+                            imported_anims = self.import_embedded_animations_into(
+                                c,
+                                &bytes,
+                                path.parent(),
+                                fmt,
+                                &stem,
+                            );
                         }
                     }
                     rustudio_core::assets::bump_mesh_generation();
@@ -2500,7 +2553,11 @@ impl Editor {
                         self.select(inserted);
                     }
                     let kind_label = if any_skinned { "glTF rig" } else { "glTF" };
-                    self.info(format!("Imported {} {kind_label} mesh(es) from {}", meshes.len(), path.display()));
+                    if imported_anims > 0 {
+                        self.info(format!("Imported {} {kind_label} mesh(es) and {imported_anims} animation(s) from {}", meshes.len(), path.display()));
+                    } else {
+                        self.info(format!("Imported {} {kind_label} mesh(es) from {}", meshes.len(), path.display()));
+                    }
                 }
                 Err(e) => self.error(format!("Could not import glTF {}: {e}", path.display())),
             },
@@ -2555,8 +2612,8 @@ impl Editor {
             .fixed_size(egui::vec2(win_w, win_h))
             .frame(
                 egui::Frame::window(&ctx.global_style())
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                    .fill(theme::current().chrome)
+                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(12)),
             )
@@ -2568,15 +2625,15 @@ impl Editor {
                     .max_height(scroll_h)
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .fill(theme::BG)
-                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .fill(theme::current().canvas)
+                            .stroke(egui::Stroke::new(1.0, theme::current().divider))
                             .corner_radius(5.0)
                             .inner_margin(egui::Margin::same(8))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new("Folder:").strong());
-                                    ui.label(RichText::new(dir.display().to_string()).color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(dir.display().to_string()).color(theme::current().text_dim));
                                     if ui
                                         .add(egui::Button::new("Copy Path").min_size(egui::vec2(68.0, 24.0)))
                                         .clicked()
@@ -2601,11 +2658,11 @@ impl Editor {
                             .collect();
                         entries.sort_by(|a, b| a.0.cmp(&b.0));
                         if entries.is_empty() {
-                            ui.label(RichText::new("No config files created yet.").color(theme::TEXT_DIM));
+                            ui.label(RichText::new("No config files created yet.").color(theme::current().text_dim));
                         } else {
                             egui::Frame::new()
-                                .fill(theme::BG)
-                                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                .fill(theme::current().canvas)
+                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                 .corner_radius(5.0)
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -2626,7 +2683,7 @@ impl Editor {
                                                     format!("{:.1} KB", len as f64 / 1024.0)
                                                 } else {
                                                     format!("{len} B")
-                                                }).color(theme::TEXT_DIM));
+                                                }).color(theme::current().text_dim));
                                                 ui.end_row();
                                             }
                                         });
@@ -2682,8 +2739,8 @@ impl Editor {
             .fixed_size(egui::vec2(win_w, win_h))
             .frame(
                 egui::Frame::window(&ctx.global_style())
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                    .fill(theme::current().chrome)
+                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(12)),
             )
@@ -2696,7 +2753,7 @@ impl Editor {
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new("Opt-in experimental and platform features. Changes are saved automatically.")
-                                .color(theme::TEXT_DIM)
+                                .color(theme::current().text_dim)
                                 .small(),
                         );
                         ui.add_space(8.0);
@@ -2704,8 +2761,8 @@ impl Editor {
                         let mut card = |ui: &mut egui::Ui, checked: &mut bool, title: &str, desc: &str| -> bool {
                             let mut changed = false;
                             egui::Frame::new()
-                                .fill(theme::BG)
-                                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                .fill(theme::current().canvas)
+                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                 .corner_radius(5.0)
                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
@@ -2713,7 +2770,7 @@ impl Editor {
                                     if ui.checkbox(checked, RichText::new(title).strong()).changed() {
                                         changed = true;
                                     }
-                                    ui.label(RichText::new(desc).small().color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(desc).small().color(theme::current().text_dim));
                                 });
                             ui.add_space(6.0);
                             changed
@@ -3585,7 +3642,7 @@ impl Editor {
             self.live_status_ui(ui);
             let sel = self.game.doc.selection.len();
             if let Some(s) = self.game.play_status() {
-                ui.label(RichText::new(format!("● {s}")).color(theme::ERROR).strong());
+                ui.label(RichText::new(format!("● {s}")).color(theme::current().danger).strong());
                 ui.separator();
             }
             let tool_label = if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
@@ -3595,7 +3652,7 @@ impl Editor {
             } else {
                 self.tool.label()
             };
-            ui.label(RichText::new(format!("{tool_label} tool")).color(theme::ACCENT));
+            ui.label(RichText::new(format!("{tool_label} tool")).color(theme::current().accent));
             ui.separator();
             ui.label(format!("{sel} selected"));
             ui.separator();
@@ -3610,7 +3667,7 @@ impl Editor {
                 "Snap off".into()
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::TEXT_DIM));
+                ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
             });
         });
     }
@@ -4039,8 +4096,8 @@ impl Editor {
         egui::Modal::new(egui::Id::new("confirm_discard"))
             .frame(
                 egui::Frame::window(&ctx.global_style())
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                    .fill(theme::current().chrome)
+                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(14)),
             )
@@ -4055,7 +4112,7 @@ impl Editor {
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Leave without these edits?").strong().size(14.5));
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(note).color(theme::TEXT_DIM));
+                                ui.label(RichText::new(note).color(theme::current().text_dim));
                                 ui.add_space(6.0);
                                 for item in lacking {
                                     ui.label(format!("• {item}"));
@@ -4095,7 +4152,7 @@ impl Editor {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("{} has changes that are not saved.", self.game.doc.title))
-                        .color(theme::TEXT_DIM),
+                        .color(theme::current().text_dim),
                 );
                 ui.add_space(8.0);
                 ui.separator();
@@ -4159,7 +4216,7 @@ impl TabViewer for Viewer<'_> {
                     start.map(|p| p.title.clone()).unwrap_or_else(|| self.ed.game.doc.title.clone())
                 };
                 match self.ed.game.play_status().filter(|_| is_active) {
-                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::ACCENT).into(),
+                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::current().accent).into(),
                     None => name.into(),
                 }
             }
@@ -4173,7 +4230,7 @@ impl TabViewer for Viewer<'_> {
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| format!("Place {pid}"));
                 match self.ed.game.play_status().filter(|_| is_active) {
-                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::ACCENT).into(),
+                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::current().accent).into(),
                     None => name.into(),
                 }
             }
@@ -4436,11 +4493,11 @@ impl RustudioApp {
                 w.track(&vctx);
                 let key = w.key.clone();
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(theme::BG))
+                    .frame(egui::Frame::new().fill(theme::current().canvas))
                     .show(ui, |ui| {
                         DockArea::new(&mut w.dock)
                             .id(egui::Id::new(("panel_window_dock", &key)))
-                            .style(theme::dock_style(ui.style()))
+                            .style(theme::dock_style(ui.ctx()))
                             .show_add_buttons(false)
                             .show_leaf_collapse_buttons(false)
                             .show_leaf_close_all_buttons(false)
@@ -4985,8 +5042,8 @@ impl RustudioApp {
                 egui::Modal::new(egui::Id::new("discord_connect_first_run"))
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::PANEL_DARK)
-                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                            .fill(theme::current().chrome)
+                            .stroke(egui::Stroke::new(1.0, theme::current().divider))
                             .corner_radius(10.0)
                             .inner_margin(20.0),
                     )
@@ -4996,7 +5053,7 @@ impl RustudioApp {
                             egui::RichText::new("Connect Discord Rich Presence?")
                                 .size(16.0)
                                 .strong()
-                                .color(theme::TEXT),
+                                .color(theme::current().text),
                         );
                         ui.add_space(8.0);
                         ui.label(
@@ -5004,7 +5061,7 @@ impl RustudioApp {
                                 "Show your friends what you're building in RustudioAndroid on your Discord profile (e.g. \"Editing Baseplate\"). You can change this anytime in Studio Settings → Interface.",
                             )
                             .size(12.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::current().text_dim),
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
@@ -5105,28 +5162,28 @@ impl RustudioApp {
                     egui::Panel::left("cutout_pad_left")
                         .exact_size(cut_l)
                         .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
+                        .frame(egui::Frame::new().fill(theme::current().canvas))
                         .show(ui, |_| {});
                 }
                 if cut_r > 0.5 {
                     egui::Panel::right("cutout_pad_right")
                         .exact_size(cut_r)
                         .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
+                        .frame(egui::Frame::new().fill(theme::current().canvas))
                         .show(ui, |_| {});
                 }
                 if cut_t > 0.5 {
                     egui::Panel::top("cutout_pad_top")
                         .exact_size(cut_t)
                         .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
+                        .frame(egui::Frame::new().fill(theme::current().canvas))
                         .show(ui, |_| {});
                 }
                 if cut_b > 0.5 {
                     egui::Panel::bottom("cutout_pad_bottom")
                         .exact_size(cut_b)
                         .resizable(false)
-                        .frame(egui::Frame::new().fill(theme::BG))
+                        .frame(egui::Frame::new().fill(theme::current().canvas))
                         .show(ui, |_| {});
                 }
             }
@@ -5284,8 +5341,8 @@ impl RustudioApp {
                 .fixed_size(egui::vec2(win_w, win_h))
                 .frame(
                     egui::Frame::window(&ctx.global_style())
-                        .fill(theme::PANEL_DARK)
-                        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                        .fill(theme::current().chrome)
+                        .stroke(egui::Stroke::new(1.0, theme::current().divider))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::same(12)),
                 )
@@ -5298,7 +5355,7 @@ impl RustudioApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("{} has several project files:", dir.display()))
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::current().text_dim),
                             );
                             ui.add_space(8.0);
                             for f in &files {
@@ -5386,6 +5443,30 @@ impl RustudioApp {
         }
 
         self.reset_document_tabs();
+        let theme_gen = theme::generation();
+        if theme_gen != self.last_theme_gen {
+            self.last_theme_gen = theme_gen;
+            theme::apply_to_egui(&ctx);
+            ctx.request_repaint();
+        }
+        if let Some(action) = crate::studio_settings::take_theme_ui_action() {
+            use crate::file_dialog::{Kind, Purpose, Request};
+            match action {
+                crate::studio_settings::ThemeUiAction::ImportXmlTheme => {
+                    let req = Request::new()
+                        .set_title("Import XML Theme")
+                        .add_filter("Rustudio XML Theme", &["xml"]);
+                    self.ed.dialogs.start(Purpose::ImportXmlTheme, req, Kind::PickFile);
+                }
+                crate::studio_settings::ThemeUiAction::ExportXmlThemeDocs => {
+                    let req = Request::new()
+                        .set_title("Export XML Theme Documentation")
+                        .set_file_name("rustudio-theme-guide.xml")
+                        .add_filter("XML File", &["xml"]);
+                    self.ed.dialogs.start(Purpose::ExportXmlThemeDocs, req, Kind::SaveFile);
+                }
+            }
+        }
         let ed = &mut self.ed;
         if let Some(scale) = rustudio_core::rustudio_settings::ui_scale() {
             ed.ui.zoom = scale;
@@ -5466,7 +5547,7 @@ impl RustudioApp {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::BG)
+                        .fill(theme::current().canvas)
                         .inner_margin(egui::Margin { top: top_notch, left: 0, right: 0, bottom: 0 }),
                 )
                 .show(ui, |ui| {
@@ -5512,7 +5593,7 @@ impl RustudioApp {
             let menu_resp = egui::Panel::top("menu")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::MENU_BAR)
+                        .fill(theme::current().bar)
                         .inner_margin(egui::Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| {
@@ -5531,11 +5612,11 @@ impl RustudioApp {
                     });
                 });
             let mr = menu_resp.response.rect;
-            ui.painter().hline(mr.x_range(), mr.max.y, egui::Stroke::new(1.0, theme::DIVIDER));
+            ui.painter().hline(mr.x_range(), mr.max.y, egui::Stroke::new(1.0, theme::current().divider));
             egui::Panel::top("testbar")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::PANEL_DARK)
+                        .fill(theme::current().chrome)
                         .inner_margin(egui::Margin::symmetric(10, 5)),
                 )
                 .show(ui, |ui| {
@@ -5546,7 +5627,7 @@ impl RustudioApp {
                 let toolbar_resp = egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::PANEL_DARK)
+                            .fill(theme::current().chrome)
                             .inner_margin(egui::Margin::symmetric(8, 4)),
                     )
                     .show(ui, |ui| {
@@ -5554,7 +5635,7 @@ impl RustudioApp {
                         ed.studio_ribbon(ui);
                     });
                 let tr = toolbar_resp.response.rect;
-                ui.painter().hline(tr.x_range(), tr.max.y, egui::Stroke::new(1.0, theme::DIVIDER));
+                ui.painter().hline(tr.x_range(), tr.max.y, egui::Stroke::new(1.0, theme::current().divider));
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
@@ -5579,12 +5660,12 @@ impl RustudioApp {
             let status_resp = egui::Panel::bottom("status")
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::MENU_BAR)
+                        .fill(theme::current().bar)
                         .inner_margin(egui::Margin::symmetric(10, 4)),
                 )
                 .show(ui, |ui| ed.status_bar(ui));
             let sr = status_resp.response.rect;
-            ui.painter().hline(sr.x_range(), sr.min.y, egui::Stroke::new(1.0, theme::DIVIDER));
+            ui.painter().hline(sr.x_range(), sr.min.y, egui::Stroke::new(1.0, theme::current().divider));
             // Keep any currently-open tab out of the recovery tray, and always surface
             // missing default panels so the bottom tray stays visible whenever the layout
             // is non-default (minimized or closed panels can be recovered in 1 tap).
@@ -5613,18 +5694,18 @@ impl RustudioApp {
                     egui::Panel::bottom("minimized_windows_bar_mini")
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::MENU_BAR)
-                                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                .fill(theme::current().bar)
+                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                 .inner_margin(egui::Margin::symmetric(8, 2)),
                         )
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let pill = ui.add(
                                     egui::Button::new(
-                                        RichText::new(format!("▴ Panels ({total_min})")).small().color(theme::TEXT_DIM),
+                                        RichText::new(format!("▴ Panels ({total_min})")).small().color(theme::current().text_dim),
                                     )
-                                    .fill(theme::PILL_BG)
-                                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                    .fill(theme::current().pill_bg)
+                                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                     .corner_radius(egui::CornerRadius::same(6))
                                     .sense(egui::Sense::click_and_drag()),
                                 );
@@ -5636,26 +5717,26 @@ impl RustudioApp {
                         });
                 } else {
                     let dock_pill = |label: String| {
-                        egui::Button::new(RichText::new(label).size(12.0).color(theme::TEXT))
-                            .fill(theme::PILL_BG)
-                            .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                        egui::Button::new(RichText::new(label).size(12.0).color(theme::current().text))
+                            .fill(theme::current().pill_bg)
+                            .stroke(egui::Stroke::new(1.0, theme::current().divider))
                             .corner_radius(egui::CornerRadius::same(6))
                             .min_size(egui::vec2(0.0, 24.0))
                     };
                     egui::Panel::bottom("minimized_windows_bar")
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::MENU_BAR)
-                                .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                .fill(theme::current().bar)
+                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                 .inner_margin(egui::Margin::symmetric(8, 4)),
                         )
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let handle = ui.add(
-                                    egui::Button::new(RichText::new("▾").small().color(theme::TEXT_DIM))
-                                        .fill(theme::PILL_BG)
-                                        .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                                    egui::Button::new(RichText::new("▾").small().color(theme::current().text_dim))
+                                        .fill(theme::current().pill_bg)
+                                        .stroke(egui::Stroke::new(1.0, theme::current().divider))
                                         .corner_radius(egui::CornerRadius::same(6))
                                         .min_size(egui::vec2(26.0, 24.0))
                                         .sense(egui::Sense::click_and_drag()),
@@ -5739,7 +5820,7 @@ impl RustudioApp {
         rustudio_engine::touch_input::set_modal_open(dock_modal_open);
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
+            .frame(egui::Frame::new().fill(theme::current().canvas))
             .show(ui, |ui| {
                 dock_rect = ui.max_rect();
                 self.ed.ui.floating_tabs.clear();
@@ -5751,7 +5832,7 @@ impl RustudioApp {
                     }
                 }
                 DockArea::new(&mut self.dock)
-                    .style(theme::dock_style(ui.style()))
+                    .style(theme::dock_style(ui.ctx()))
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_leaf_close_all_buttons(false)
@@ -6246,7 +6327,7 @@ impl RustudioApp {
         let mut stop = false;
         let mut dock = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
+            .frame(egui::Frame::new().fill(theme::current().canvas))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
                 ed.viewport_ui(ui);
@@ -6320,7 +6401,7 @@ impl RustudioApp {
 
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
+            .frame(egui::Frame::new().fill(theme::current().canvas))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
                 dock_rect = ui.max_rect();
@@ -6455,7 +6536,7 @@ impl RustudioApp {
         rustudio_engine::touch_input::set_modal_open(modal_open);
         let ed = &mut self.ed;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
+            .frame(egui::Frame::new().fill(theme::current().canvas))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
                 ed.viewport_ui(ui);

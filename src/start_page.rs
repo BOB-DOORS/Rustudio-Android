@@ -22,7 +22,7 @@ use rustudio_account::{parse_place_ref, CloudApi, CreatorKind, Experience, Exper
 
 use crate::app::{Editor, PendingAction};
 use crate::cloud_ui::Paged;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 use template_prefs::{Custom, Entry, TemplatePrefs};
 use templates::{Kind, Source, TemplateInfo};
 
@@ -196,22 +196,7 @@ const CARD_H: f32 = THUMB_H + 54.0;
 const GAP: f32 = 14.0;
 
 // Start Page palette (deep slate chrome + elevated cards + vibrant blue accent).
-const SP_CHROME: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
-const SP_BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x1A);
-const SP_BORDER: Color32 = Color32::from_rgb(0x23, 0x28, 0x36);
-const SP_CARD: Color32 = Color32::from_rgb(0x19, 0x1C, 0x24);
-const SP_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x25, 0x32);
-const SP_CARD_BORDER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x3D);
-const SP_THUMB_BG: Color32 = Color32::from_rgb(0x1C, 0x20, 0x2B);
-const SP_BTN: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2D);
-const SP_BTN_HOVER: Color32 = Color32::from_rgb(0x27, 0x2C, 0x3A);
-const SP_INPUT: Color32 = Color32::from_rgb(0x18, 0x1B, 0x24);
-const SP_ACCENT: Color32 = Color32::from_rgb(0x1D, 0x63, 0xFF);
-const SP_ACCENT_HOVER: Color32 = Color32::from_rgb(0x2F, 0x72, 0xFF);
-const SP_TEXT: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
-const SP_TEXT_NAV: Color32 = Color32::from_rgb(0xD1, 0xD5, 0xDB);
-const SP_TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x95, 0xA5);
-const SP_TEXT_SUBTLE: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+
 
 impl StartPage {
     fn api(ed_client: Option<rustudio_core::assets::SharedClient>, ep: rustudio_account::Endpoints) -> Option<CloudApi> {
@@ -657,30 +642,30 @@ impl Editor {
         egui::Panel::top("start_top")
             .exact_size(52.0)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(SP_CHROME).inner_margin(egui::Margin::symmetric(16, 0)))
+            .frame(egui::Frame::new().fill(theme::current().start_sidebar).inner_margin(egui::Margin::symmetric(16, 0)))
             .show(ui, |ui| {
                 self.start_top(ui, &mut todo);
                 let r = ui.max_rect();
                 ui.painter().line_segment(
                     [Pos2::new(r.min.x - 16.0, r.max.y), Pos2::new(r.max.x + 16.0, r.max.y)],
-                    Stroke::new(1.0, SP_BORDER),
+                    Stroke::new(1.0, theme::current().border),
                 );
             });
         egui::Panel::left("start_nav")
             .exact_size(nav_width)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(SP_CHROME).inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 12 }))
+            .frame(egui::Frame::new().fill(theme::current().start_sidebar).inner_margin(egui::Margin { left: 12, right: 12, top: 14, bottom: 12 }))
             .show(ui, |ui| {
                 self.start_nav(ui, &mut todo);
                 let r = ui.max_rect();
                 ui.painter().line_segment(
                     [Pos2::new(r.max.x + 12.0, r.min.y - 14.0), Pos2::new(r.max.x + 12.0, r.max.y + 12.0)],
-                    Stroke::new(1.0, SP_BORDER),
+                    Stroke::new(1.0, theme::current().border),
                 );
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(SP_BG).inner_margin(egui::Margin::same(0)))
+            .frame(egui::Frame::new().fill(theme::current().start_canvas).inner_margin(egui::Margin::same(0)))
             .show(ui, |ui| self.start_body(ui, compact, &mut todo));
 
         for d in todo {
@@ -776,7 +761,7 @@ impl Editor {
         ui.horizontal_centered(|ui| {
             crate::icons::logo(ui, 26.0);
             ui.add_space(6.0);
-            ui.label(RichText::new("rustudio").size(17.0).strong().color(SP_TEXT));
+            ui.label(RichText::new("rustudio").size(17.0).strong().color(theme::current().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.game.account.signed_in() {
                     self.game
@@ -846,7 +831,7 @@ impl Editor {
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("JUMP TO").size(10.5).strong().color(SP_TEXT_SUBTLE));
+            ui.label(RichText::new("JUMP TO").size(10.5).strong().color(theme::current().text_dim));
         });
         ui.add_space(6.0);
 
@@ -888,16 +873,16 @@ impl Editor {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.add_space(6.0);
-                            ui.label(RichText::new("GROUPS").size(10.5).strong().color(SP_TEXT_SUBTLE));
+                            ui.label(RichText::new("GROUPS").size(10.5).strong().color(theme::current().text_dim));
                         });
                         ui.add_space(4.0);
                     }
                     let active = self.start.active_nav == key;
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
                     let bg = if active {
-                        Some(SP_ACCENT)
+                        Some(theme::current().accent)
                     } else if resp.hovered() {
-                        Some(SP_BTN)
+                        Some(theme::current().pill_bg)
                     } else {
                         None
                     };
@@ -911,9 +896,9 @@ impl Editor {
                     let icon_color = if active {
                         Color32::WHITE
                     } else if resp.hovered() {
-                        SP_TEXT
+                        theme::current().text
                     } else {
-                        SP_TEXT_MUTED
+                        theme::current().text_muted
                     };
                     if let Some(id) = group_id(&key) {
                         let side = 18.0;
@@ -932,9 +917,9 @@ impl Editor {
                     let text_col = if active {
                         Color32::WHITE
                     } else if resp.hovered() {
-                        SP_TEXT
+                        theme::current().text
                     } else {
-                        SP_TEXT_NAV
+                        theme::current().text_muted
                     };
                     let text = elide(ui.painter(), &label, &font, (r.max.x - x - 10.0).max(16.0));
                     ui.painter().text(
@@ -955,7 +940,7 @@ impl Editor {
                 ui.label(
                     RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
                         .size(11.5)
-                        .color(SP_TEXT_SUBTLE),
+                        .color(theme::current().text_dim),
                 );
             });
         });
@@ -967,7 +952,7 @@ impl Editor {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(SP_CHROME)
+                    .fill(theme::current().start_sidebar)
                     .inner_margin(egui::Margin::symmetric(if compact { 16 } else { 24 }, 10)),
             )
             .show(ui, |ui| {
@@ -975,7 +960,7 @@ impl Editor {
                 let pad_x = if compact { 16.0 } else { 24.0 };
                 ui.painter().line_segment(
                     [Pos2::new(r.min.x - pad_x, r.min.y - 10.0), Pos2::new(r.max.x + pad_x, r.min.y - 10.0)],
-                    Stroke::new(1.0, SP_BORDER),
+                    Stroke::new(1.0, theme::current().border),
                 );
                 self.start_url_row(ui, compact, todo);
             });
@@ -984,12 +969,12 @@ impl Editor {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(SP_BG)
+                    .fill(theme::current().start_canvas)
                     .inner_margin(egui::Margin { left: pad_x, right: pad_x, top: 18, bottom: 0 }),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Home").size(24.0).strong().color(SP_TEXT));
+                    ui.label(RichText::new("Home").size(24.0).strong().color(theme::current().text));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if top_pill_button(ui, Some("refresh"), "Refresh", !self.start.busy()).clicked() {
                             todo.push(Do::Refresh);
@@ -998,7 +983,7 @@ impl Editor {
                             ui.add_space(6.0);
                             ui.spinner();
                             if self.cloud.busy() {
-                                ui.label(RichText::new("Opening…").color(SP_TEXT_MUTED));
+                                ui.label(RichText::new("Opening…").color(theme::current().text_muted));
                             }
                         }
                     });
@@ -1006,12 +991,12 @@ impl Editor {
                 if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(0x2A, 0x22, 0x16))
-                        .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.5)))
+                        .fill(theme::current().warning.gamma_multiply(if theme::current().is_light { 0.14 } else { 0.22 }))
+                        .stroke(Stroke::new(1.0, theme::current().warning.gamma_multiply(0.5)))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(12, 6))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(e).size(12.5).color(theme::WARN));
+                            ui.label(RichText::new(e).size(12.5).color(theme::current().warning));
                         });
                 }
                 ui.add_space(12.0);
@@ -1033,7 +1018,7 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let prompt = if compact { "Place ID / URL:" } else { "Open by place ID or URL:" };
-            ui.label(RichText::new(prompt).size(13.5).color(SP_TEXT));
+            ui.label(RichText::new(prompt).size(13.5).color(theme::current().text));
             let input_w = (ui.available_width() - 88.0).clamp(130.0, 340.0);
             let r = rounded_icon_input(
                 ui,
@@ -1068,7 +1053,7 @@ impl Editor {
         }
         let p = ui.painter();
         if resp.hovered() {
-            p.rect_filled(r, CornerRadius::same(8), SP_BTN);
+            p.rect_filled(r, CornerRadius::same(8), theme::current().pill_bg);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let caret = if open { "caret-down-filled" } else { "caret-right-filled" };
@@ -1076,7 +1061,7 @@ impl Editor {
             p,
             Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(12.0)),
             caret,
-            SP_TEXT_MUTED,
+            theme::current().text_muted,
         );
         let mut x = r.min.x + 26.0;
         if let Some(id) = group_id(key) {
@@ -1086,7 +1071,7 @@ impl Editor {
         }
         let p = ui.painter();
         let font = egui::FontId::proportional(16.0);
-        let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, SP_TEXT);
+        let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, theme::current().text);
         let mut line_start = tr.max.x + 14.0;
         if let Some(n) = count {
             let cr = p.text(
@@ -1094,14 +1079,14 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 n,
                 egui::FontId::proportional(12.5),
-                SP_TEXT_MUTED,
+                theme::current().text_muted,
             );
             line_start = cr.max.x + 14.0;
         }
         if line_start < r.max.x - 8.0 {
             p.line_segment(
                 [Pos2::new(line_start, r.center().y), Pos2::new(r.max.x - 4.0, r.center().y)],
-                Stroke::new(1.0, SP_BORDER),
+                Stroke::new(1.0, theme::current().border),
             );
         }
         if resp.clicked() {
@@ -1139,7 +1124,7 @@ impl Editor {
         if !(searching && recent.is_empty()) && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), todo) {
             if recent.is_empty() {
                 ui.label(
-                    RichText::new("Places you open from Roblox show up here.").color(theme::TEXT_DIM),
+                    RichText::new("Places you open from Roblox show up here.").color(theme::current().text_muted),
                 );
             } else {
                 let missing: Vec<u64> = recent
@@ -1237,7 +1222,7 @@ impl Editor {
         }
         if let Some(Err(e)) = &self.start.groups {
             if self.game.account.signed_in() {
-                ui.label(RichText::new(format!("Groups: {e}")).small().color(theme::WARN));
+                ui.label(RichText::new(format!("Groups: {e}")).small().color(theme::current().warning));
             }
         }
 
@@ -1273,11 +1258,11 @@ impl Editor {
 
         // Title; on the right, Reset once something was hidden or moved.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Open a Template").size(16.5).strong().color(SP_TEXT));
+            ui.label(RichText::new("Open a Template").size(16.5).strong().color(theme::current().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if (hidden_n > 0 || !self.start.tpl.order.is_empty())
                     && ui
-                        .add(egui::Button::new(RichText::new("Reset").color(SP_TEXT_MUTED)).frame(false))
+                        .add(egui::Button::new(RichText::new("Reset").color(theme::current().text_muted)).frame(false))
                         .on_hover_text(format!("Bring back {} hidden template(s) and Roblox's order (your own templates stay)", hidden_n))
                         .clicked()
                 {
@@ -1288,19 +1273,19 @@ impl Editor {
         ui.add_space(3.0);
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             egui::Frame::new()
-                .fill(Color32::from_rgb(0x1A, 0x28, 0x48))
-                .stroke(Stroke::new(1.0, SP_ACCENT))
+                .fill(theme::current().accent_soft)
+                .stroke(Stroke::new(1.0, theme::current().accent))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new("Drop a .rbxl or .rbxlx file to add it as a template").color(SP_TEXT));
+                    ui.label(RichText::new("Drop a .rbxl or .rbxlx file to add it as a template").color(theme::current().text));
                 });
         } else {
             ui.label(
                 RichText::new("See what's possible on Roblox in popular genres with our ready-made experiences, or start from scratch.")
                     .size(13.0)
-                    .color(SP_TEXT_MUTED),
+                    .color(theme::current().text_muted),
             );
         }
         ui.add_space(10.0);
@@ -1317,12 +1302,12 @@ impl Editor {
             if let Some(name) = &self.start.opening {
                 ui.add_space(10.0);
                 ui.spinner();
-                ui.label(RichText::new(format!("Opening {name}…")).color(SP_TEXT_MUTED));
+                ui.label(RichText::new(format!("Opening {name}…")).color(theme::current().text_muted));
             }
         });
         if let Some((note, err)) = &self.start.tpl_note {
             ui.add_space(4.0);
-            ui.label(RichText::new(note).color(if *err { theme::WARN } else { theme::TEXT_DIM }));
+            ui.label(RichText::new(note).color(if *err { theme::current().warning } else { theme::current().text_muted }));
         }
         ui.add_space(8.0);
         let all = self.start.expanded.contains("templates") || searching || tab.is_some() || mine;
@@ -1331,7 +1316,7 @@ impl Editor {
         // while searching).
         let add = !searching && tab.is_none();
         if list.is_empty() && !add {
-            ui.label(RichText::new("No Templates to display.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("No Templates to display.").color(theme::current().text_muted));
             ui.add_space(14.0);
             return;
         }
@@ -1406,16 +1391,16 @@ impl Editor {
         let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
         if dragging {
             // The card's slot while it's carried, and the card at the pointer.
-            p.rect_filled(r, CornerRadius::same(10), SP_BG);
-            dashed_rect(&p, r.shrink(1.0), SP_ACCENT);
+            p.rect_filled(r, CornerRadius::same(10), theme::current().start_canvas);
+            dashed_rect(&p, r.shrink(1.0), theme::current().accent);
             if let Some(at) = ui.ctx().pointer_interact_pos() {
                 let gp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tpl_ghost")));
                 let g = Rect::from_min_size(at + Vec2::new(10.0, 10.0), Vec2::new(150.0, 34.0));
-                gp.rect_filled(g, CornerRadius::same(6), theme::ACTIVE_TAB);
-                gp.rect_stroke(g, CornerRadius::same(6), Stroke::new(1.5, theme::SELECT), egui::StrokeKind::Inside);
+                gp.rect_filled(g, CornerRadius::same(6), theme::current().tab_active);
+                gp.rect_stroke(g, CornerRadius::same(6), Stroke::new(1.5, theme::current().accent), egui::StrokeKind::Inside);
                 let font = egui::FontId::proportional(13.0);
                 let name = elide(&gp, e.name(), &font, 130.0);
-                gp.text(g.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, name, font, theme::TEXT);
+                gp.text(g.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, name, font, theme::current().text);
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
@@ -1426,7 +1411,7 @@ impl Editor {
                 let x = if after { r.max.x + GAP / 2.0 } else { r.min.x - GAP / 2.0 };
                 ui.painter().with_clip_rect(r.expand(GAP)).line_segment(
                     [Pos2::new(x, r.min.y + 4.0), Pos2::new(x, r.max.y - 4.0)],
-                    Stroke::new(3.0, theme::SELECT),
+                    Stroke::new(3.0, theme::current().accent),
                 );
                 if let Some(d2) = resp.dnd_release_payload::<TplDrag>() {
                     todo.push(Do::TemplateMove(d2.0.clone(), key.clone(), after));
@@ -1441,7 +1426,7 @@ impl Editor {
             let eye = Rect::from_min_size(Pos2::new(bx, tr.min.y + 6.0), Vec2::splat(24.0));
             let er = ui.interact(eye, ui.id().with(("tpl_eye", &key)), Sense::click());
             round_button_bg(ui.painter(), eye, er.hovered());
-            paint_eye(ui.painter(), eye.center(), !er.hovered(), if er.hovered() { Color32::WHITE } else { theme::TEXT });
+            paint_eye(ui.painter(), eye.center(), !er.hovered(), if er.hovered() { Color32::WHITE } else { theme::current().text });
             if er.on_hover_text("Hide this template (Reset brings it back)").clicked() {
                 todo.push(Do::TemplateHide(key.clone(), true));
             }
@@ -1454,7 +1439,7 @@ impl Editor {
             let mr = ui.interact(dots, more_id, Sense::click());
             round_button_bg(ui.painter(), dots, mr.hovered());
             for dx in [-5.0, 0.0, 5.0] {
-                ui.painter().circle_filled(dots.center() + Vec2::new(dx, 0.0), 1.7, theme::TEXT);
+                ui.painter().circle_filled(dots.center() + Vec2::new(dx, 0.0), 1.7, theme::current().text);
             }
             menu_btn = Some(mr);
         }
@@ -1523,7 +1508,7 @@ impl Editor {
             }
             if matches!(e, Entry::Custom(_)) {
                 let armed = start.tpl_remove.as_deref() == Some(key.as_str());
-                let label = RichText::new(if armed { "Click again to remove" } else { "Remove…" }).color(theme::ERROR);
+                let label = RichText::new(if armed { "Click again to remove" } else { "Remove…" }).color(theme::current().danger);
                 if ui.button(label).clicked() {
                     todo.push(Do::TemplateRemove(key.clone()));
                     if armed {
@@ -1550,7 +1535,7 @@ impl Editor {
             .cloned()
             .collect();
         if files.is_empty() {
-            ui.label(RichText::new("Files and folders you open show up here.").color(theme::TEXT_DIM));
+            ui.label(RichText::new("Files and folders you open show up here.").color(theme::current().text_muted));
             return;
         }
         let w = ui.available_width().min(900.0);
@@ -1558,8 +1543,8 @@ impl Editor {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
             let exists = p.exists();
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
-            let fill = if resp.hovered() { SP_CARD_HOVER } else { SP_CARD };
-            let stroke_col = if resp.hovered() { SP_ACCENT } else { SP_CARD_BORDER };
+            let fill = if resp.hovered() { theme::current().start_card_hover } else { theme::current().start_card };
+            let stroke_col = if resp.hovered() { theme::current().accent } else { theme::current().border };
             ui.painter().rect_filled(r, CornerRadius::same(8), fill);
             ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
             if resp.hovered() && exists {
@@ -1571,14 +1556,14 @@ impl Editor {
                 p.extension().and_then(|e| e.to_str()).unwrap_or("")
             };
             let badge = Rect::from_min_size(r.min + Vec2::new(10.0, 9.0), Vec2::new(32.0, 28.0));
-            ui.painter().rect_filled(badge, CornerRadius::same(6), SP_BTN);
+            ui.painter().rect_filled(badge, CornerRadius::same(6), theme::current().pill_bg);
             let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
             ui.painter().text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
                 tag,
                 egui::FontId::proportional(9.0),
-                SP_TEXT,
+                theme::current().text,
             );
             let max_text_w = (r.max.x - (badge.max.x + 12.0) - 12.0).max(40.0);
             let name_font = egui::FontId::proportional(13.5);
@@ -1588,7 +1573,7 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 name_elided,
                 name_font,
-                if exists { SP_TEXT } else { SP_TEXT_MUTED },
+                if exists { theme::current().text } else { theme::current().text_muted },
             );
             let sub = if exists {
                 format!("{}  ·  {}", kind, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
@@ -1602,7 +1587,7 @@ impl Editor {
                 egui::Align2::LEFT_CENTER,
                 sub_elided,
                 sub_font,
-                SP_TEXT_MUTED,
+                theme::current().text_muted,
             );
             ui.add_space(4.0);
             if resp.clicked() && exists {
@@ -1632,9 +1617,9 @@ impl Editor {
 
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
         if self.game.account.signed_in() {
-            ui.label(RichText::new("Loading…").color(theme::TEXT_DIM));
+            ui.label(RichText::new("Loading…").color(theme::current().text_muted));
         } else {
-            ui.label(RichText::new(signed_out()).color(theme::TEXT_DIM));
+            ui.label(RichText::new(signed_out()).color(theme::current().text_muted));
             if ui.button("Sign in…").clicked() {
                 todo.push(Do::Account);
             }
@@ -1703,7 +1688,7 @@ impl Editor {
                 return;
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(e).color(theme::WARN));
+                ui.label(RichText::new(e).color(theme::current().warning));
                 if !self.game.account.signed_in() && ui.button("Sign in…").clicked() {
                     todo.push(Do::Account);
                 }
@@ -1713,7 +1698,7 @@ impl Editor {
         };
         if exps.is_empty() {
             let msg = if self.start.busy() { "Loading…" } else { empty };
-            ui.label(RichText::new(msg).color(theme::TEXT_DIM));
+            ui.label(RichText::new(msg).color(theme::current().text_muted));
             return;
         }
         let exps: Vec<&Experience> = exps.iter().filter(|e| self.matches(&e.name)).collect();
@@ -1796,23 +1781,23 @@ fn ago(now: u64, then: u64) -> String {
 /// Cards per row at the current width.
 fn top_pill_button(ui: &mut egui::Ui, icon: Option<&str>, label: &str, enabled: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), SP_TEXT).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::current().text).size().x;
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
     let w = (text_w + icon_w + 24.0).max(58.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), sense);
     let hov = enabled && resp.hovered();
-    let fill = if hov { SP_BTN_HOVER } else { SP_BTN };
-    let border = if hov { Color32::from_rgb(0x3B, 0x42, 0x56) } else { SP_CARD_BORDER };
+    let fill = if hov { theme::current().pill_hover } else { theme::current().pill_bg };
+    let border = if hov { theme::current().border_strong } else { theme::current().border };
     let p = ui.painter();
     p.rect_filled(r, CornerRadius::same(8), fill);
     p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    let text_col = if enabled { SP_TEXT } else { SP_TEXT_SUBTLE };
+    let text_col = if enabled { theme::current().text } else { theme::current().text_dim };
     let total_w = text_w + icon_w;
     let mut x = r.center().x - total_w * 0.5;
     if let Some(name) = icon {
         let ir = Rect::from_center_size(Pos2::new(x + 7.5, r.center().y), Vec2::splat(15.0));
-        rustudio_engine::ti::paint(p, ir, name, if enabled { SP_TEXT_NAV } else { SP_TEXT_SUBTLE });
+        rustudio_engine::ti::paint(p, ir, name, if enabled { theme::current().text_muted } else { theme::current().text_dim });
         x += icon_w;
     }
     p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, text_col);
@@ -1834,19 +1819,19 @@ fn sidebar_action_button(
     let hov = resp.hovered();
     let p = ui.painter();
     if primary {
-        p.rect_filled(r, CornerRadius::same(8), if hov { SP_ACCENT_HOVER } else { SP_ACCENT });
+        p.rect_filled(r, CornerRadius::same(8), if hov { theme::current().accent_hover } else { theme::current().accent });
     } else {
-        p.rect_filled(r, CornerRadius::same(8), if hov { SP_BTN_HOVER } else { SP_BTN });
+        p.rect_filled(r, CornerRadius::same(8), if hov { theme::current().pill_hover } else { theme::current().pill_bg });
         p.rect_stroke(
             r,
             CornerRadius::same(8),
-            Stroke::new(1.0, if hov { Color32::from_rgb(0x3B, 0x42, 0x56) } else { SP_CARD_BORDER }),
+            Stroke::new(1.0, if hov { theme::current().border_strong } else { theme::current().border }),
             egui::StrokeKind::Inside,
         );
     }
     let font = egui::FontId::proportional(13.5);
-    let text_col = if primary { Color32::WHITE } else { SP_TEXT };
-    let icon_col = if primary { Color32::WHITE } else { SP_TEXT_NAV };
+    let text_col = if primary { theme::current().text_on_accent } else { theme::current().text };
+    let icon_col = if primary { theme::current().text_on_accent } else { theme::current().text_muted };
     let text_w = p.layout_no_wrap(label.to_string(), font.clone(), text_col).size().x;
     let total_w = 22.0 + text_w;
     let start_x = (r.center().x - total_w * 0.5).max(r.min.x + 10.0);
@@ -1869,11 +1854,11 @@ fn accent_pill_button(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32,
     let hov = enabled && resp.hovered();
     let p = ui.painter();
     let fill = if !enabled {
-        Color32::from_rgb(0x1B, 0x2B, 0x52)
+        theme::current().pill_bg
     } else if hov {
-        SP_ACCENT_HOVER
+        theme::current().accent_hover
     } else {
-        SP_ACCENT
+        theme::current().accent
     };
     p.rect_filled(r, CornerRadius::same(8), fill);
     p.text(
@@ -1881,7 +1866,7 @@ fn accent_pill_button(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32,
         egui::Align2::CENTER_CENTER,
         label,
         font,
-        if enabled { Color32::WHITE } else { Color32::from_rgb(0x88, 0x99, 0xBB) },
+        if enabled { theme::current().text_on_accent } else { theme::current().text_dim },
     );
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1895,16 +1880,16 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(text_w + 26.0, 30.0), Sense::click());
     let p = ui.painter();
     if active {
-        p.rect_filled(r, CornerRadius::same(8), SP_ACCENT);
+        p.rect_filled(r, CornerRadius::same(8), theme::current().accent);
     } else if resp.hovered() {
-        p.rect_filled(r, CornerRadius::same(8), SP_BTN);
+        p.rect_filled(r, CornerRadius::same(8), theme::current().pill_bg);
     }
     p.text(
         r.center(),
         egui::Align2::CENTER_CENTER,
         label,
         font,
-        if active { Color32::WHITE } else if resp.hovered() { SP_TEXT } else { SP_TEXT_NAV },
+        if active { theme::current().text_on_accent } else if resp.hovered() { theme::current().text } else { theme::current().text_muted },
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1926,15 +1911,15 @@ fn rounded_icon_input(
     let edit_id = ui.id().with(id_salt);
     let focused = ui.memory(|m| m.has_focus(edit_id));
     let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(8), SP_INPUT);
+    p.rect_filled(r, CornerRadius::same(8), theme::current().input_bg);
     p.rect_stroke(
         r,
         CornerRadius::same(8),
-        Stroke::new(1.0, if focused { SP_ACCENT } else { SP_CARD_BORDER }),
+        Stroke::new(1.0, if focused { theme::current().accent } else { theme::current().border }),
         egui::StrokeKind::Inside,
     );
     let ir = Rect::from_center_size(Pos2::new(r.min.x + 16.0, r.center().y), Vec2::splat(15.0));
-    rustudio_engine::ti::paint(p, ir, icon, if focused { SP_TEXT_NAV } else { SP_TEXT_MUTED });
+    rustudio_engine::ti::paint(p, ir, icon, if focused { theme::current().text_muted } else { theme::current().text_muted });
 
     let right_pad = if clearable && !value.is_empty() { 28.0 } else { 10.0 };
     let text_rect = Rect::from_min_max(
@@ -1947,8 +1932,8 @@ fn rounded_icon_input(
             .id(edit_id)
             .frame(egui::Frame::NONE)
             .font(egui::FontId::proportional(13.0))
-            .text_color(SP_TEXT)
-            .hint_text(RichText::new(hint).color(SP_TEXT_SUBTLE))
+            .text_color(theme::current().text)
+            .hint_text(RichText::new(hint).color(theme::current().text_dim))
             .vertical_align(egui::Align::Center),
     );
     if clearable && !value.is_empty() {
@@ -1958,7 +1943,7 @@ fn rounded_icon_input(
             ui.painter(),
             xr.shrink(3.0),
             "x",
-            if xresp.hovered() { SP_TEXT } else { SP_TEXT_MUTED },
+            if xresp.hovered() { theme::current().text } else { theme::current().text_muted },
         );
         if xresp.clicked() {
             value.clear();
@@ -1968,9 +1953,9 @@ fn rounded_icon_input(
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let b = egui::Button::new(RichText::new(label).size(13.0).color(SP_TEXT))
-        .fill(SP_BTN)
-        .stroke(Stroke::new(1.0, SP_CARD_BORDER))
+    let b = egui::Button::new(RichText::new(label).size(13.0).color(theme::current().text))
+        .fill(theme::current().pill_bg)
+        .stroke(Stroke::new(1.0, theme::current().border))
         .corner_radius(CornerRadius::same(8));
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
@@ -2013,21 +1998,21 @@ fn card(ui: &mut egui::Ui, card_w: f32, title: &str, sub: &str, thumb: impl FnOn
 fn paint_card(ui: &egui::Ui, r: Rect, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
     let p = ui.painter().with_clip_rect(r);
     let card_w = r.width();
-    p.rect_filled(r, CornerRadius::same(10), if hov { SP_CARD_HOVER } else { SP_CARD });
+    p.rect_filled(r, CornerRadius::same(10), if hov { theme::current().start_card_hover } else { theme::current().start_card });
     let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
     thumb(&p.with_clip_rect(tr), tr);
     p.rect_stroke(
         r,
         CornerRadius::same(10),
-        Stroke::new(if hov { 1.5 } else { 1.0 }, if hov { SP_ACCENT } else { SP_CARD_BORDER }),
+        Stroke::new(if hov { 1.5 } else { 1.0 }, if hov { theme::current().accent } else { theme::current().border }),
         egui::StrokeKind::Inside,
     );
     let font = egui::FontId::proportional(13.5);
     let title = elide(&p, title, &font, (card_w - 22.0).max(20.0));
-    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, title, font, SP_TEXT);
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, title, font, theme::current().text);
     let small = egui::FontId::proportional(11.5);
     let sub = elide(&p, sub, &small, (card_w - 22.0).max(20.0));
-    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 37.0), egui::Align2::LEFT_CENTER, sub, small, SP_TEXT_MUTED);
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 37.0), egui::Align2::LEFT_CENTER, sub, small, theme::current().text_muted);
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -2041,24 +2026,24 @@ fn add_card(ui: &mut egui::Ui, card_w: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(card_w, CARD_H), Sense::click());
     let p = ui.painter().with_clip_rect(r.expand(2.0));
     let hov = resp.hovered();
-    p.rect_filled(r, CornerRadius::same(10), if hov { SP_CARD_HOVER } else { SP_CARD.gamma_multiply(0.7) });
+    p.rect_filled(r, CornerRadius::same(10), if hov { theme::current().start_card_hover } else { theme::current().start_card.gamma_multiply(0.7) });
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    dashed_rect(&p, r.shrink(1.0), if hov { SP_ACCENT } else { SP_CARD_BORDER });
+    dashed_rect(&p, r.shrink(1.0), if hov { theme::current().accent } else { theme::current().border });
     let c = Pos2::new(r.center().x, r.min.y + THUMB_H / 2.0 + 4.0);
-    p.circle_filled(c, 22.0, if hov { SP_ACCENT } else { SP_BTN });
-    let col = if hov { Color32::WHITE } else { SP_TEXT };
+    p.circle_filled(c, 22.0, if hov { theme::current().accent } else { theme::current().pill_bg });
+    let col = if hov { theme::current().text_on_accent } else { theme::current().text };
     p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], Stroke::new(2.0, col));
     p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], Stroke::new(2.0, col));
     let tr = Rect::from_min_size(r.min, Vec2::new(card_w, THUMB_H));
-    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, "Add template", egui::FontId::proportional(13.5), SP_TEXT);
+    p.text(Pos2::new(r.min.x + 12.0, tr.max.y + 18.0), egui::Align2::LEFT_CENTER, "Add template", egui::FontId::proportional(13.5), theme::current().text);
     p.text(
         Pos2::new(r.min.x + 12.0, tr.max.y + 37.0),
         egui::Align2::LEFT_CENTER,
         "From a place file…",
         egui::FontId::proportional(11.5),
-        SP_TEXT_MUTED,
+        theme::current().text_muted,
     );
     resp
 }
@@ -2073,7 +2058,7 @@ fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
 
 /// The dark round backing of a button drawn over a thumbnail.
 fn round_button_bg(p: &egui::Painter, r: Rect, hov: bool) {
-    p.circle_filled(r.center(), r.width() / 2.0, if hov { theme::ACCENT } else { Color32::from_black_alpha(170) });
+    p.circle_filled(r.center(), r.width() / 2.0, if hov { theme::current().accent } else { Color32::from_black_alpha(170) });
 }
 
 /// An eye (open), or one struck through (hidden).
@@ -2106,7 +2091,7 @@ fn custom_thumb(p: &egui::Painter, r: Rect, tex: Option<egui::TextureId>, full: 
         p.add(egui::epaint::RectShape::filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, Color32::WHITE).with_texture(t, uv));
         return;
     }
-    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, SP_THUMB_BG);
+    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, theme::current().panel_alt);
     let side = (r.height() - 18.0).min(r.width() - 20.0).max(40.0);
     let ir = Rect::from_center_size(r.center(), Vec2::splat(side));
     if let Some(t) = tex {
@@ -2149,7 +2134,7 @@ fn group_id(key: &str) -> Option<u64> {
 /// The experience's icon, centred on a blurred-looking fill; a letter tile
 /// until it loads.
 fn icon_thumb(p: &egui::Painter, r: Rect, icon: Option<egui::TextureId>, name: &str) {
-    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, SP_THUMB_BG);
+    p.rect_filled(r, CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }, theme::current().panel_alt);
     let side = (r.height() - 18.0).min(r.width() - 20.0).max(40.0);
     let ir = Rect::from_center_size(r.center(), Vec2::splat(side));
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));

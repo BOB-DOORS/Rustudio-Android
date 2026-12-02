@@ -10,16 +10,7 @@ use rustudio_account::{
 use super::{client_snapshot, divider, theme, Editor, SessionState};
 use rustudio_core::{assets::SharedClient, doc::DocKind};
 
-const DEST_CHROME: Color32 = Color32::from_rgb(0x14, 0x17, 0x20);
-const DEST_BORDER: Color32 = Color32::from_rgb(0x23, 0x28, 0x36);
-const DEST_CARD: Color32 = Color32::from_rgb(0x19, 0x1C, 0x24);
-const DEST_CARD_HOVER: Color32 = Color32::from_rgb(0x20, 0x25, 0x32);
-const DEST_CARD_BORDER: Color32 = Color32::from_rgb(0x2A, 0x2F, 0x3D);
-const DEST_BTN: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2D);
-const DEST_ACCENT: Color32 = Color32::from_rgb(0x1D, 0x63, 0xFF);
-const DEST_SELECT_BG: Color32 = Color32::from_rgb(0x1A, 0x28, 0x48);
-const DEST_TEXT: Color32 = Color32::from_rgb(0xF3, 0xF4, 0xF6);
-const DEST_TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x95, 0xA5);
+
 
 #[derive(Clone)]
 struct Target {
@@ -401,12 +392,13 @@ impl Editor {
         let width = (ctx.content_rect().width() - 64.0).clamp(250.0, max_width);
         let body_height = (ctx.content_rect().height() - 220.0).clamp(100.0, max_body_height);
         let mut visible_icons = Vec::new();
+        let pal = theme::current();
         let modal = egui::Modal::new(egui::Id::new("roblox_destination"))
-            .backdrop_color(Color32::from_black_alpha(150))
+            .backdrop_color(pal.overlay_scrim)
             .frame(egui::Frame::new()
                 .inner_margin(egui::Margin::same(20))
-                .fill(DEST_CHROME)
-                .stroke(egui::Stroke::new(1.0, DEST_BORDER))
+                .fill(pal.panel)
+                .stroke(egui::Stroke::new(1.0, pal.border))
                 .corner_radius(12))
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -421,7 +413,7 @@ impl Editor {
                     });
                 });
                 ui.add_space(6.0);
-                ui.label(RichText::new(self.game.account.status_short()).color(theme::TEXT_DIM));
+                ui.label(RichText::new(self.game.account.status_short()).color(pal.text_muted));
                 ui.add_space(12.0);
                 divider(ui);
                 ui.add_space(12.0);
@@ -443,7 +435,7 @@ impl Editor {
                             if matches!(&picker.place_choice, Some(PlaceChoice::Existing(target)) if Some(target.place) == copy_source)
                                 && matches!(picker.page, Page::Places(_))
                             {
-                                ui.label(RichText::new("Overwriting this Team Create place replaces its server version with your local copy.").color(theme::WARN));
+                                ui.label(RichText::new("Overwriting this Team Create place replaces its server version with your local copy.").color(pal.warning));
                             }
                         } else if matches!(self.game.account.state, SessionState::Checking(_)) {
                             ui.spinner();
@@ -461,7 +453,7 @@ impl Editor {
                     picker.submitted == Some((target.universe, target.place))));
                 if let Some(error) = picker.error.as_deref().or(target_error) {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(error).color(theme::ERROR));
+                    ui.label(RichText::new(error).color(pal.danger));
                 }
                 ui.add_space(10.0);
                 divider(ui);
@@ -645,7 +637,7 @@ impl Picker {
                                             .on_hover_text(error.to_string());
                                     } else {
                                         ui.label(
-                                            RichText::new("Loading groups…").color(theme::TEXT_DIM),
+                                            RichText::new("Loading groups…").color(theme::current().text_muted),
                                         );
                                     }
                                 });
@@ -772,7 +764,7 @@ impl Picker {
                 };
                 ui.label(RichText::new(title).size(18.0).strong());
                 if let Page::NewPlace(experience) = &self.page {
-                    ui.label(RichText::new(&experience.name).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(&experience.name).color(theme::current().text_muted));
                 } else {
                     let creator = match self.source {
                         ExperienceSource::Group(id) => self
@@ -784,7 +776,7 @@ impl Picker {
                             .unwrap_or("Selected group"),
                         _ => personal_creator.unwrap_or("Personal account"),
                     };
-                    ui.label(RichText::new(format!("Creator · {creator}")).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(format!("Creator · {creator}")).color(theme::current().text_muted));
                 }
                 ui.add_space(14.0);
                 ui.label("Name");
@@ -807,7 +799,7 @@ impl Picker {
             }
             Page::Created { target, .. } => {
                 ui.label(RichText::new(&target.place_name).size(18.0).strong());
-                ui.label(RichText::new(&target.experience_name).color(theme::TEXT_DIM));
+                ui.label(RichText::new(&target.experience_name).color(theme::current().text_muted));
                 if !uploading {
                     ui.add_space(12.0);
                     ui.label("The destination was created. Select Retry to upload to this place.");
@@ -920,13 +912,14 @@ impl Picker {
 }
 
 fn footer_button(label: &str, primary: bool) -> Button<'_> {
+    let pal = theme::current();
     let text = RichText::new(label).size(13.5);
     let button = if primary {
-        Button::new(text.strong().color(Color32::WHITE)).fill(DEST_ACCENT)
+        Button::new(text.strong().color(pal.text_on_accent)).fill(pal.accent)
     } else {
-        Button::new(text.color(DEST_TEXT))
-            .fill(DEST_BTN)
-            .stroke(egui::Stroke::new(1.0, DEST_CARD_BORDER))
+        Button::new(text.color(pal.text))
+            .fill(pal.pill_bg)
+            .stroke(egui::Stroke::new(1.0, pal.border))
     };
     button.min_size(egui::vec2(118.0, 34.0)).corner_radius(8)
 }
@@ -986,14 +979,15 @@ fn destination_tile(
         },
     );
     if ui.is_rect_visible(rect) {
+        let pal = theme::current();
         let painter = ui.painter_at(rect);
         let selected = tile.selected == Some(true);
         let (fill, outline) = if selected {
-            (DEST_SELECT_BG, egui::Stroke::new(2.0, DEST_ACCENT))
+            (pal.selection, egui::Stroke::new(2.0, pal.accent))
         } else if response.hovered() {
-            (DEST_CARD_HOVER, egui::Stroke::new(1.5, DEST_ACCENT))
+            (pal.card_hover, egui::Stroke::new(1.5, pal.accent))
         } else {
-            (DEST_CARD, egui::Stroke::new(1.0, DEST_CARD_BORDER))
+            (pal.card, egui::Stroke::new(1.0, pal.border))
         };
         painter.rect_filled(rect, 10.0, fill);
         painter.rect_stroke(rect, 10.0, outline, egui::StrokeKind::Inside);
@@ -1024,7 +1018,7 @@ fn destination_tile(
             egui::pos2(left, rect.top() + 78.0),
             width - 16.0,
             14.0,
-            theme::TEXT,
+            if selected { pal.selection_text } else { pal.text },
         );
         if !tile.subtitle.is_empty() {
             paint_tile_label(
@@ -1034,7 +1028,7 @@ fn destination_tile(
                 egui::pos2(left, rect.top() + 96.0),
                 width - 16.0,
                 12.0,
-                theme::TEXT_DIM,
+                pal.text_muted,
             );
         }
     }
@@ -1067,12 +1061,13 @@ fn paint_thumbnail(
     if let Some(texture) = texture {
         egui::Image::new(texture).corner_radius(6.0).paint_at(ui, bounds);
     } else {
-        painter.rect_filled(bounds, 6.0, DEST_BTN);
+        let pal = theme::current();
+        painter.rect_filled(bounds, 6.0, pal.pill_bg);
         rustudio_engine::ti::paint(
             painter,
             bounds.shrink(bounds.width() * 0.28),
             placeholder,
-            DEST_TEXT_MUTED,
+            pal.text_muted,
         );
     }
 }

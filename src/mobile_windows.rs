@@ -26,7 +26,6 @@ use egui::{
     Align2, CornerRadius, CursorIcon, FontId, Id, Order, Pos2, Rect, Sense, Stroke,
     StrokeKind, UiBuilder, Vec2,
 };
-use rustudio_engine::theme;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Tab;
@@ -943,16 +942,18 @@ impl MobileWindowManager {
                         to_focus = Some(win_id.clone());
                     }
 
+                    let pal = crate::studio_ui::theme::current();
+
                     // Window container background & border.
                     let rounding = CornerRadius::same(WINDOW_CORNER_RADIUS);
                     let border_color = if is_focused {
-                        theme::ACCENT
+                        pal.accent
                     } else {
-                        theme::DIVIDER
+                        pal.border
                     };
                     let border_width = if is_focused { 1.5 } else { 1.0 };
 
-                    painter.rect_filled(win_rect, rounding, theme::PANEL);
+                    painter.rect_filled(win_rect, rounding, pal.panel);
 
                     // Title bar background.
                     let title_rect = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), title_h));
@@ -967,9 +968,9 @@ impl MobileWindowManager {
                         }
                     };
                     let title_bg = if is_focused {
-                        theme::PANEL_DARK
+                        pal.chrome
                     } else {
-                        theme::MENU_BAR
+                        pal.bar
                     };
                     painter.rect_filled(title_rect, title_rounding, title_bg);
 
@@ -979,7 +980,7 @@ impl MobileWindowManager {
                                 Pos2::new(title_rect.min.x, title_rect.max.y),
                                 Pos2::new(title_rect.max.x, title_rect.max.y),
                             ],
-                            Stroke::new(1.0, theme::DIVIDER),
+                            Stroke::new(1.0, pal.divider),
                         );
                     }
 
@@ -988,9 +989,9 @@ impl MobileWindowManager {
                     // Collapse/expand chevron indicator.
                     let chevron = if collapsed { "▸" } else { "▾" };
                     let chevron_color = if is_focused {
-                        theme::TEXT
+                        pal.text
                     } else {
-                        theme::TEXT_DIM
+                        pal.text_muted
                     };
                     painter.text(
                         layout.chevron_rect.center(),
@@ -1007,7 +1008,7 @@ impl MobileWindowManager {
                         Align2::LEFT_CENTER,
                         &title_text,
                         FontId::proportional(if self.touch_mode { 13.5 } else { 12.5 }),
-                        if is_focused { theme::TEXT } else { theme::TEXT_DIM },
+                        if is_focused { pal.text } else { pal.text_muted },
                     );
 
                     // Title-bar action button: Minimize (−).
@@ -1015,17 +1016,17 @@ impl MobileWindowManager {
                         .interact(layout.min_rect, ui.id().with("min_btn"), Sense::click())
                         .on_hover_text("Minimize panel");
                     let min_fill = if min_resp.is_pointer_button_down_on() {
-                        theme::ACTIVE_TAB
+                        pal.tab_active
                     } else if min_resp.hovered() {
-                        theme::HOVER_BG
+                        pal.hover
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.min_rect, CornerRadius::same(4), min_fill);
                     painter.rect_stroke(
                         layout.min_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1033,7 +1034,7 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "−",
                         FontId::proportional(if self.touch_mode { 15.0 } else { 13.5 }),
-                        theme::TEXT,
+                        pal.text,
                     );
                     if min_resp.clicked() {
                         to_minimize.push(win_id.clone());
@@ -1044,17 +1045,17 @@ impl MobileWindowManager {
                         .interact(layout.dock_rect, ui.id().with("dock_btn"), Sense::click())
                         .on_hover_text("Dock back into main layout");
                     let dock_fill = if dock_resp.is_pointer_button_down_on() {
-                        theme::ACTIVE_TAB
+                        pal.tab_active
                     } else if dock_resp.hovered() {
-                        theme::HOVER_BG
+                        pal.hover
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.dock_rect, CornerRadius::same(4), dock_fill);
                     painter.rect_stroke(
                         layout.dock_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1062,7 +1063,7 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "Dock",
                         FontId::proportional(if self.touch_mode { 11.5 } else { 10.5 }),
-                        theme::TEXT,
+                        pal.text,
                     );
                     if dock_resp.clicked() {
                         actions.push(MobileWindowAction::DockBack(tab_copy));
@@ -1073,18 +1074,19 @@ impl MobileWindowManager {
                     let close_resp = ui
                         .interact(layout.close_rect, ui.id().with("close_btn"), Sense::click())
                         .on_hover_text("Close panel");
+                    let close_hot = close_resp.hovered() || close_resp.is_pointer_button_down_on();
                     let close_fill = if close_resp.is_pointer_button_down_on() {
-                        theme::ERROR.gamma_multiply(0.55)
+                        pal.danger
                     } else if close_resp.hovered() {
-                        theme::ERROR.gamma_multiply(0.35)
+                        pal.danger.gamma_multiply(0.8)
                     } else {
-                        theme::PANEL_ALT
+                        pal.panel_alt
                     };
                     painter.rect_filled(layout.close_rect, CornerRadius::same(4), close_fill);
                     painter.rect_stroke(
                         layout.close_rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.0, theme::DIVIDER),
+                        Stroke::new(1.0, pal.border),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -1092,7 +1094,7 @@ impl MobileWindowManager {
                         Align2::CENTER_CENTER,
                         "×",
                         FontId::proportional(if self.touch_mode { 15.0 } else { 13.5 }),
-                        theme::TEXT,
+                        if close_hot { pal.text_on_accent } else { pal.text },
                     );
                     if close_resp.clicked() {
                         actions.push(MobileWindowAction::Closed(tab_copy));
@@ -1288,9 +1290,9 @@ impl MobileWindowManager {
 
                         // Draw subtle diagonal resize grip indicator in bottom-right corner.
                         let grip_color = if corner_resp.hovered() || corner_resp.dragged() {
-                            theme::ACCENT
+                            pal.accent
                         } else {
-                            theme::TEXT_DIM
+                            pal.text_dim
                         };
                         let grip_stroke = Stroke::new(1.25, grip_color);
                         for offset in [5.0_f32, 9.5, 14.0] {

@@ -15,7 +15,6 @@ use rbx_dom_weak::types::{Enum, Ref, Variant};
 
 use crate::app::Editor;
 use crate::studio_ui::InsertPopup;
-use rustudio_engine::theme;
 
 #[path = "studio_tools_panels.rs"]
 pub mod studio_tools_panels;
@@ -238,17 +237,18 @@ impl Editor {
 
     /// The Avatar Settings panel (Studio: File > Avatar Settings).
     pub fn avatar_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = crate::studio_ui::theme::current();
         ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(26.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new("Avatar Settings").strong().size(14.5));
+                ui.label(RichText::new("Avatar Settings").strong().size(14.5).color(pal.text));
                 ui.label(
                     RichText::new(
                         "Saved with the place (StarterPlayer.GameSettingsAvatar), so Play uses it here and in Roblox.",
                     )
-                    .color(theme::TEXT_DIM)
+                    .color(pal.text_muted)
                     .small(),
                 );
                 ui.add_space(10.0);
@@ -256,13 +256,13 @@ impl Editor {
                 // Section card: Avatar Type
                 let cur = self.avatar_type();
                 egui::Frame::new()
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                    .corner_radius(6.0)
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("Avatar Type").strong());
+                        ui.label(RichText::new("Avatar Type").strong().color(pal.text));
                         ui.add_space(6.0);
                         ui.add_enabled_ui(self.game.play.is_none(), |ui| {
                             for (idx, (label, v, tip)) in AVATAR_TYPES.iter().enumerate() {
@@ -271,30 +271,30 @@ impl Editor {
                                 }
                                 let selected = cur == *v;
                                 let row_fill = if selected {
-                                    theme::SELECT_BG
+                                    pal.selection
                                 } else {
-                                    theme::BG
+                                    pal.panel_alt
                                 };
                                 let row_stroke = if selected {
-                                    egui::Color32::from_rgb(0, 110, 230)
+                                    pal.accent
                                 } else {
-                                    theme::DIVIDER
+                                    pal.border
                                 };
                                 egui::Frame::new()
                                     .fill(row_fill)
                                     .stroke(egui::Stroke::new(1.0, row_stroke))
-                                    .corner_radius(5.0)
+                                    .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(10, 7))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         let r = ui
-                                            .radio(selected, RichText::new(*label).strong())
+                                            .radio(selected, RichText::new(*label).strong().color(if selected { pal.selection_text } else { pal.text }))
                                             .on_hover_text(*tip);
                                         self.ui_rects.insert(avatar_type_key(*v), r.rect);
                                         if r.clicked() {
                                             self.set_avatar_type(*v);
                                         }
-                                        ui.label(RichText::new(*tip).color(theme::TEXT_DIM).small());
+                                        ui.label(RichText::new(*tip).color(pal.text_muted).small());
                                     });
                             }
                         });
@@ -302,7 +302,7 @@ impl Editor {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("Stop Play mode to change Avatar Type.")
-                                    .color(theme::WARN)
+                                    .color(pal.warning)
                                     .small(),
                             );
                         }
@@ -314,24 +314,24 @@ impl Editor {
                 let (rig, source) = self.game.rig_choice();
                 let name = if rig == rustudio_engine::rig::RigType::R15 { "R15" } else { "R6" };
                 egui::Frame::new()
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                    .corner_radius(6.0)
+                    .fill(pal.card)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Next Play Rig:").strong());
+                            ui.label(RichText::new("Next Play Rig:").strong().color(pal.text));
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(0, 110, 230))
+                                .fill(pal.accent)
                                 .corner_radius(4.0)
                                 .inner_margin(egui::Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(name).strong().color(egui::Color32::WHITE).small());
+                                    ui.label(RichText::new(name).strong().color(pal.text_on_accent).small());
                                 });
                             ui.label(
                                 RichText::new(format!("(from the {})", source.label()))
-                                    .color(theme::TEXT_DIM)
+                                    .color(pal.text_muted)
                                     .small(),
                             );
                         });
@@ -379,10 +379,11 @@ impl Editor {
             .fixed_pos(clamped_pos)
             .show(ctx, |ui| {
                 ui.ctx().move_to_top(ui.layer_id());
+                let pal = crate::studio_ui::theme::current();
                 egui::Frame::popup(ui.style())
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
-                    .corner_radius(6.0)
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(8.0)
                     .show(ui, |ui| {
                     ui.set_width(popup_w);
                     let r = ui.add(
@@ -451,15 +452,15 @@ impl Editor {
                     }
                     egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
                         if !suggested.is_empty() {
-                            ui.label(RichText::new("Suggested").color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Suggested").color(pal.text_muted));
                             for &c in suggested {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
                                 if resp.hovered() {
-                                    ui.painter().rect_filled(r, 2.0, theme::HOVER_BG);
+                                    ui.painter().rect_filled(r, 4.0, pal.hover);
                                 }
                                 let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
                                 crate::icons::paint_class_icon(ui.painter(), icon, c);
-                                let col = if resp.hovered() { egui::Color32::WHITE } else { theme::TEXT };
+                                let col = pal.text;
                                 ui.painter().text(
                                     egui::pos2(r.min.x + 24.0, r.center().y),
                                     egui::Align2::LEFT_CENTER,
@@ -481,17 +482,17 @@ impl Editor {
                             if q.is_empty() {
                                 let k = cat(c);
                                 if k != last {
-                                    ui.label(RichText::new(&k).color(theme::TEXT_DIM));
+                                    ui.label(RichText::new(&k).color(pal.text_muted));
                                     last = k;
                                 }
                             }
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(230.0, 22.0), Sense::click());
                             if resp.hovered() {
-                                ui.painter().rect_filled(r, 2.0, theme::HOVER_BG);
+                                ui.painter().rect_filled(r, 4.0, pal.hover);
                             }
                             let icon = egui::Rect::from_min_size(r.min + Vec2::new(2.0, 3.0), Vec2::splat(16.0));
                             crate::icons::paint_class_icon(ui.painter(), icon, c);
-                            let col = if resp.hovered() { egui::Color32::WHITE } else { theme::TEXT };
+                            let col = pal.text;
                             ui.painter().text(
                                 egui::pos2(r.min.x + 24.0, r.center().y),
                                 egui::Align2::LEFT_CENTER,

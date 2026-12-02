@@ -673,3 +673,207 @@ fn plugin_touch_hits_3d_target_detects_offset_cone_handle_adornment() {
         "tapping offset ConeHandleAdornment must hit 3D plugin target (not camera orbit)"
     );
 }
+
+#[test]
+fn atomic_settings_recover_from_corrupt_json_and_allow_toolbar_creation() {
+    let tmp = std::env::temp_dir().join(format!("rs_plugin_corrupt_settings_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let key = "777001";
+    let settings_file = tmp
+        .join(settings::user_id().to_string())
+        .join("InstalledPlugins")
+        .join(key)
+        .join("settings.json");
+    std::fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+    // Simulate a sudden shutdown mid-write leaving truncated/corrupt JSON.
+    std::fs::write(&settings_file, r#"{ "theme": "dark", "broken":"#).unwrap();
+
+    // Point settings at our isolated temp directory.
+    let prev = std::env::var_os("RUSTUDIO_PLUGIN_DATA");
+    unsafe { std::env::set_var("RUSTUDIO_PLUGIN_DATA", &tmp) };
+    let _ = settings::take_warnings();
+
+    // Direct settings::get recovers gracefully and records a warning.
+    assert_eq!(settings::get(key, "theme"), None);
+    let warnings = settings::take_warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("corrupt")),
+        "expected corrupt settings warning, got {warnings:?}"
+    );
+
+    // A cloud plugin reading/writing settings must still reach CreateToolbar/CreateButton
+    // and replace the corrupt file atomically with valid JSON.
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let plugin_file = tmp.join("Emitter2D.lua");
+    std::fs::write(
+        &plugin_file,
+        r#"
+            local prev = plugin:GetSetting("theme")
+            plugin:SetSetting("theme", prev or "recovered")
+            local tb = plugin:CreateToolbar("Emitter2D")
+            tb:CreateButton("OpenEmitter2D", "Open Emitter2D", "", "Emitter2D")
+        "#,
+    )
+    .unwrap();
+    h.load(PluginSource::Cloud { asset_id: 777001, path: plugin_file }).unwrap();
+    frames(&mut h, &mut doc, 2);
+
+    let model = h.ui_model_for_edit(&doc);
+    let btns: Vec<&str> = model
+        .groups
+        .iter()
+        .filter(|g| g.name == "Emitter2D")
+        .flat_map(|g| g.buttons.iter().map(|b| b.id.as_str()))
+        .collect();
+    assert_eq!(btns, vec!["OpenEmitter2D"], "plugin must still register its toolbar after corrupt settings");
+    assert_eq!(settings::get(key, "theme"), Some(serde_json::Value::String("recovered".into())));
+
+    // Verify no leftover temp files remain alongside settings.json.
+    let leftovers: Vec<_> = std::fs::read_dir(settings_file.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "atomic write must not leave temp files: {leftovers:?}");
+
+    match prev {
+        Some(v) => unsafe { std::env::set_var("RUSTUDIO_PLUGIN_DATA", v) },
+        None => unsafe { std::env::remove_var("RUSTUDIO_PLUGIN_DATA") },
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn dynamic_load_reload_unload_updates_ribbon_buttons() {
+    let tmp = std::env::temp_dir().join(format!("rs_plugin_dynamic_reload_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let file = tmp.join("DynamicTool.lua");
+    std::fs::write(
+        &file,
+        r#"
+            local tb = plugin:CreateToolbar("DynBar")
+            tb:CreateButton("BtnV1", "Version 1", "", "V1")
+        "#,
+    )
+    .unwrap();
+
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let id = h.load(PluginSource::File(file.clone())).unwrap();
+    frames(&mut h, &mut doc, 1);
+
+    let ids = |h: &PluginHost, doc: &Document| -> Vec<String> {
+        h.ui_model_for_edit(doc)
+            .groups
+            .into_iter()
+            .filter(|g| g.name == "DynBar")
+            .flat_map(|g| g.buttons.into_iter().map(|b| b.id))
+            .collect()
+    };
+    assert_eq!(ids(&h, &doc), vec!["BtnV1"]);
+
+    // Update the plugin source on disk and dynamically reload without restarting Studio.
+    std::fs::write(
+        &file,
+        r#"
+            local tb = plugin:CreateToolbar("DynBar")
+            tb:CreateButton("BtnV2", "Version 2", "", "V2")
+        "#,
+    )
+    .unwrap();
+    h.reload(id);
+    frames(&mut h, &mut doc, 1);
+    assert_eq!(ids(&h, &doc), vec!["BtnV2"], "reloading must replace old toolbar buttons dynamically");
+
+    // Dynamically unload: toolbar buttons must vanish immediately.
+    h.unload(id);
+    frames(&mut h, &mut doc, 1);
+    assert!(ids(&h, &doc).is_empty(), "unloading must remove plugin toolbar buttons immediately");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn task_spawn_and_defer_toolbar_registration_works_dynamically() {
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(src(
+        "AsyncToolbar",
+        r#"
+            task.defer(function()
+                local tb = plugin:CreateToolbar("DeferredBar")
+                local b = tb:CreateButton("DefBtn", "Deferred", "", "Def")
+                b.Click:Connect(function() print("def_clicked") end)
+            end)
+            task.spawn(function()
+                task.wait()
+                local tb = plugin:CreateToolbar("SpawnedBar")
+                local b = tb:CreateButton("SpBtn", "Spawned", "", "Sp")
+                b.Click:Connect(function() print("spawn_clicked") end)
+            end)
+        "#,
+    ))
+    .unwrap();
+
+    // Tick enough frames for task.defer and task.wait() inside task.spawn to complete.
+    frames(&mut h, &mut doc, 3);
+    let model = h.ui_model_for_edit(&doc);
+    let groups: Vec<(String, Vec<String>)> = model
+        .groups
+        .iter()
+        .map(|g| (g.name.clone(), g.buttons.iter().map(|b| b.id.clone()).collect()))
+        .collect();
+    assert!(
+        groups.contains(&("DeferredBar".into(), vec!["DefBtn".into()])),
+        "task.defer toolbar button missing: {groups:?}"
+    );
+    assert!(
+        groups.contains(&("SpawnedBar".into(), vec!["SpBtn".into()])),
+        "task.spawn yielded toolbar button missing: {groups:?}"
+    );
+
+    h.trigger(Trigger::Button("SpawnedBar".into(), "SpBtn".into()));
+    frames(&mut h, &mut doc, 1);
+    let out: Vec<String> = h.take_log().into_iter().map(|(_, s)| s).collect();
+    assert!(out.iter().any(|l| l.contains("spawn_clicked")), "spawned button click did not fire: {out:?}");
+}
+
+#[test]
+fn studio_service_is_plugin_installed_reports_loaded_cloud_plugins() {
+    let tmp = std::env::temp_dir().join(format!("rs_plugin_is_installed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cloud_file = tmp.join("Emitter2D.lua");
+    std::fs::write(&cloud_file, r#"plugin:CreateToolbar("Emitter2D"):CreateButton("Open", "tip", "", "Open")"#).unwrap();
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("Script").with_name("Loader").with_property(
+            "Source",
+            r#"
+                local ss = game:GetService("StudioService")
+                print("cloud_installed", ss:IsPluginInstalled(884422))
+                print("other_installed", ss:IsPluginInstalled(999999991))
+            "#,
+        ),
+    );
+    let builtin_file = tmp.join("ToolboxCheck.rbxm");
+    let mut bytes = Vec::new();
+    let kids = dom.root().children().to_vec();
+    rbx_binary::to_writer(&mut bytes, &dom, &kids).unwrap();
+    std::fs::write(&builtin_file, bytes).unwrap();
+
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(PluginSource::Cloud { asset_id: 884422, path: cloud_file }).unwrap();
+    h.load(PluginSource::BuiltIn(builtin_file)).unwrap();
+    frames(&mut h, &mut doc, 1);
+    let out: Vec<String> = h.take_log().into_iter().map(|(_, s)| s).collect();
+    assert!(out.iter().any(|l| l.contains("cloud_installed true")), "expected IsPluginInstalled(884422) == true, got {out:?}");
+    assert!(out.iter().any(|l| l.contains("other_installed false")), "expected IsPluginInstalled(999999991) == false, got {out:?}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

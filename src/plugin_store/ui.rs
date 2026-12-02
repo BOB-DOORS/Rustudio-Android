@@ -258,16 +258,51 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             if p.moderated {
                 ui.label(RichText::new("This plugin was moderated.").small().color(theme::ERROR));
             }
+            let busy = m.busy.contains(&p.id);
+            let has_error = m.errors.contains_key(&p.id);
             if !p.present && p.kind == PluginKind::Installed {
-                let t = if m.busy.contains(&p.id) { "Downloading…" } else { "Not downloaded yet (turn it on to download)" };
-                ui.label(RichText::new(t).small().color(theme::TEXT_DIM));
+                let (t, col) = if busy {
+                    ("Downloading / repairing…", theme::TEXT_DIM)
+                } else if p.enabled {
+                    ("Plugin file missing or damaged — click Repair to re-download.", theme::WARN)
+                } else {
+                    ("Not downloaded yet (turn it on to download)", theme::TEXT_DIM)
+                };
+                ui.label(RichText::new(t).small().color(col));
             }
             if let Some(e) = m.errors.get(&p.id) {
-                ui.label(RichText::new(e).small().color(theme::ERROR));
+                ui.add(egui::Label::new(RichText::new(format!("Error: {e}")).small().color(theme::ERROR)).wrap());
+            }
+            if p.present && p.enabled || p.kind == PluginKind::Installed {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if p.present && p.enabled {
+                        if ui.add_enabled(!busy, egui::Button::new(RichText::new("Reload").small())).clicked() {
+                            m.reload(&p.id);
+                        }
+                    }
+                    if let (PluginKind::Installed, Some(aid)) = (p.kind, p.asset_id) {
+                        let label = if busy {
+                            "Repairing…"
+                        } else if !p.present || has_error {
+                            "Repair"
+                        } else {
+                            "Reinstall"
+                        };
+                        if ui
+                            .add_enabled(!busy && client.is_some(), egui::Button::new(RichText::new(label).small()))
+                            .on_hover_text("Re-download and reload this plugin")
+                            .clicked()
+                        {
+                            m.repair(client.clone(), aid);
+                        }
+                    }
+                });
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             ui.add_space(4.0);
+            let busy = m.busy.contains(&p.id);
             let dots = ui.add(egui::Button::new("···").min_size(Vec2::new(28.0, 28.0)));
             egui::Popup::menu(&dots).show(|ui| {
                 if ui.button("Details").clicked() {
@@ -277,8 +312,18 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
                     }
                     ui.close();
                 }
+                if ui.add_enabled(p.present && !busy, egui::Button::new("Reload")).clicked() {
+                    m.reload(&p.id);
+                    ui.close();
+                }
                 match p.kind {
                     PluginKind::Installed => {
+                        if let Some(aid) = p.asset_id {
+                            if ui.add_enabled(!busy && client.is_some(), egui::Button::new("Reinstall / Repair")).clicked() {
+                                m.repair(client.clone(), aid);
+                                ui.close();
+                            }
+                        }
                         if ui.button("Uninstall").clicked() {
                             m.ui.confirm_remove = Some(p.id.clone());
                             ui.close();
@@ -417,7 +462,9 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
         }
     });
     ui.separator();
-    let installed: std::collections::HashSet<u64> = m.store.list().iter().filter_map(|p| p.asset_id).collect();
+    let list = m.store.list();
+    let installed_healthy: std::collections::HashSet<u64> = list.iter().filter(|p| p.present).filter_map(|p| p.asset_id).collect();
+    let installed_broken: std::collections::HashSet<u64> = list.iter().filter(|p| !p.present).filter_map(|p| p.asset_id).collect();
     let hits = match &m.search {
         Some((_, Ok(page))) => page.hits.clone(),
         Some((_, Err(e))) => {
@@ -436,10 +483,14 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let id = super::cloud_id(h.id);
-                    if installed.contains(&h.id) {
+                    if installed_healthy.contains(&h.id) {
                         ui.label(RichText::new("Installed").small().color(theme::TEXT_DIM));
                     } else if m.busy.contains(&id) {
                         ui.spinner();
+                    } else if installed_broken.contains(&h.id) {
+                        if ui.add_enabled(client.is_some(), egui::Button::new("Repair")).clicked() {
+                            m.repair(client.clone(), h.id);
+                        }
                     } else if h.is_free {
                         if ui.button("Install").clicked() {
                             m.install(client.clone(), h.id);

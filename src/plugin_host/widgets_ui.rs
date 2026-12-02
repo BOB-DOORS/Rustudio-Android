@@ -280,31 +280,50 @@ fn load_saved() -> HashMap<String, Saved> {
     let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
         return HashMap::new();
     };
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let text = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            crate::plugin_host::settings::push_warning(format!(
+                "Could not read plugin widget layout {}: {e}; using defaults",
+                p.display()
+            ));
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::plugin_host::settings::push_warning(format!(
+                "Plugin widget layout {} is corrupt ({e}); recovering with defaults",
+                p.display()
+            ));
+            HashMap::new()
+        }
+    }
 }
 
 /// Where a plain interactive run keeps it (set by the editor: next to
 /// layout.json); None for test runs.
 static PERSIST: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Writes this session's widget states (Studio: at a graceful exit).
+/// Atomically writes this session's widget states (both on state change and at exit)
+/// so sudden shutdowns never corrupt `plugin_widgets.json`.
 pub fn save_layout() {
     let Some(p) = layout_path().or_else(|| PERSIST.lock().ok().and_then(|g| g.clone())) else {
         return;
     };
-    let r = reg();
-    let mut all = r.saved.clone().unwrap_or_else(load_saved);
-    for (k, v) in &r.now {
-        all.insert(k.clone(), v.clone());
-    }
-    if let Ok(s) = serde_json::to_string_pretty(&all) {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    let all = {
+        let mut r = reg();
+        let mut all = r.saved.clone().unwrap_or_else(load_saved);
+        for (k, v) in &r.now {
+            all.insert(k.clone(), v.clone());
         }
-        let _ = std::fs::write(p, s);
+        r.saved = Some(all.clone());
+        all
+    };
+    if let Ok(s) = serde_json::to_string_pretty(&all) {
+        let _ = crate::plugin_host::settings::write_atomic(&p, s.as_bytes());
     }
 }
 
@@ -913,6 +932,7 @@ impl Editor {
         if self.plugin_ui.text_focus.is_some_and(|n| self.plugin_ui.slots.get(n as usize).is_none_or(|s| !s.want)) {
             self.plugin_ui.text_focus = None;
         }
+        let mut layout_changed = false;
         {
             let mut r = reg();
             for (i, t, en) in titles {
@@ -923,9 +943,17 @@ impl Editor {
                 // (Play's widgets are not restored: only the edit layout is kept)
                 if s.r.is_some() && s.at == Where::Edit {
                     let docked = s.state != "Float";
-                    r.now.insert(s.key.clone(), Saved { enabled: en, docked });
+                    let next = Saved { enabled: en, docked };
+                    let prev = r.now.get(&s.key);
+                    if prev.is_none_or(|p| p.enabled != next.enabled || p.docked != next.docked) {
+                        r.now.insert(s.key.clone(), next);
+                        layout_changed = true;
+                    }
                 }
             }
+        }
+        if layout_changed {
+            save_layout();
         }
         // Retry any `plugin-widget:` actions that woke a deferred plugin and
         // were waiting for its DockWidget slot to appear.

@@ -202,11 +202,68 @@ pub fn grid(w: f32, min: f32) -> (usize, f32) {
     (cols, cell)
 }
 
+/// Action associated with the Toolbox primary button for a plugin asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PluginMainAction {
+    Install,
+    Reinstall,
+    Enable,
+    Reload,
+    Installing,
+    Installed,
+}
+
+/// Returns true iff the plugin's file is present on disk and non-empty.
+/// Catches missing files and 0-byte truncated files left behind by sudden shutdowns.
+pub(super) fn plugin_file_healthy(p: &crate::plugin_store::PluginSource) -> bool {
+    p.present && std::fs::metadata(&p.path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Computes the primary button `(label, enabled, action)` for a plugin asset in Toolbox.
+pub(super) fn plugin_main_button(
+    a: &Asset,
+    busy: bool,
+    store_entry: Option<&crate::plugin_store::PluginSource>,
+    loaded_in_host: bool,
+    loading_on: bool,
+    owned: bool,
+) -> (String, bool, PluginMainAction) {
+    if busy {
+        return ("Installing…".into(), false, PluginMainAction::Installing);
+    }
+    if let Some(p) = store_entry {
+        if !plugin_file_healthy(p) {
+            return ("Reinstall".into(), true, PluginMainAction::Reinstall);
+        }
+        if p.moderated {
+            return ("Moderated".into(), false, PluginMainAction::Installed);
+        }
+        if !p.enabled {
+            return ("Enable".into(), true, PluginMainAction::Enable);
+        }
+        if loading_on && !loaded_in_host {
+            return ("Reload".into(), true, PluginMainAction::Reload);
+        }
+        return ("Installed".into(), false, PluginMainAction::Installed);
+    }
+    let label = if owned {
+        "Install".into()
+    } else if !a.price.is_free() && a.price != Price::Unknown {
+        format!("Buy {}", a.price.label(false))
+    } else {
+        "Get".into()
+    };
+    (label, true, PluginMainAction::Install)
+}
+
 /// What a card / page asks the editor to do.
 enum Cmd {
     /// A search suggestion chosen (its query in its category).
     Choose(super::Suggestion),
     Insert(u64),
+    ReinstallPlugin(u64),
+    EnablePlugin(u64),
+    ReloadPlugin(u64),
     Open(u64),
     Nav(Nav),
     Back,
@@ -263,6 +320,9 @@ impl Editor {
                     self.toolbox_insert(id, Target::Click);
                 }
             }
+            Cmd::ReinstallPlugin(id) => self.toolbox_reinstall_plugin(id),
+            Cmd::EnablePlugin(id) => self.toolbox_enable_plugin(id),
+            Cmd::ReloadPlugin(id) => self.toolbox_reload_plugin(id),
             Cmd::Open(id) => {
                 tb.want_details(vec![id]);
                 tb.want_favorites(id);
@@ -1272,10 +1332,25 @@ impl Editor {
         if more.clicked() {
             self.toolbox.ui.more_menu = !self.toolbox.ui.more_menu;
         }
+        let cid = crate::plugin_store::cloud_id(id);
+        let plugin_in_store = kind == Kind::Plugin && self.plugin_store.store.get(&cid).is_some();
+        let plugin_busy = kind == Kind::Plugin && self.plugin_store.busy.contains(&cid);
         if self.toolbox.ui.more_menu {
-            let pos = more.rect.left_top() - Vec2::new(0.0, 112.0);
+            let menu_h = if plugin_in_store { 172.0 } else { 112.0 };
+            let pos = more.rect.left_top() - Vec2::new(0.0, menu_h);
             let area = toolbox_popup(&f, "tbmore", pos, |ui| {
                 ui.set_width(150.0);
+                if plugin_in_store {
+                    if ui.add_enabled(!plugin_busy, egui::Button::new("Reinstall Plugin")).clicked() {
+                        cmds.push(Cmd::ReinstallPlugin(id));
+                        self.toolbox.ui.more_menu = false;
+                    }
+                    if ui.add_enabled(!plugin_busy, egui::Button::new("Reload Plugin")).clicked() {
+                        cmds.push(Cmd::ReloadPlugin(id));
+                        self.toolbox.ui.more_menu = false;
+                    }
+                    ui.separator();
+                }
                 if ui.button("Copy Link").clicked() {
                     cmds.push(Cmd::Copy(super::api::store_url(id, kind)));
                     self.toolbox.ui.more_menu = false;
@@ -1297,37 +1372,65 @@ impl Editor {
                 self.toolbox.ui.more_menu = false;
             }
         }
-        let (label, enabled) = self.main_button(&a, kind);
+        let (label, enabled, plugin_action) = self.main_button(&a, kind);
         let bw = (f.available_width() - 8.0).max(60.0);
         let b = f.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).font(bold(13.0)).color(current_pal().text_on_accent)).fill(current_pal().accent).min_size(Vec2::new(bw, 30.0)));
         if b.clicked() {
-            cmds.push(Cmd::Insert(id));
+            match plugin_action {
+                Some(PluginMainAction::Reinstall) => cmds.push(Cmd::ReinstallPlugin(id)),
+                Some(PluginMainAction::Enable) => cmds.push(Cmd::EnablePlugin(id)),
+                Some(PluginMainAction::Reload) => cmds.push(Cmd::ReloadPlugin(id)),
+                _ => cmds.push(Cmd::Insert(id)),
+            }
         }
         ui.allocate_rect(avail, Sense::hover());
     }
 
-    /// Insert / Install / Installed / Get / Buy, as the account stands.
-    fn main_button(&self, a: &Asset, kind: Kind) -> (String, bool) {
+    /// Returns whether a cloud plugin is currently loaded in the runtime and not
+    /// in a failed/stopped state inside `PluginHost`.
+    pub(super) fn plugin_loaded_in_host(&self, asset_id: u64) -> bool {
+        let cid = crate::plugin_store::cloud_id(asset_id);
+        if !self.plugin_store.runtime.loaded().contains(&cid) {
+            return false;
+        }
+        let failed_in_host = self.plugins.loaded().iter().any(|info| {
+            matches!(
+                info.source,
+                crate::plugin_host::PluginSource::Cloud { asset_id: aid, .. } if aid == asset_id
+            ) && !info.running
+                && !info.errors.is_empty()
+        });
+        !failed_in_host
+    }
+
+    /// Insert / Install / Reinstall / Enable / Reload / Installed / Get / Buy, as the account stands.
+    fn main_button(&self, a: &Asset, kind: Kind) -> (String, bool, Option<PluginMainAction>) {
         if kind == Kind::Plugin {
-            let installed = self.plugin_store.store.get(&crate::plugin_store::cloud_id(a.id)).is_some();
-            if self.plugin_store.busy.contains(&crate::plugin_store::cloud_id(a.id)) {
-                return ("Installing…".into(), false);
-            }
-            if installed {
-                return ("Installed".into(), false);
-            }
+            let cid = crate::plugin_store::cloud_id(a.id);
+            let busy = self.plugin_store.busy.contains(&cid);
+            let store_entry = self.plugin_store.store.get(&cid);
+            let loaded_in_host = self.plugin_loaded_in_host(a.id);
+            let loading_on = self.plugin_store.loading_on();
             let owned = self.toolbox.owned.get(&a.id).copied().unwrap_or(false);
-            return (if owned || !a.price.is_free() && a.price != Price::Unknown { if owned { "Install".into() } else { format!("Buy {}", a.price.label(false)) } } else { "Get".into() }, true);
+            let (label, enabled, action) = plugin_main_button(
+                a,
+                busy,
+                store_entry.as_ref(),
+                loaded_in_host,
+                loading_on,
+                owned,
+            );
+            return (label, enabled, Some(action));
         }
         if let Price::Cents(_) = a.price {
             if !self.toolbox.owned.get(&a.id).copied().unwrap_or(false) {
-                return (format!("Buy {}", a.price.label(false)), true);
+                return (format!("Buy {}", a.price.label(false)), true, None);
             }
         }
         if self.toolbox.inserts.iter().any(|j| j.id == a.id) {
-            return ("Inserting…".into(), false);
+            return ("Inserting…".into(), false, None);
         }
-        (kind.action().into(), a.type_id != 0 || a.id != 0)
+        (kind.action().into(), a.type_id != 0 || a.id != 0, None)
     }
 
     fn asset_media(&mut self, ui: &mut egui::Ui, a: &Asset, kind: Kind, three_d: bool, w: f32, cmds: &mut Vec<Cmd>) {
@@ -1566,10 +1669,23 @@ impl Editor {
                             cmds.push(Cmd::Insert(id));
                         }
                         let tip = format!("{}\n{} · {}", a.name, kind.noun(), id);
+                        let tile_cid = crate::plugin_store::cloud_id(id);
+                        let tile_plugin_installed = kind == Kind::Plugin && self.plugin_store.store.get(&tile_cid).is_some();
+                        let tile_plugin_busy = kind == Kind::Plugin && self.plugin_store.busy.contains(&tile_cid);
                         resp.context_menu(|ui| {
                             if ui.button(kind.action()).clicked() {
                                 cmds.push(Cmd::Insert(id));
                                 ui.close();
+                            }
+                            if tile_plugin_installed {
+                                if ui.add_enabled(!tile_plugin_busy, egui::Button::new("Reinstall Plugin")).clicked() {
+                                    cmds.push(Cmd::ReinstallPlugin(id));
+                                    ui.close();
+                                }
+                                if ui.add_enabled(!tile_plugin_busy, egui::Button::new("Reload Plugin")).clicked() {
+                                    cmds.push(Cmd::ReloadPlugin(id));
+                                    ui.close();
+                                }
                             }
                             if ui.button("View details").clicked() {
                                 self.toolbox.st.tab = Tab::Store;
@@ -1987,5 +2103,135 @@ mod tests {
         assert_eq!(super::grid(60.0, 88.0).0, 1);
         let (c, w) = super::grid(600.0, 88.0);
         assert!((c as f32 * w + (c as f32 - 1.0) * 8.0 - 600.0).abs() < 0.01);
+    }
+
+    fn make_plugin_source(asset_id: u64, path: std::path::PathBuf, present: bool, enabled: bool) -> crate::plugin_store::PluginSource {
+        crate::plugin_store::PluginSource {
+            id: crate::plugin_store::cloud_id(asset_id),
+            name: "Emitter2D".into(),
+            kind: crate::plugin_store::PluginKind::Installed,
+            path,
+            enabled,
+            asset_id: Some(asset_id),
+            version: Some(1),
+            latest_version: Some(1),
+            creator: Some("Creator".into()),
+            updated: None,
+            moderated: false,
+            auto_update: false,
+            present,
+            settings_path: std::path::PathBuf::from("settings.json"),
+        }
+    }
+
+    #[test]
+    fn plugin_button_healthy_installed() {
+        let dir = std::env::temp_dir().join(format!("rustudio_tb_test_healthy_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("Plugin.rbxm");
+        std::fs::write(&file, b"<roblox!>test-payload").unwrap();
+
+        let asset = super::Asset { id: 12345, price: super::Price::Free, ..Default::default() };
+        let src = make_plugin_source(12345, file.clone(), true, true);
+
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src), true, true, true);
+        assert_eq!(label, "Installed");
+        assert!(!enabled);
+        assert_eq!(action, super::PluginMainAction::Installed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_button_missing_or_zero_byte_file_shows_reinstall_enabled() {
+        let dir = std::env::temp_dir().join(format!("rustudio_tb_test_missing_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let asset = super::Asset { id: 23456, price: super::Price::Free, ..Default::default() };
+
+        // Case 1: present == false (missing file on disk)
+        let missing = dir.join("missing.rbxm");
+        let src_missing = make_plugin_source(23456, missing, false, true);
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src_missing), false, true, true);
+        assert_eq!(label, "Reinstall");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Reinstall);
+
+        // Case 2: present == true, but file on disk is 0 bytes (e.g. sudden shutdown truncation)
+        let empty = dir.join("empty.rbxm");
+        std::fs::write(&empty, b"").unwrap();
+        let src_empty = make_plugin_source(23456, empty, true, true);
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src_empty), false, true, true);
+        assert_eq!(label, "Reinstall");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Reinstall);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_button_disabled_shows_enable_enabled() {
+        let dir = std::env::temp_dir().join(format!("rustudio_tb_test_disabled_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("Plugin.rbxm");
+        std::fs::write(&file, b"<roblox!>test-payload").unwrap();
+
+        let asset = super::Asset { id: 34567, price: super::Price::Free, ..Default::default() };
+        let src = make_plugin_source(34567, file, true, false);
+
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src), false, true, true);
+        assert_eq!(label, "Enable");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Enable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_button_unloaded_in_host_shows_reload_enabled() {
+        let dir = std::env::temp_dir().join(format!("rustudio_tb_test_reload_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("Plugin.rbxm");
+        std::fs::write(&file, b"<roblox!>test-payload").unwrap();
+
+        let asset = super::Asset { id: 45678, price: super::Price::Free, ..Default::default() };
+        let src = make_plugin_source(45678, file, true, true);
+
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src), false, true, true);
+        assert_eq!(label, "Reload");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Reload);
+
+        // When global plugin loading is off, healthy + enabled reports Installed.
+        let (label, enabled, action) = super::plugin_main_button(&asset, false, Some(&src), false, false, true);
+        assert_eq!(label, "Installed");
+        assert!(!enabled);
+        assert_eq!(action, super::PluginMainAction::Installed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_button_not_installed_and_busy_states() {
+        let free = super::Asset { id: 56789, price: super::Price::Free, ..Default::default() };
+        let (label, enabled, action) = super::plugin_main_button(&free, false, None, false, true, true);
+        assert_eq!(label, "Install");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Install);
+
+        let (label, enabled, action) = super::plugin_main_button(&free, false, None, false, true, false);
+        assert_eq!(label, "Get");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Install);
+
+        let paid = super::Asset { id: 67890, price: super::Price::Cents(499), ..Default::default() };
+        let (label, enabled, action) = super::plugin_main_button(&paid, false, None, false, true, false);
+        assert_eq!(label, "Buy $4.99");
+        assert!(enabled);
+        assert_eq!(action, super::PluginMainAction::Install);
+
+        let (label, enabled, action) = super::plugin_main_button(&free, true, None, false, true, true);
+        assert_eq!(label, "Installing…");
+        assert!(!enabled);
+        assert_eq!(action, super::PluginMainAction::Installing);
     }
 }

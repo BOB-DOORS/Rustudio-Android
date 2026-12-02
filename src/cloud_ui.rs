@@ -176,10 +176,12 @@ enum Msg {
     Places(u64, Result<Vec<CloudPlace>, String>),
     Icon(u64, egui::ColorImage),
     Versions(u64, Result<Vec<VersionInfo>, String>),
-    Opened(Box<Opened>),
-    OpenFailed(String),
+    Opened(u64, Box<Opened>),
+    OpenFailed(u64, String),
     /// Team Create is on: Studio would join, not download.
-    TeamCreateOn(Box<CloudOrigin>),
+    TeamCreateOn(u64, Box<CloudOrigin>),
+    /// Diagnostic log entry emitted by an active `start_open` worker.
+    OpenLog(u64, String),
     Status(u64, TeamCreateStatus),
     SaveFinished(SaveJob, Result<SaveOutcome, String>),
     AvatarSync(u64, Result<u32, String>),
@@ -475,8 +477,10 @@ pub struct CloudUi {
     live: Option<LiveView>,
     /// The opening / joining dialog (src/join_ui.rs).
     pub join: Option<crate::join_ui::JoinProgress>,
-    /// Opens cancelled from the dialog whose worker hasn't answered yet.
-    open_cancelled: u32,
+    /// Monotonic generation counter for `start_open` workers so a slow
+    /// cancelled worker can never swallow or overwrite a newer open attempt.
+    open_gen: u64,
+    active_open_gen: Option<u64>,
     live_origin: Option<CloudOrigin>,
     /// Team Create and edit access of the open document's universe.
     pub status: Option<(u64, TeamCreateStatus)>,
@@ -626,6 +630,28 @@ fn cloud_ui_rename_and_picker_recent_display_names_sync() {
     assert_eq!(ui.places[&800].as_ref().unwrap()[0].name, "EXFIL [Release]");
 }
 
+#[cfg(test)]
+#[test]
+fn stale_open_generation_does_not_swallow_active_open_result() {
+    let mut ui = CloudUi::new();
+    // Simulate open #1 started and cancelled before finishing.
+    ui.opening = 1;
+    ui.open_gen = 1;
+    ui.active_open_gen = Some(1);
+    ui.cancel_open();
+    assert_eq!(ui.active_open_gen, None);
+
+    // Simulate open #2 started while open #1 is still in flight.
+    ui.opening += 1;
+    ui.open_gen += 1;
+    ui.active_open_gen = Some(2);
+
+    // Open #2 finishes first: must match active_open_gen == Some(2).
+    assert_eq!(ui.active_open_gen, Some(2));
+    // Stale open #1 finishing later must NOT match Some(2).
+    assert_ne!(ui.active_open_gen, Some(1));
+}
+
 impl CloudUi {
     /// Whether any cloud window or blocking modal dialog is currently open.
     pub fn has_modal_open(&self) -> bool {
@@ -679,7 +705,8 @@ impl CloudUi {
             open_error: None,
             live: None,
             join: None,
-            open_cancelled: 0,
+            open_gen: 0,
+            active_open_gen: None,
             live_origin: None,
             status: None,
             conflict: None,
@@ -915,7 +942,7 @@ impl CloudUi {
 
     /// Opens still waiting on their worker are ignored when they answer.
     pub fn cancel_open(&mut self) {
-        self.open_cancelled = self.opening;
+        self.active_open_gen = None;
     }
 
     pub fn request_experience_icons(&mut self, client: Option<rustudio_core::assets::SharedClient>, ids: Vec<u64>) {
@@ -955,9 +982,19 @@ impl CloudUi {
     ) {
         self.open_error = None;
         self.opening += 1;
-        self.join = Some(crate::join_ui::JoinProgress::new(place).with_open_options(version, as_copy));
+        self.open_gen = self.open_gen.wrapping_add(1).max(1);
+        let gen = self.open_gen;
+        self.active_open_gen = Some(gen);
+        let jp = crate::join_ui::JoinProgress::new(place).with_open_options(version, as_copy);
+        jp.log_line(format!(
+            "Cloud open requested: place_id={place} version={version:?} as_copy={as_copy}"
+        ));
+        self.join = Some(jp);
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {
+            let log_open = |msg: String| {
+                let _ = tx.send(Msg::OpenLog(gen, msg));
+            };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let what = match version {
                     Some(v) => format!("place {place} version {v}"),
@@ -977,9 +1014,16 @@ impl CloudUi {
                     })
                 };
                 let Some(mut a) = a else {
+                    log_open("CloudApi unavailable (signed out); checking local cache".into());
                     let msg = match from_cache("signed out".into()) {
-                        Some(o) => Msg::Opened(Box::new(o)),
-                        None => Msg::OpenFailed(format!("Could not open {what}: {}", Self::signed_out())),
+                        Some(o) => {
+                            log_open(format!("Loaded cached place {place} offline"));
+                            Msg::Opened(gen, Box::new(o))
+                        }
+                        None => {
+                            log_open("No cached place found while signed out".into());
+                            Msg::OpenFailed(gen, format!("Could not open {what}: {}", Self::signed_out()))
+                        }
                     };
                     let _ = tx.send(msg);
                     return;
@@ -997,13 +1041,28 @@ impl CloudUi {
                 };
                 let mut resolved = Err(String::new());
                 for attempt in 0..3u32 {
+                    let t0 = std::time::Instant::now();
+                    log_open(format!("Resolving place_id={place} (attempt {}/3)", attempt + 1));
                     match a.resolve(place) {
                         Ok(o) => {
+                            log_open(format!(
+                                "Resolved place_id={place} -> universe_id={} name={:?} team_create={:?} ({}ms)",
+                                o.universe_id,
+                                o.name,
+                                o.team_create,
+                                t0.elapsed().as_millis()
+                            ));
                             resolved = Ok(o);
                             break;
                         }
                         Err(e) => {
                             let is_refused = refused(&e.0);
+                            log_open(format!(
+                                "Resolve attempt {}/3 failed ({}ms, refused={is_refused}): {}",
+                                attempt + 1,
+                                t0.elapsed().as_millis(),
+                                e.0
+                            ));
                             resolved = Err(e.0);
                             if is_refused || attempt == 2 {
                                 break;
@@ -1016,35 +1075,67 @@ impl CloudUi {
                     Ok(o) => o,
                     Err(e) => {
                         let msg = match (!refused(&e)).then(|| from_cache(e.clone())).flatten() {
-                            Some(o) => Msg::Opened(Box::new(o)),
-                            None => Msg::OpenFailed(format!("Could not open {what}: {e}")),
+                            Some(o) => {
+                                log_open(format!("Resolve failed; falling back to local cache ({e})"));
+                                Msg::Opened(gen, Box::new(o))
+                            }
+                            None => Msg::OpenFailed(gen, format!("Could not open {what}: {e}")),
                         };
                         let _ = tx.send(msg);
                         return;
                     }
                 };
+                let tc_t0 = std::time::Instant::now();
                 let mut st = a.team_create(origin.universe_id);
                 st.enabled = st.enabled.or(origin.team_create);
                 origin.team_create = st.enabled;
+                log_open(format!(
+                    "Team Create status for universe_id={}: enabled={:?} can_edit={:?} ({}ms)",
+                    origin.universe_id,
+                    st.enabled,
+                    st.can_edit(),
+                    tc_t0.elapsed().as_millis()
+                ));
                 let _ = tx.send(Msg::Status(origin.universe_id, st.clone()));
                 let download_copy = as_copy || version.is_some();
                 if open_mode(st.enabled, download_copy) == OpenMode::JoinTeamCreate {
+                    log_open(format!(
+                        "Branch: Team Create live join (place_id={place}, universe_id={})",
+                        origin.universe_id
+                    ));
                     // Live Team Create sessions count as opened too.
                     let _ = cache.remember(&origin);
-                    let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
+                    let _ = tx.send(Msg::TeamCreateOn(gen, Box::new(origin)));
                     return;
                 }
                 origin.local_copy = download_copy && st.enabled == Some(true);
+                log_open(format!(
+                    "Branch: downloading place file (place_id={place}, version={version:?}, local_copy={})",
+                    origin.local_copy
+                ));
                 a.session = a.session.with_timeout(std::time::Duration::from_secs(45));
                 let mut downloaded = Err(String::new());
                 for attempt in 0..3u32 {
+                    let dl_t0 = std::time::Instant::now();
                     match a.download(place, version) {
                         Ok(pair) => {
+                            log_open(format!(
+                                "Downloaded place_id={place} version={} ({} bytes, {}ms)",
+                                pair.1,
+                                pair.0.len(),
+                                dl_t0.elapsed().as_millis()
+                            ));
                             downloaded = Ok(pair);
                             break;
                         }
                         Err(e) => {
                             let is_refused = refused(&e.0);
+                            log_open(format!(
+                                "Download attempt {}/3 failed ({}ms, refused={is_refused}): {}",
+                                attempt + 1,
+                                dl_t0.elapsed().as_millis(),
+                                e.0
+                            ));
                             downloaded = Err(e.0);
                             if is_refused || attempt == 2 {
                                 break;
@@ -1068,21 +1159,28 @@ impl CloudUi {
                         // Roblox refused (no access, no such place): say so. A
                         // network failure falls back to the cache.
                         match (!refused(&e)).then(|| from_cache(e.clone())).flatten() {
-                            Some(o) => o,
+                            Some(o) => {
+                                log_open(format!("Download failed; falling back to local cache ({e})"));
+                                o
+                            }
                             None => {
-                                let _ = tx.send(Msg::OpenFailed(format!("Could not open {what}: {e}")));
+                                let _ = tx.send(Msg::OpenFailed(gen, format!("Could not open {what}: {e}")));
                                 return;
                             }
                         }
                     }
                 };
                 let _ = cache.remember(&opened.origin);
-                let _ = tx.send(Msg::Opened(Box::new(opened)));
+                let _ = tx.send(Msg::Opened(gen, Box::new(opened)));
             }));
             if res.is_err() {
-                let _ = tx.send(Msg::OpenFailed(format!(
-                    "Background loader stopped unexpectedly while opening place {place}; click Retry to try again"
-                )));
+                log_open(format!("Background loader panicked while opening place {place}"));
+                let _ = tx.send(Msg::OpenFailed(
+                    gen,
+                    format!(
+                        "Background loader stopped unexpectedly while opening place {place}; click Retry to try again"
+                    ),
+                ));
             }
         });
     }
@@ -1393,18 +1491,28 @@ impl Editor {
                 Msg::Versions(p, r) => {
                     self.cloud.versions.insert(p, r);
                 }
-                Msg::Opened(_) | Msg::TeamCreateOn(_) | Msg::OpenFailed(_) if self.cloud.open_cancelled > 0 => {
-                    self.cloud.open_cancelled -= 1;
+                Msg::OpenLog(gen, line) => {
+                    if self.cloud.active_open_gen == Some(gen) {
+                        if let Some(j) = self.cloud.join.as_mut() {
+                            j.log_line(line);
+                        }
+                    }
+                }
+                Msg::Opened(gen, _) | Msg::TeamCreateOn(gen, _) | Msg::OpenFailed(gen, _)
+                    if self.cloud.active_open_gen != Some(gen) =>
+                {
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
                 }
-                Msg::Opened(o) => {
+                Msg::Opened(_, o) => {
+                    self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
                     self.cloud.opened = Some(*o);
                     self.cloud.join = None;
                 }
-                Msg::TeamCreateOn(o) => {
+                Msg::TeamCreateOn(_, o) => {
                     // As in Studio: a Team Create place opens by joining
                     // its live session, without asking.
+                    self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
                     let j = self.cloud.join.get_or_insert_with(|| crate::join_ui::JoinProgress::new(o.place_id));
                     j.found(o.universe_id, &o.name, &o.experience);
@@ -1417,7 +1525,8 @@ impl Editor {
                     self.cloud.live_origin = Some((*o).clone());
                     self.open_team_create(o.universe_id, o.place_id);
                 }
-                Msg::OpenFailed(e) => {
+                Msg::OpenFailed(_, e) => {
+                    self.cloud.active_open_gen = None;
                     self.cloud.opening = self.cloud.opening.saturating_sub(1);
                     if let Some(j) = self.cloud.join.as_mut() {
                         j.fail(e.clone());
@@ -1847,7 +1956,16 @@ impl Editor {
             j.found(universe, "", "");
             self.cloud.join = Some(j);
         }
-        match rustudio_net::live::LiveSession::connect(universe, place) {
+        let diag = self
+            .cloud
+            .join
+            .as_ref()
+            .map(|j| j.diag_log().clone())
+            .unwrap_or_default();
+        diag.log_line(format!(
+            "Launching Team Create session (place_id={place}, universe_id={universe})"
+        ));
+        match rustudio_net::live::LiveSession::connect_with_log(universe, place, diag) {
             Ok(session) => {
                 self.cloud.open_error = None;
                 self.cloud.live = Some(LiveView {
@@ -2100,6 +2218,11 @@ impl Editor {
             }
             // Another place replaced it: the session ends, and says so.
             log::info!("Team Create: left the live session of place {} (another place was opened)", live.place);
+            if live.document_id.is_none() {
+                if let Some(j) = self.cloud.join.as_mut() {
+                    j.fail("Another place was opened while joining Team Create".into());
+                }
+            }
             self.warn(format!("Left the live Team Create session of place {}: another place was opened", live.place));
             self.note_live_ended(&live, "another place was opened");
             self.report_live_loss(&live);

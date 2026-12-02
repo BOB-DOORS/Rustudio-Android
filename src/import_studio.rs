@@ -2534,6 +2534,43 @@ mod tests {
             }
         }
 
+        // Verify rigid head/hand accessories share the exact same Bone.CFrame rest hierarchy
+        // as the skinned body so eyes, teeth, hair, hat, and bat stay locked during all 9 clips.
+        let body_mesh = meshes
+            .iter()
+            .find(|m| m.name == "Object_13" || m.name == "Granny_GrannyBakeLight11_0")
+            .expect("missing skinned body mesh");
+        let body_skin = body_mesh.skin.as_ref().expect("body must be skinned");
+        let body_bones_by_name: HashMap<&str, &crate::export_3d::ImportedBone> = body_skin
+            .bones
+            .iter()
+            .map(|b| (b.name.as_str(), b))
+            .collect();
+        for acc_name in [
+            "Eyes_Eye_0",
+            "Tand_TandUppe_0",
+            "Tand_TandNere_0",
+            "Hair_HairMap1_0",
+            "PREFAB_Hat_Santa1_MAT_Hat_Santa_0",
+            "BatBloody_ASHSEN_2_0",
+        ] {
+            let acc = meshes
+                .iter()
+                .find(|m| m.name == acc_name)
+                .unwrap_or_else(|| panic!("missing accessory {acc_name}"));
+            let acc_skin = acc.skin.as_ref().unwrap_or_else(|| panic!("{acc_name} missing skin"));
+            for b in &acc_skin.bones {
+                let bb = body_bones_by_name
+                    .get(b.name.as_str())
+                    .unwrap_or_else(|| panic!("{acc_name} bone {} missing from body skin", b.name));
+                assert!(
+                    (b.pos - bb.pos).length() < 1e-5 && b.rot.abs_diff_eq(bb.rot, 1e-4),
+                    "{acc_name} bone {} rest pose drifted from body skin",
+                    b.name
+                );
+            }
+        }
+
         for clip in &clips {
             assert!(!clip.frames.is_empty(), "clip {} has no frames", clip.name);
             assert!(!clip.bones.is_empty(), "clip {} has no bones", clip.name);

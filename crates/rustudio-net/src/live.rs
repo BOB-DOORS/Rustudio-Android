@@ -14,7 +14,8 @@ use crate::matchmaker::{LiveJoinConsent, Matchmaker, PollBudget};
 use crate::replicator::{packet_id, Decoder, PropValue, RepOp, Schema};
 use crate::rtcio::{self, lane_tag, CH_CONTROL0, CH_PING, CH_REPLICATION, TAG_CTRL};
 use crate::sessioncrypto::Hello;
-use crate::transport::{connect_quic, QuicTarget};
+use crate::transport::{connect_quic_with_timeout_log, QuicTarget, QUIC_CONNECT_TIMEOUT};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc, Mutex,
@@ -64,6 +65,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(10);
 /// Hard stall timeout when schema arrived but zero instances/services arrived.
 const RECEIVING_HARD_STALL: Duration = Duration::from_secs(30);
+/// Hard cap after Tag(13) arrives so continuous live edits/properties cannot
+/// keep resetting `QUIET_PERIOD` and hang the join modal forever.
+const TAG13_MAX_SETTLE: Duration = Duration::from_secs(5);
+/// Emit a diagnostic milestone every N instances during initial download.
+const DIAG_INSTANCE_MILESTONE: usize = 500;
+/// Emit a periodic diagnostic heartbeat every N seconds while waiting/stalled before Ready.
+const DIAG_STALL_LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum lines retained in the Team Create diagnostic ring buffer.
+pub const DIAG_LOG_CAPACITY: usize = 400;
 /// Maximum total connection attempts for transient connect/handshake stalls.
 const MAX_JOIN_ATTEMPTS: u32 = 3;
 /// Edits written to the replication stream per 20 ms tick, at most: a
@@ -174,6 +184,234 @@ impl LiveEdit {
     }
 }
 
+
+/// Thread-safe, bounded, secret-redacting timestamped diagnostic log shared
+/// across cloud place resolution, matchmaking, QUIC transport, replication,
+/// and the join UI modal.
+#[derive(Clone)]
+pub struct DiagLog {
+    inner: Arc<DiagLogInner>,
+}
+
+struct DiagLogInner {
+    started: Instant,
+    lines: Mutex<VecDeque<String>>,
+    dropped: AtomicUsize,
+}
+
+impl Default for DiagLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiagLog {
+    pub fn new() -> Self {
+        Self::with_started(Instant::now())
+    }
+
+    pub fn with_started(started: Instant) -> Self {
+        Self {
+            inner: Arc::new(DiagLogInner {
+                started,
+                lines: Mutex::new(VecDeque::with_capacity(DIAG_LOG_CAPACITY)),
+                dropped: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Appends a single timestamped (`[+MM:SS.mmm] <msg>`) line after redacting
+    /// cookies, auth tickets, session tokens, and private keys.
+    pub fn log_line(&self, msg: impl AsRef<str>) {
+        self.log_line_at(Instant::now(), msg.as_ref());
+    }
+
+    fn log_line_at(&self, now: Instant, raw: &str) {
+        let elapsed = now.saturating_duration_since(self.inner.started);
+        let total_ms = elapsed.as_millis();
+        let mins = total_ms / 60_000;
+        let secs = (total_ms / 1_000) % 60;
+        let ms = total_ms % 1_000;
+        let clean = redact_sensitive(raw);
+        let entry = format!("[+{mins:02}:{secs:02}.{ms:03}] {clean}");
+        let mut guard = self.inner.lines.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= DIAG_LOG_CAPACITY {
+            guard.pop_front();
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        guard.push_back(entry);
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let guard = self.inner.lines.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lines.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn dropped(&self) -> usize {
+        self.inner.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn format_text(&self) -> String {
+        let lines = self.lines();
+        let dropped = self.dropped();
+        let mut out = String::new();
+        if dropped > 0 {
+            out.push_str(&format!("... ({dropped} earlier log line(s) truncated) ...\n"));
+        }
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out
+    }
+}
+
+/// Scrubs cookies, Roblox security warnings, auth/client/session tickets,
+/// bearer/CSRF tokens, and private keys from a diagnostic log line.
+pub fn redact_sensitive(input: &str) -> String {
+    // Collapse newlines so each entry stays a single log line.
+    let mut text: String = input
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+
+    // 1. Redact raw Roblox cookie warning tokens (_|WARNING:-DO-NOT-SHARE-THIS...).
+    while let Some(pos) = text.find("_|WARNING:") {
+        let rest = &text[pos..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ';' | '\"' | '\'' | ',' | ')' | '}'))
+            .unwrap_or(rest.len());
+        text.replace_range(pos..pos + end, "<redacted>");
+    }
+
+    // 2. Redact PEM private key blocks if ever encountered.
+    if text.contains("PRIVATE KEY") {
+        return "<redacted-private-key>".to_string();
+    }
+
+    // 3. Redact Bearer <token> sequences (case-insensitive).
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(pos) = lower.find("bearer ") else { break };
+        let val_start = pos + 7;
+        let rest = &text[val_start..];
+        if rest.starts_with("<redacted>") {
+            break;
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, ';' | '"' | '\'' | ',' | '}'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            break;
+        }
+        text.replace_range(val_start..val_start + end, "<redacted>");
+    }
+
+    // 4. Redact sensitive key=value / key:value / "key":"value" pairs.
+    const SENSITIVE_KEYS: &[&str] = &[
+        ".roblosecurity",
+        "roblosecurity",
+        "authenticationticket",
+        "clientticket",
+        "sessionticket",
+        "netstacktokenvalue",
+        "sessiontoken",
+        "authticket",
+        "x-csrf-token",
+        "authorization",
+        "set-cookie",
+        "cookie",
+        "private_key",
+        "privatekey",
+        "secret",
+        "password",
+        "token",
+        "ticket",
+    ];
+
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let lower = text.to_ascii_lowercase();
+        let mut next_hit: Option<(usize, usize)> = None;
+        for &key in SENSITIVE_KEYS {
+            if let Some(rel) = lower[search_from..].find(key) {
+                let abs = search_from + rel;
+                // Ensure the match is not inside "<redacted>" and starts at a boundary.
+                let prev_ok = abs == 0
+                    || !text.as_bytes()[abs - 1].is_ascii_alphanumeric();
+                if !prev_ok {
+                    continue;
+                }
+                if next_hit.is_none_or(|(best_pos, best_len)| abs < best_pos || (abs == best_pos && key.len() > best_len)) {
+                    next_hit = Some((abs, key.len()));
+                }
+            }
+        }
+        let Some((pos, key_len)) = next_hit else { break };
+        let mut idx = pos + key_len;
+        // Skip optional closing quote after JSON key.
+        if text.as_bytes().get(idx) == Some(&b'"') || text.as_bytes().get(idx) == Some(&b'\'') {
+            idx += 1;
+        }
+        // Skip whitespace before separator.
+        while text.as_bytes().get(idx).is_some_and(|b| b.is_ascii_whitespace()) {
+            idx += 1;
+        }
+        // Must be followed by '=' or ':'.
+        if !matches!(text.as_bytes().get(idx), Some(b'=' | b':')) {
+            search_from = pos + key_len;
+            continue;
+        }
+        idx += 1;
+        // Skip whitespace after separator.
+        while text.as_bytes().get(idx).is_some_and(|b| b.is_ascii_whitespace()) {
+            idx += 1;
+        }
+        let quoted = matches!(text.as_bytes().get(idx), Some(b'\"' | b'\''));
+        let quote_ch = if quoted { text.as_bytes()[idx] as char } else { '\0' };
+        let val_start = if quoted { idx + 1 } else { idx };
+        if val_start >= text.len() {
+            break;
+        }
+        let rest = &text[val_start..];
+        if rest.starts_with("<redacted>") {
+            search_from = val_start + "<redacted>".len();
+            continue;
+        }
+        let val_end = if quoted {
+            rest.find(quote_ch).unwrap_or(rest.len())
+        } else {
+            rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | ')' | '}' | ']'))
+                .unwrap_or(rest.len())
+        };
+        if val_end > 0 {
+            text.replace_range(val_start..val_start + val_end, "<redacted>");
+            search_from = val_start + "<redacted>".len();
+        } else {
+            search_from = val_start;
+        }
+    }
+
+    const MAX_LINE_CHARS: usize = 512;
+    if text.chars().count() > MAX_LINE_CHARS {
+        let mut truncated: String = text.chars().take(MAX_LINE_CHARS - 1).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        text
+    }
+}
+
 /// Live download counters exposed via [`LiveSession::progress`] without
 /// altering [`LiveEvent`] exhaustiveness.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -196,17 +434,34 @@ pub struct LiveSession {
     commands: mpsc::Sender<LiveEdit>,
     next_id: Arc<AtomicU64>,
     progress: Arc<SharedProgress>,
+    diag: DiagLog,
 }
 
 impl LiveSession {
     pub fn connect(universe: u64, place: u64) -> Result<Self> {
-        Self::connect_as(universe, place, None)
+        Self::connect_as_with_log(universe, place, None, DiagLog::new())
+    }
+
+    /// [`LiveSession::connect`] sharing an existing [`DiagLog`] buffer with the UI.
+    pub fn connect_with_log(universe: u64, place: u64, diag: DiagLog) -> Result<Self> {
+        Self::connect_as_with_log(universe, place, None, diag)
     }
 
     /// [`LiveSession::connect`] as a saved account (account switching's
     /// `roblox-account-<id>` keyring entry) instead of the active session.
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
+        Self::connect_as_with_log(universe, place, account, DiagLog::new())
+    }
+
+    /// [`LiveSession::connect_as`] sharing an existing [`DiagLog`] buffer.
+    pub fn connect_as_with_log(
+        universe: u64,
+        place: u64,
+        account: Option<u64>,
+        diag: DiagLog,
+    ) -> Result<Self> {
         if universe == 0 || place == 0 {
+            diag.log_line(format!("LiveSession rejected: invalid ids (universe={universe}, place={place})"));
             return Err(NetError::Other("A universe and place are required".into()));
         }
         // Bound pending model work: a large place cannot enqueue its entire
@@ -221,10 +476,14 @@ impl LiveSession {
         let worker_id = next_id.clone();
         let progress = Arc::new(SharedProgress::default());
         let worker_progress = progress.clone();
+        let worker_diag = diag.clone();
         std::thread::Builder::new()
             .name("rustudio-team-create".into())
             .spawn(move || {
                 log::info!("Team Create join started (place={place}, universe={universe})");
+                worker_diag.log_line(format!(
+                    "Live worker started (place={place}, universe={universe})"
+                ));
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     prepare_and_run(
                         universe,
@@ -235,21 +494,28 @@ impl LiveSession {
                         command_rx,
                         worker_id,
                         worker_progress,
+                        worker_diag.clone(),
                     )
                 }));
                 match outcome {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        worker_diag.log_line("Live worker exited cleanly");
+                    }
                     Ok(Err(error)) => {
                         if !worker_cancel.load(Ordering::Acquire) {
                             // Errors created by this module contain fixed context,
                             // never response bodies or secret-bearing packet bytes.
                             log::error!("Team Create worker failed (place={place}): {error}");
+                            worker_diag.log_line(format!("Live worker error: {error}"));
                             let _ = tx.send(LiveEvent::Error(error.to_string()));
+                        } else {
+                            worker_diag.log_line("Live worker stopped (cancelled)");
                         }
                     }
                     Err(_) => {
                         if !worker_cancel.load(Ordering::Acquire) {
                             log::error!("Team Create worker panicked (place={place})");
+                            worker_diag.log_line("Live worker panicked unexpectedly");
                             let _ = tx.send(LiveEvent::Error(
                                 "Team Create background worker stopped unexpectedly; click Retry to reconnect".into(),
                             ));
@@ -264,7 +530,13 @@ impl LiveSession {
             commands,
             next_id,
             progress,
+            diag,
         })
+    }
+
+    /// Returns the shared timestamped diagnostic log for this session.
+    pub fn diag_log(&self) -> &DiagLog {
+        &self.diag
     }
 
     /// Snapshot of packets/instances received and corrupt items recovered.
@@ -357,33 +629,58 @@ fn prepare_and_run(
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
     progress: Arc<SharedProgress>,
+    diag: DiagLog,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
     let _ = tx.send(LiveEvent::Stage(JoinStage::SignIn));
+    let auth_started = Instant::now();
+    diag.log_line("SignIn: loading Roblox session credentials");
     let cookie = match account {
         Some(id) => rustudio_account::session::account_cookie(id)
-            .ok_or_else(|| NetError::Other(format!("No saved sign-in for account {id}")))?,
+            .ok_or_else(|| {
+                diag.log_line(format!("SignIn: no saved credentials for account {id}"));
+                NetError::Other(format!("No saved sign-in for account {id}"))
+            })?,
         // The same sign-in the editor uses (Client::open): the cookie file is
         // read too unless the person signed out (it is the only copy where no
         // keyring exists).
         None => rustudio_account::session::load_cookie(
             !rustudio_account::AccountConfig::load().map(|c| c.signed_out).unwrap_or(false),
         )
-            .map_err(|_| NetError::Other("Could not load your Roblox sign-in".into()))?
-            .ok_or_else(|| NetError::Other("Sign in to Roblox before joining Team Create".into()))?
+            .map_err(|_| {
+                diag.log_line("SignIn: failed to read saved Roblox sign-in");
+                NetError::Other("Could not load your Roblox sign-in".into())
+            })?
+            .ok_or_else(|| {
+                diag.log_line("SignIn: not signed in");
+                NetError::Other("Sign in to Roblox before joining Team Create".into())
+            })?
             .0,
     };
     let session = rustudio_account::Session::validate(cookie)
-        .map_err(|_| NetError::Other("Your Roblox sign-in could not be validated".into()))?;
+        .map_err(|_| {
+            diag.log_line(format!(
+                "SignIn: session validation failed ({}ms)",
+                auth_started.elapsed().as_millis()
+            ));
+            NetError::Other("Your Roblox sign-in could not be validated".into())
+        })?
+        // Bound subsequent REST requests (e.g. joinScriptUrl fetch) so they can never hang indefinitely.
+        .with_timeout(Duration::from_secs(15));
+    diag.log_line(format!(
+        "SignIn: validated user_id={} ({}ms)",
+        session.profile.id,
+        auth_started.elapsed().as_millis()
+    ));
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
     let _ = tx.send(LiveEvent::Identity(session.profile.id));
     let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
     let joined = Matchmaker::new(&session)
-        .join_with_progress_cancel(
+        .join_with_progress_cancel_log(
             universe,
             place,
             LiveJoinConsent::user_requested_live_join(),
@@ -394,6 +691,7 @@ fn prepare_and_run(
                     let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
                 }
             },
+            Some(&diag),
         )
         .map_err(|error| match error {
             NetError::Http { status, .. } => {
@@ -428,7 +726,19 @@ fn prepare_and_run(
     let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
         .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
     let targets = QuicTarget::all_from_join(&joined.join)
-        .map_err(|e| NetError::Other(format!("Roblox returned unsupported transport information ({e})")))?;
+        .map_err(|e| {
+            diag.log_line(format!("Transport target parse failed: {e}"));
+            NetError::Other(format!("Roblox returned unsupported transport information ({e})"))
+        })?;
+    let relay_list = targets
+        .iter()
+        .map(|t| t.relay.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    diag.log_line(format!(
+        "Matchmaker ready: job={} relays=[{relay_list}]",
+        joined.join.game_id.as_deref().unwrap_or("unknown")
+    ));
     let (sync, ticket) = templates();
     let hello_bytes = Hello::from_client_ticket(joined.join.client_ticket.expose())
         .and_then(|hello| hello.encode())
@@ -455,6 +765,9 @@ fn prepare_and_run(
             ticket_bytes.clone(),
             vec![0x8f, 0],
         ];
+        diag.log_line(format!(
+            "Session attempt {attempt}/{MAX_JOIN_ATTEMPTS} starting"
+        ));
         match runtime.block_on(run(
             place,
             &targets,
@@ -465,6 +778,7 @@ fn prepare_and_run(
             next_id.clone(),
             progress.clone(),
             session.profile.id,
+            diag.clone(),
         )) {
             Ok(RunOutcome::Finished) => return Ok(()),
             Ok(RunOutcome::RetryableBeforeReady(err)) if attempt < MAX_JOIN_ATTEMPTS => {
@@ -472,6 +786,9 @@ fn prepare_and_run(
                 log::warn!(
                     "Team Create join attempt {attempt}/{MAX_JOIN_ATTEMPTS} stalled/failed (place={place}): {err}; retrying in {backoff_secs}s"
                 );
+                diag.log_line(format!(
+                    "Session attempt {attempt}/{MAX_JOIN_ATTEMPTS} stalled/failed: {err}; retrying in {backoff_secs}s"
+                ));
                 let _ = tx.send(LiveEvent::Waiting(
                     attempt + 1,
                     format!("Connection stalled ({err}); retrying in {backoff_secs}s (attempt {}/{MAX_JOIN_ATTEMPTS})…", attempt + 1),
@@ -508,26 +825,20 @@ enum RunOutcome {
 /// events, and empty frames return `false` so continuous keepalive traffic
 /// cannot reset the download-completion timers.
 fn has_substantive_initial_data(ops: &[RepOp]) -> bool {
-    let presence_ids: Vec<u64> = ops
-        .iter()
-        .filter_map(|op| match op {
-            RepOp::Presence { user_id } => Some(*user_id),
-            _ => None,
-        })
-        .collect();
-    ops.iter().any(|op| match op {
-        RepOp::JoinDataBegin
-        | RepOp::NewInstance { .. }
-        | RepOp::ChangeAttribute { .. }
-        | RepOp::Reparent { .. }
-        | RepOp::Terrain { .. }
-        | RepOp::NetAsset { .. }
-        | RepOp::Services(_) => true,
-        RepOp::ChangeProperty { id, .. } => !presence_ids.contains(id),
-        RepOp::DeleteInstance { .. }
-        | RepOp::Presence { .. }
-        | RepOp::Event { .. }
-        | RepOp::Unhandled { .. } => false,
+    // Only structural initial-download payloads count as place-download growth.
+    // Continuous live `ChangeProperty` / `ChangeAttribute` traffic (e.g. clock,
+    // collaborator camera/selection properties, or running server scripts)
+    // must NOT reset `last_instance_at` or `last_batch` indefinitely.
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            RepOp::JoinDataBegin
+                | RepOp::NewInstance { .. }
+                | RepOp::Reparent { .. }
+                | RepOp::Terrain { .. }
+                | RepOp::NetAsset { .. }
+                | RepOp::Services(_)
+        )
     })
 }
 
@@ -536,20 +847,27 @@ struct InitialState {
     local_user: u64,
     local_player: Option<u64>,
     schema: bool,
+    schema_at: Option<Instant>,
     marker: bool,
     instances: bool,
     services: bool,
     initial_data_complete: bool,
+    initial_data_complete_at: Option<Instant>,
     last_batch: Option<Instant>,
     /// Timestamp of the last packet that increased `instances_count` or
-    /// carried substantive initial place data (never refreshed by pings,
-    /// acks, stats, presence, or empty frames).
+    /// carried structural initial place data (never refreshed by pings,
+    /// acks, stats, presence, property updates, or empty frames).
     last_instance_at: Option<Instant>,
     last_activity: Option<Instant>,
     handshake_at: Instant,
     packets: usize,
     instances_count: usize,
     recovered_errors: usize,
+    compressed_ok: usize,
+    compressed_err: usize,
+    packet_counts: HashMap<u8, usize>,
+    skipped_items: HashMap<u8, usize>,
+    last_milestone_instances: usize,
     delivering: bool,
 }
 
@@ -560,10 +878,12 @@ impl Default for InitialState {
             local_user: 0,
             local_player: None,
             schema: false,
+            schema_at: None,
             marker: false,
             instances: false,
             services: false,
             initial_data_complete: false,
+            initial_data_complete_at: None,
             last_batch: None,
             last_instance_at: None,
             last_activity: None,
@@ -571,17 +891,72 @@ impl Default for InitialState {
             packets: 0,
             instances_count: 0,
             recovered_errors: 0,
+            compressed_ok: 0,
+            compressed_err: 0,
+            packet_counts: HashMap::new(),
+            skipped_items: HashMap::new(),
+            last_milestone_instances: 0,
             delivering: false,
         }
     }
 }
 
 impl InitialState {
+    /// Formats the top `limit` packet IDs seen so far (e.g. `0x83(DATA)=42, 0x8d(TERRAIN)=5`).
+    fn top_packets_summary(&self, limit: usize) -> String {
+        if self.packet_counts.is_empty() {
+            return "none".into();
+        }
+        let mut entries: Vec<(u8, usize)> = self.packet_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(id, count)| format!("{id:#04x}({})={count}", crate::replicator::packet_id_name(id)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn skipped_items_summary(&self) -> String {
+        if self.skipped_items.is_empty() {
+            return "none".into();
+        }
+        let mut entries: Vec<(u8, usize)> = self.skipped_items.iter().map(|(&k, &v)| (k, v)).collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries
+            .into_iter()
+            .take(5)
+            .map(|(k, c)| format!("{k:#04x}x{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn diagnostic_snapshot(&self, now: Instant) -> String {
+        let last_inst_age = self
+            .last_instance_at
+            .map(|t| format!("{:.1}s", now.saturating_duration_since(t).as_secs_f32()))
+            .unwrap_or_else(|| "never".into());
+        format!(
+            "pkts={} inst={} schema={} marker={} tag13={} last_inst_age={} 0xa9_ok={} 0xa9_err={} rec_err={} top=[{}] skipped=[{}]",
+            self.packets,
+            self.instances_count,
+            self.schema,
+            self.marker,
+            self.initial_data_complete,
+            last_inst_age,
+            self.compressed_ok,
+            self.compressed_err,
+            self.recovered_errors,
+            self.top_packets_summary(4),
+            self.skipped_items_summary(),
+        )
+    }
+
     /// Records one decoded frame's effect on initial-download progress.
-    /// Pings, presence updates, stats, and empty frames increment `packets`
-    /// and `last_activity` without refreshing `last_instance_at` or
-    /// `last_batch`, preventing keepalive traffic from stalling join
-    /// completion indefinitely.
+    /// Pings, presence updates, stats, property updates, and empty frames
+    /// increment `packets` and `last_activity` without refreshing
+    /// `last_instance_at` or `last_batch`, preventing live keepalive traffic
+    /// from stalling join completion indefinitely.
     fn record_frame(
         &mut self,
         now: Instant,
@@ -593,13 +968,18 @@ impl InitialState {
         decoder_initial_complete: bool,
         decoder_seen_marker: bool,
     ) {
+        let became_schema = has_schema && !self.schema;
         let became_complete = decoder_initial_complete && !self.initial_data_complete;
         let is_marker = packet_kind == packet_id::MARKER || (decoder_seen_marker && !self.marker);
 
         self.packets += 1;
+        *self.packet_counts.entry(packet_kind).or_insert(0) += 1;
         self.instances_count += new_instances;
         self.last_activity = Some(now);
         self.schema |= has_schema;
+        if became_schema {
+            self.schema_at = Some(now);
+        }
         self.marker |= is_marker;
         if new_instances > 0 || substantive {
             self.last_instance_at = Some(now);
@@ -610,20 +990,29 @@ impl InitialState {
         self.instances |= new_instances > 0;
         self.services |= services;
         self.initial_data_complete |= decoder_initial_complete;
+        if became_complete {
+            self.initial_data_complete_at = Some(now);
+        }
     }
 
     /// Normal completion: schema + Tag(13) initial_data_complete arrived and
-    /// substantive initial data has settled for QUIET_PERIOD.
+    /// substantive initial data has settled for QUIET_PERIOD (or TAG13_MAX_SETTLE
+    /// has elapsed since Tag(13) arrived under continuous live edits).
     /// Graceful stall completion: schema + at least some instances/services
     /// arrived, and `last_instance_at` has been quiet for
-    /// RECEIVING_STALL_COMPLETE (10s) without Tag(13) — even if pings or
-    /// keepalive packets keep arriving. Lets the user enter the live session
-    /// instead of hanging forever on "Downloading...".
+    /// RECEIVING_STALL_COMPLETE (10s) without Tag(13) — even if pings,
+    /// property changes, or keepalive packets keep arriving.
     fn can_finish(&self, now: Instant) -> bool {
         if !self.schema || self.delivering {
             return false;
         }
         if self.initial_data_complete {
+            if self
+                .initial_data_complete_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= TAG13_MAX_SETTLE)
+            {
+                return true;
+            }
             let settled_at = self
                 .last_batch
                 .or(self.last_instance_at)
@@ -653,18 +1042,26 @@ impl InitialState {
         if !self.schema {
             if now.saturating_duration_since(self.handshake_at) >= HANDSHAKE_TIMEOUT {
                 return Some(format!(
-                    "Timed out waiting for the Team Create server to send the place schema ({}s)",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                    "Timed out waiting for the Team Create server to send the place schema ({}s; pkts={}, 0xa9_err={})",
+                    HANDSHAKE_TIMEOUT.as_secs(),
+                    self.packets,
+                    self.compressed_err,
                 ));
             }
             return None;
         }
         if !self.instances && !self.services && !self.initial_data_complete {
-            let since = self.last_instance_at.unwrap_or(self.handshake_at);
+            let since = self
+                .last_instance_at
+                .or(self.schema_at)
+                .unwrap_or(self.handshake_at);
             if now.saturating_duration_since(since) >= RECEIVING_HARD_STALL {
                 return Some(format!(
-                    "Timed out waiting for place data from the Team Create server ({}s)",
-                    RECEIVING_HARD_STALL.as_secs()
+                    "Timed out waiting for place data from the Team Create server ({}s; pkts={}, 0xa9_err={}, top=[{}])",
+                    RECEIVING_HARD_STALL.as_secs(),
+                    self.packets,
+                    self.compressed_err,
+                    self.top_packets_summary(3),
                 ));
             }
         }
@@ -719,13 +1116,28 @@ async fn receive_lane(
     shared_schema: Arc<Mutex<Option<Schema>>>,
     next_id: Arc<AtomicU64>,
     progress: Arc<SharedProgress>,
+    diag: DiagLog,
 ) {
-    let Ok(Some((channel, tag))) =
-        tokio::time::timeout(HEADER_READ_TIMEOUT, rtcio::read_header(&mut stream)).await
-    else {
-        return;
+    let header = match tokio::time::timeout(HEADER_READ_TIMEOUT, rtcio::read_header(&mut stream)).await {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            diag.log_line("Incoming QUIC lane closed before channel header");
+            return;
+        }
+        Err(_) => {
+            diag.log_line(format!(
+                "Incoming QUIC lane header timed out after {}s",
+                HEADER_READ_TIMEOUT.as_secs()
+            ));
+            return;
+        }
     };
+    let (channel, tag) = header;
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
+    let tag_hex = format!("{:02x}{:02x}{:02x}{:02x}", tag[0], tag[1], tag[2], tag[3]);
+    diag.log_line(format!(
+        "Incoming lane opened: ch={channel} tag=0x{tag_hex} primary={primary}"
+    ));
     let mut decoder = Decoder::new();
     let mut schema_frame = Vec::new();
     let mut warned_terrain = false;
@@ -773,6 +1185,7 @@ async fn receive_lane(
             Ok(frame) => frame,
             Err(error) => {
                 if primary {
+                    diag.log_line(format!("Primary replication lane ended: {error}"));
                     emit(&tx, &cancel, LiveEvent::Disconnected(error.to_string())).await;
                     lane_ended.store(true, Ordering::Release);
                 }
@@ -795,21 +1208,33 @@ async fn receive_lane(
         }
         let unwrapped_frames: Vec<std::borrow::Cow<'_, [u8]>> = if frame[0] == packet_id::COMPRESSED {
             match crate::replicator::unwrap_compressed_frames(&frame[1..]) {
-                Ok(inner_frames) => inner_frames.into_iter().map(std::borrow::Cow::Owned).collect(),
+                Ok(inner_frames) => {
+                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                    st.compressed_ok += 1;
+                    inner_frames.into_iter().map(std::borrow::Cow::Owned).collect()
+                }
                 Err(reason) => {
-                    let total_recovered = {
+                    let (total_recovered, comp_err) = {
                         let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
                         st.recovered_errors += 1;
+                        st.compressed_err += 1;
+                        *st.packet_counts.entry(packet_id::COMPRESSED).or_insert(0) += 1;
+                        st.packets += 1;
                         st.last_activity = Some(Instant::now());
+                        progress.packets.store(st.packets, Ordering::Relaxed);
                         progress.recovered_errors.store(st.recovered_errors, Ordering::Relaxed);
-                        st.recovered_errors
+                        (st.recovered_errors, st.compressed_err)
                     };
-                    if total_recovered <= 5 || total_recovered % 50 == 0 {
+                    if comp_err <= 5 || comp_err % 50 == 0 {
                         let prefix = crate::replicator::hex_prefix_16(&frame[1..]);
                         log::warn!(
                             "Team Create failed to unwrap compressed 0xa9 packet (place={place}, bytes={}, prefix=[{prefix}], total_recovered={total_recovered}): {reason}",
                             frame.len(),
                         );
+                        diag.log_line(format!(
+                            "0xa9 unwrap error #{comp_err}: bytes={} prefix=[{prefix}] reason={reason}",
+                            frame.len()
+                        ));
                     }
                     continue;
                 }
@@ -822,12 +1247,19 @@ async fn receive_lane(
                 continue;
             }
             if frame[0] == packet_id::SET_GLOBALS {
-                initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = frame.get(1) == Some(&1);
+                let streaming = frame.get(1) == Some(&1);
+                initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = streaming;
                 match crate::replicator::assigned_peer_scope(&frame[1..]) {
                     Ok(scope) => {
                         next_id.store((u64::from(scope) << 32) | 1, Ordering::Release);
+                        diag.log_line(format!(
+                            "SET_GLOBALS received: streaming={streaming} peer_scope={scope}"
+                        ));
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        diag.log_line(format!(
+                            "SET_GLOBALS received: streaming={streaming} peer_scope_err={err}"
+                        ));
                         emit(
                             &tx,
                             &cancel,
@@ -841,6 +1273,7 @@ async fn receive_lane(
             }
             if frame[0] == packet_id::PROTOCOL_SYNC {
                 seen_sync.store(true, Ordering::Release);
+                diag.log_line(format!("PROTOCOL_SYNC received ({} bytes)", frame.len()));
             }
             initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = true;
             if frame[0] == packet_id::NEW_SCHEMA {
@@ -849,7 +1282,20 @@ async fn receive_lane(
             let errors = decoder.errors.len();
             let ops = decoder.decode_frame(frame[0], &frame[1..]);
             if !decoder.skipped.is_empty() {
-                let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
+                let raw_kinds: Vec<u8> = decoder.skipped.drain(..).collect();
+                {
+                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                    for &k in &raw_kinds {
+                        *st.skipped_items.entry(k).or_insert(0) += 1;
+                    }
+                }
+                let kinds: Vec<String> = raw_kinds.iter().map(|k| format!("{k:#04x}")).collect();
+                diag.log_line(format!(
+                    "Skipped unknown replicator item(s) [{}] in packet {:#04x} ({} bytes)",
+                    kinds.join(", "),
+                    frame[0],
+                    frame.len()
+                ));
                 let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
                 log::warn!(
                     "Team Create skipped unknown item {} (place={place}, packet={:#04x}, bytes={}){}",
@@ -933,7 +1379,14 @@ async fn receive_lane(
             }
             if frame[0] == packet_id::NEW_SCHEMA {
                 *shared_schema.lock().unwrap_or_else(|e| e.into_inner()) = decoder.schema.clone();
-                if decoder.schema.is_some() {
+                if let Some(sc) = decoder.schema.as_ref() {
+                    diag.log_line(format!(
+                        "NEW_SCHEMA received: {} classes, {} props, {} events ({} bytes)",
+                        sc.classes.len(),
+                        sc.global_props.len(),
+                        sc.global_events.len(),
+                        frame.len()
+                    ));
                     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Receiving)).await;
                 }
             }
@@ -974,9 +1427,11 @@ async fn receive_lane(
             if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
                 return;
             }
-            {
+            let milestone_msg = {
                 let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
+                let had_marker = state.marker;
+                let had_complete = state.initial_data_complete;
                 state.record_frame(
                     now,
                     frame[0],
@@ -991,6 +1446,20 @@ async fn receive_lane(
                 progress.packets.store(state.packets, Ordering::Relaxed);
                 progress.instances.store(state.instances_count, Ordering::Relaxed);
                 progress.recovered_errors.store(state.recovered_errors, Ordering::Relaxed);
+
+                let mut msg = None;
+                if state.marker && !had_marker {
+                    msg = Some(format!("MARKER arrived ({})", state.diagnostic_snapshot(now)));
+                } else if state.initial_data_complete && !had_complete {
+                    msg = Some(format!("Tag(13) initial_data_complete arrived ({})", state.diagnostic_snapshot(now)));
+                } else if state.instances_count >= state.last_milestone_instances + DIAG_INSTANCE_MILESTONE {
+                    state.last_milestone_instances = (state.instances_count / DIAG_INSTANCE_MILESTONE) * DIAG_INSTANCE_MILESTONE;
+                    msg = Some(format!("Download milestone: {}", state.diagnostic_snapshot(now)));
+                }
+                msg
+            };
+            if let Some(msg) = milestone_msg {
+                diag.log_line(msg);
             }
         }
     }
@@ -1038,6 +1507,7 @@ async fn run(
     next_id: Arc<AtomicU64>,
     progress: Arc<SharedProgress>,
     local_user: u64,
+    diag: DiagLog,
 ) -> Result<RunOutcome> {
     progress.packets.store(0, Ordering::Relaxed);
     progress.instances.store(0, Ordering::Relaxed);
@@ -1045,9 +1515,9 @@ async fn run(
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
     let mut connected_pair = None;
     let mut connect_err = String::from("Could not connect to the Team Create server");
-    for target in targets {
+    for (idx, target) in targets.iter().enumerate() {
         let attempt = tokio::select! {
-            connected = connect_quic(target) => connected,
+            connected = connect_quic_with_timeout_log(target, QUIC_CONNECT_TIMEOUT, Some(&diag)) => connected,
             _ = wait_cancelled(&cancel) => return Ok(RunOutcome::Finished),
         };
         match attempt {
@@ -1058,6 +1528,14 @@ async fn run(
             Err(e) => {
                 log::warn!("Team Create QUIC connect to {} failed: {e}", target.relay);
                 connect_err = e.to_string();
+                if idx + 1 < targets.len() {
+                    diag.log_line(format!(
+                        "Failing over to next relay ({}/{}: {})",
+                        idx + 2,
+                        targets.len(),
+                        targets[idx + 1].relay
+                    ));
+                }
             }
         }
     }
@@ -1098,12 +1576,16 @@ async fn run(
         let mut zero_control = rtcio::open_lane(&connection, CH_CONTROL0, TAG_CTRL).await?;
         rtcio::send(&mut zero_control, &[0, 0]).await?;
         let ping = rtcio::open_lane(&connection, CH_PING, lane_tag(1)).await?;
+        let opening_count = opening.len();
+        let opening_bytes: usize = opening.iter().map(Vec::len).sum();
         emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Handshake)).await;
         for message in opening {
             rtcio::send(&mut replication, &message).await?;
         }
-        Ok::<_, NetError>((held_lanes, replication, replication_control, ping_control, zero_control, ping))
+        Ok::<_, NetError>((held_lanes, replication, replication_control, ping_control, zero_control, ping, opening_count, opening_bytes))
     };
+    let setup_started = Instant::now();
+    diag.log_line("Opening QUIC lanes and sending handshake");
     let setup_result = tokio::select! {
         res = tokio::time::timeout(LANE_SETUP_TIMEOUT, setup) => res,
         _ = wait_cancelled(&cancel) => {
@@ -1112,12 +1594,23 @@ async fn run(
         }
     };
     let (_held_lanes, mut replication, _replication_control, _ping_control, _zero_control, mut ping) = match setup_result {
-        Ok(Ok(lanes)) => lanes,
+        Ok(Ok((held, rep, rep_ctrl, ping_ctrl, zero_ctrl, ping, opening_count, opening_bytes))) => {
+            diag.log_line(format!(
+                "Lanes opened and handshake sent ({opening_count} msgs, {opening_bytes} bytes, {}ms)",
+                setup_started.elapsed().as_millis()
+            ));
+            (held, rep, rep_ctrl, ping_ctrl, zero_ctrl, ping)
+        }
         Ok(Err(e)) => {
+            diag.log_line(format!("Lane setup/handshake failed ({}ms): {e}", setup_started.elapsed().as_millis()));
             connection.close(0u32.into(), b"setup failed");
             return Ok(RunOutcome::RetryableBeforeReady(format!("Team Create handshake failed: {e}")));
         }
         Err(_) => {
+            diag.log_line(format!(
+                "Lane setup/handshake timed out after {}s",
+                LANE_SETUP_TIMEOUT.as_secs()
+            ));
             connection.close(0u32.into(), b"setup timeout");
             return Ok(RunOutcome::RetryableBeforeReady(format!(
                 "Team Create handshake timed out after {}s",
@@ -1129,6 +1622,7 @@ async fn run(
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_ping = Instant::now();
+    let mut last_diag_tick = Instant::now();
     let mut control_started = false;
     let mut ready = false;
     let mut sent_stream_request = false;
@@ -1160,9 +1654,10 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone(), progress.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone(), progress.clone(), diag.clone()));
                     }
                     Err(e) => {
+                        diag.log_line(format!("QUIC connection ended (accept_uni): {e}"));
                         emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {e}"))).await;
                         break;
                     }
@@ -1282,8 +1777,13 @@ async fn run(
                 }
                 if !ready {
                     let now = Instant::now();
-                    let (can_finish, stall_err, incomplete_stall, recovered_errors, inst_count, pkt_count) = {
+                    let (can_finish, stall_err, incomplete_stall, recovered_errors, inst_count, pkt_count, snapshot) = {
                         let st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                        let snap = if last_diag_tick.elapsed() >= DIAG_STALL_LOG_INTERVAL {
+                            Some(st.diagnostic_snapshot(now))
+                        } else {
+                            None
+                        };
                         (
                             st.can_finish(now),
                             st.stall_error(now),
@@ -1291,14 +1791,28 @@ async fn run(
                             st.recovered_errors,
                             st.instances_count,
                             st.packets,
+                            snap,
                         )
                     };
+                    if let Some(snap) = snapshot {
+                        last_diag_tick = now;
+                        diag.log_line(format!("Waiting for ready: {snap}"));
+                    }
                     if let Some(err) = stall_err {
                         log::warn!("Team Create join stalled (place={place}): {err}");
+                        diag.log_line(format!("Join stall timeout: {err}"));
                         connection.close(0u32.into(), b"join stall timeout");
                         return Ok(RunOutcome::RetryableBeforeReady(err));
                     }
                     if can_finish {
+                        let trigger = if incomplete_stall {
+                            format!("stall-complete ({}s quiet without Tag(13))", RECEIVING_STALL_COMPLETE.as_secs())
+                        } else {
+                            "Tag(13) settled".to_string()
+                        };
+                        diag.log_line(format!(
+                            "Join Ready ({trigger}): instances={inst_count} packets={pkt_count} recovered_errors={recovered_errors}"
+                        ));
                         if incomplete_stall {
                             log::warn!(
                                 "Team Create initial download quiet for {}s with no new instances (place={place}, instances={inst_count}, packets={pkt_count}); entering live session",
@@ -1991,6 +2505,126 @@ mod tests {
             args: vec![PropValue::Ref(Some(50))],
         });
         assert!(matches!(out_arg.as_slice(), [Outcome::Notice(m)] if m.contains("not created")), "{out_arg:?}");
+    }
+
+    #[test]
+    fn diag_log_redacts_secrets_formats_timestamps_and_caps_ring_buffer() {
+        let base = Instant::now();
+        let log = DiagLog::with_started(base);
+
+        // Redaction of Roblox cookie warning, cookies, tickets, bearer/CSRF tokens, and private keys.
+        log.log_line_at(
+            base + Duration::from_millis(65_432),
+            "Cookie: .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.--abc123; authenticationTicket=\"secret-ticket-99\" NetStackTokenValue=deadbeef Authorization: Bearer eyJhbGciOi",
+        );
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("[+01:05.432] "), "got {}", lines[0]);
+        assert!(!lines[0].contains("DO-NOT-SHARE-THIS"), "cookie leaked: {}", lines[0]);
+        assert!(!lines[0].contains("abc123"), "cookie value leaked: {}", lines[0]);
+        assert!(!lines[0].contains("secret-ticket-99"), "ticket leaked: {}", lines[0]);
+        assert!(!lines[0].contains("deadbeef"), "netstack token leaked: {}", lines[0]);
+        assert!(!lines[0].contains("eyJhbGciOi"), "bearer token leaked: {}", lines[0]);
+        assert!(lines[0].contains("<redacted>"), "missing redaction marker: {}", lines[0]);
+
+        let pem = redact_sensitive("-----BEGIN PRIVATE KEY----- MIIEvQIBADANBg");
+        assert!(!pem.contains("MIIEvQIBADANBg"));
+        assert!(pem.contains("redacted"));
+
+        // Ring buffer cap at DIAG_LOG_CAPACITY (400).
+        let cap_log = DiagLog::with_started(base);
+        for i in 0..(DIAG_LOG_CAPACITY + 25) {
+            cap_log.log_line_at(base + Duration::from_millis(i as u64), &format!("entry #{i}"));
+        }
+        assert_eq!(cap_log.len(), DIAG_LOG_CAPACITY);
+        assert_eq!(cap_log.dropped(), 25);
+        let all = cap_log.lines();
+        assert!(all.first().unwrap().contains("entry #25"), "oldest kept should be #25: {}", all[0]);
+        assert!(all.last().unwrap().contains(&format!("entry #{}", DIAG_LOG_CAPACITY + 24)));
+        let formatted = cap_log.format_text();
+        assert!(formatted.contains("25 earlier log line(s) truncated"));
+    }
+
+    #[test]
+    fn continuous_change_property_does_not_hang_initial_download_or_tag13_settle() {
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            schema_at: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        // Initial batch of instances arrives.
+        state.record_frame(start, packet_id::DATA, 250, true, false, true, false, false);
+        assert_eq!(state.instances_count, 250);
+
+        // Non-collaborator ChangeProperty & ChangeAttribute flood every 500ms must NOT
+        // reset last_instance_at or prevent RECEIVING_STALL_COMPLETE.
+        let prop_ops = [
+            RepOp::ChangeProperty {
+                id: 42,
+                name: "ClockTime".into(),
+                value: PropValue::Float32(14.0),
+            },
+            RepOp::ChangeAttribute {
+                id: 42,
+                name: "Tick".into(),
+                value: vec![1, 2, 3],
+            },
+        ];
+        assert!(!has_substantive_initial_data(&prop_ops));
+        for i in 1..=22 {
+            let t = start + Duration::from_millis(i * 500);
+            state.record_frame(
+                t,
+                packet_id::DATA,
+                0,
+                has_substantive_initial_data(&prop_ops),
+                false,
+                true,
+                false,
+                false,
+            );
+        }
+        assert!(state.can_finish(start + RECEIVING_STALL_COMPLETE));
+
+        // Even if continuous NewInstances arrive AFTER Tag(13), TAG13_MAX_SETTLE bounds Ready.
+        let mut tag_state = InitialState {
+            schema: true,
+            schema_at: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        tag_state.record_frame(start, packet_id::DATA, 100, true, false, true, true, false);
+        assert!(tag_state.initial_data_complete);
+        for i in 1..=12 {
+            let t = start + Duration::from_millis(i * 500);
+            tag_state.record_frame(t, packet_id::DATA, 1, true, false, true, true, false);
+        }
+        assert!(tag_state.can_finish(start + TAG13_MAX_SETTLE));
+    }
+
+    #[test]
+    fn compressed_errors_with_zero_instances_trigger_hard_stall_with_diagnostics() {
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            schema_at: Some(start + Duration::from_secs(2)),
+            handshake_at: start,
+            compressed_err: 7,
+            packets: 12,
+            ..InitialState::default()
+        };
+        state.packet_counts.insert(packet_id::COMPRESSED, 7);
+        state.packet_counts.insert(packet_id::DATA, 5);
+        // Not stalled yet at schema_at + 29s
+        assert!(state.stall_error(start + Duration::from_secs(31)).is_none());
+        // Stalled at schema_at + 30s with diagnostic counts
+        let err = state
+            .stall_error(start + Duration::from_secs(32))
+            .expect("must report hard stall");
+        assert!(err.contains("0xa9_err=7"), "{err}");
+        assert!(err.contains("0xa9(COMPRESSED)=7"), "{err}");
     }
 }
 

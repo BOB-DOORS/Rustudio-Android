@@ -1517,6 +1517,9 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 base_dir,
                 mesh,
                 &materials,
+                &nodes,
+                &node_parents,
+                &world_xforms,
                 &name,
                 mi,
                 Mat4::IDENTITY,
@@ -1589,6 +1592,9 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                             base_dir,
                             mesh,
                             &materials,
+                            &nodes,
+                            &node_parents,
+                            &world_xforms,
                             &inst_name,
                             ni,
                             inst_world,
@@ -1607,6 +1613,9 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 base_dir,
                 mesh,
                 &materials,
+                &nodes,
+                &node_parents,
+                &world_xforms,
                 &name,
                 ni,
                 world,
@@ -1960,8 +1969,12 @@ fn detect_permuted_ibm_scale_fix(
     raw_pos: &[Vec3],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
-    ibms: &[Mat4],
+    skin_ref: &ParsedGltfSkin,
+    nodes: &[serde_json::Value],
+    node_parents: &HashMap<usize, usize>,
+    world_xforms: &HashMap<usize, Mat4>,
 ) -> Option<Mat4> {
+    let ibms = &skin_ref.ibms;
     if raw_pos.is_empty() || joints.len() != raw_pos.len() || weights.len() != raw_pos.len() || ibms.len() < 4 {
         return None;
     }
@@ -1991,6 +2004,7 @@ fn detect_permuted_ibm_scale_fix(
     }
 
     let mut samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut weighted_jis: Vec<usize> = Vec::new();
     let mut scale_samples: Vec<Vec3> = Vec::new();
     for ji in 0..n_joints {
         if counts[ji] == 0 {
@@ -2022,6 +2036,7 @@ fn detect_permuted_ibm_scale_fix(
         let p_bone = ibm_inv.w_axis.truncate();
         if p_vert.is_finite() && p_bone.is_finite() {
             samples.push((p_vert, p_bone));
+            weighted_jis.push(ji);
             scale_samples.push(s);
         }
     }
@@ -2082,30 +2097,168 @@ fn detect_permuted_ibm_scale_fix(
 
     let t_id: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv).sum::<Vec3>() / n;
     let err_id_t = rms_with(Vec3::ONE, t_id);
-
     let s_arr = [s_ibm.x, s_ibm.y, s_ibm.z];
-    let perms: [[usize; 3]; 5] = [
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-    let mut best: Option<(f32, Vec3, Vec3)> = None;
-    for perm in perms {
-        let s_mesh = Vec3::new(s_arr[perm[0]], s_arr[perm[1]], s_arr[perm[2]]);
-        let k = s_mesh / s_ibm;
-        let mut t: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv * k).sum::<Vec3>() / n;
-        if (k.x - 1.0).abs() < 1e-4 { t.x = 0.0; }
-        if (k.y - 1.0).abs() < 1e-4 { t.y = 0.0; }
-        if (k.z - 1.0).abs() < 1e-4 { t.z = 0.0; }
-        let err = rms_with(k, t);
-        if best.is_none_or(|(be, _, _)| err < be) {
-            best = Some((err, k, t));
+
+    // Pass 1 (exact scene-graph recovery): if a non-joint-descendant node in the glTF
+    // hierarchy carries the matching non-uniform scale and a 90° axis-permutation rotation,
+    // use its exact permutation and world-space pivot mapped back through the shallowest
+    // weighted joint's rest skin matrix (`world_xform[root_joint] * ibm[root_joint]`).
+    let bone_depth = |ji: usize| -> usize {
+        let mut d = 0usize;
+        let mut cur = skin_ref.bones.get(ji).and_then(|b| b.parent);
+        while let Some(p) = cur {
+            d += 1;
+            if d > 256 {
+                break;
+            }
+            cur = skin_ref.bones.get(p).and_then(|b| b.parent);
+        }
+        d
+    };
+    let root_ji = weighted_jis.iter().copied().min_by_key(|&ji| (bone_depth(ji), ji));
+    let m_root_inv = root_ji
+        .and_then(|ji| skin_ref.rest_skin_mats.get(ji).copied())
+        .filter(|m| m.is_finite() && m.determinant().abs() > 1e-18)
+        .map(|m| m.inverse())
+        .filter(|m| m.is_finite());
+
+    if let Some(m_root_inv) = m_root_inv {
+        let is_under_skin_joint = |ni: usize| -> bool {
+            let mut cur = Some(ni);
+            let mut guard = 0usize;
+            while let Some(idx) = cur {
+                if skin_ref.joint_to_bone.contains_key(&idx) {
+                    return true;
+                }
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                cur = node_parents.get(&idx).copied();
+            }
+            false
+        };
+        let scale_matches = |a: Vec3, b: Vec3| -> bool {
+            ((a.x - b.x).abs() / b.x.max(1e-6)) < 0.02
+                && ((a.y - b.y).abs() / b.y.max(1e-6)) < 0.02
+                && ((a.z - b.z).abs() / b.z.max(1e-6)) < 0.02
+        };
+
+        let mut best_node_fix: Option<(f32, Vec3, Vec3)> = None;
+        for (ni, node) in nodes.iter().enumerate() {
+            if is_under_skin_joint(ni) {
+                continue;
+            }
+            let local_m = node_local_mat4(node);
+            if !local_m.is_finite() {
+                continue;
+            }
+            let (s_node, q_node, _) = local_m.to_scale_rotation_translation();
+            let s_abs = s_node.abs();
+            if !s_abs.is_finite() || s_abs.min_element() < 1e-6 {
+                continue;
+            }
+            let r_mat = Mat3::from_quat(q_node);
+            let cols = [r_mat.x_axis, r_mat.y_axis, r_mat.z_axis];
+            let mut perm = [0usize; 3];
+            let mut valid_perm = true;
+            for c in 0..3 {
+                let a = [cols[c].x.abs(), cols[c].y.abs(), cols[c].z.abs()];
+                let mut best_r = 0usize;
+                if a[1] > a[best_r] { best_r = 1; }
+                if a[2] > a[best_r] { best_r = 2; }
+                if a[best_r] < 0.98 {
+                    valid_perm = false;
+                    break;
+                }
+                perm[c] = best_r;
+            }
+            if !valid_perm
+                || perm[0] == perm[1]
+                || perm[0] == perm[2]
+                || perm[1] == perm[2]
+                || perm == [0, 1, 2]
+            {
+                continue;
+            }
+            let Some(&w_node) = world_xforms.get(&ni) else { continue };
+            let p0 = w_node.w_axis.truncate();
+            if !p0.is_finite() {
+                continue;
+            }
+            let origin_in_mesh = m_root_inv.transform_point3(p0);
+            if !origin_in_mesh.is_finite() {
+                continue;
+            }
+
+            let mut inv_perm = [0usize; 3];
+            for c in 0..3 {
+                inv_perm[perm[c]] = c;
+            }
+            let candidates = if inv_perm == perm {
+                vec![perm]
+            } else {
+                vec![perm, inv_perm]
+            };
+            for cand in candidates {
+                let s_mesh = Vec3::new(s_arr[cand[0]], s_arr[cand[1]], s_arr[cand[2]]);
+                if !scale_matches(s_abs, s_ibm) && !scale_matches(s_abs, s_mesh) {
+                    continue;
+                }
+                let k = s_mesh / s_ibm;
+                let t_piv = origin_in_mesh * (Vec3::ONE - k);
+                let err = rms_with(k, t_piv);
+                if err < 0.40 * err_raw_id
+                    && err < 0.50 * err_id_t
+                    && best_node_fix.is_none_or(|(be, _, _)| err < be)
+                {
+                    best_node_fix = Some((err, k, t_piv));
+                }
+            }
+        }
+        if let Some((_, k_best, t_best)) = best_node_fix {
+            return Some(Mat4::from_scale_rotation_translation(k_best, Quat::IDENTITY, t_best));
         }
     }
 
-    let (err_best, k_best, t_best) = best?;
+    // Pass 2 (fallback when source transform node was stripped): score 2-cycles (single
+    // 90° axis swaps) and 3-cycles fairly with full translation, and only prefer a 3-cycle
+    // over a 2-cycle when it improves RMS by >15% (preventing noise shrinkage on a thin
+    // axis from spuriously selecting a 3-cycle).
+    let two_cycles: [[usize; 3]; 3] = [
+        [0, 2, 1],
+        [1, 0, 2],
+        [2, 1, 0],
+    ];
+    let three_cycles: [[usize; 3]; 2] = [
+        [1, 2, 0],
+        [2, 0, 1],
+    ];
+    let eval_perm = |perm: [usize; 3]| -> (f32, Vec3, Vec3) {
+        let s_mesh = Vec3::new(s_arr[perm[0]], s_arr[perm[1]], s_arr[perm[2]]);
+        let k = s_mesh / s_ibm;
+        let t_full: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv * k).sum::<Vec3>() / n;
+        let err_full = rms_with(k, t_full);
+        (err_full, k, t_full)
+    };
+    let best_2 = two_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let best_3 = three_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+
+    let (_, k_best, mut t_best) = if best_3.0 < 0.85 * best_2.0 {
+        best_3
+    } else {
+        best_2
+    };
+    if (k_best.x - 1.0).abs() < 1e-4 { t_best.x = 0.0; }
+    if (k_best.y - 1.0).abs() < 1e-4 { t_best.y = 0.0; }
+    if (k_best.z - 1.0).abs() < 1e-4 { t_best.z = 0.0; }
+    let err_best = rms_with(k_best, t_best);
     if err_best < 0.40 * err_raw_id && err_best < 0.50 * err_id_t {
         Some(Mat4::from_scale_rotation_translation(k_best, Quat::IDENTITY, t_best))
     } else {
@@ -2305,6 +2458,9 @@ fn extract_gltf_mesh(
     base_dir: &Path,
     mesh: &serde_json::Value,
     materials: &[serde_json::Value],
+    nodes: &[serde_json::Value],
+    node_parents: &HashMap<usize, usize>,
+    world_xforms: &HashMap<usize, Mat4>,
     base_name: &str,
     _idx: usize,
     world: Mat4,
@@ -2471,7 +2627,10 @@ fn extract_gltf_mesh(
                 &raw_pos,
                 joints_slice,
                 weights_slice,
-                &skin_ref.ibms,
+                skin_ref,
+                nodes,
+                node_parents,
+                world_xforms,
             )
             .map(|fix_m| skin_ref.rest_skin_mats.iter().map(|&rm| rm * fix_m).collect());
             let rest_mats: &[Mat4] = fixed_rest_mats
@@ -6286,6 +6445,285 @@ mod gltf_import_tests {
             }
         }
     }
+    #[test]
+    fn granny_7_glb_all_submeshes_align_to_exact_rest_pose() {
+        let path = Path::new(
+            "/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read granny_7.glb");
+        let meshes = parse_gltf(path, &bytes).expect("parse granny_7.glb");
+
+        let find = |name: &str| {
+            meshes
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("missing mesh {name}"))
+        };
+        let aabb = |pts: &[Vec3]| -> (Vec3, Vec3) {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for &p in pts {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            (lo, hi)
+        };
+
+        let body = meshes
+            .iter()
+            .find(|m| m.name == "Object_13" || m.name == "Granny_GrannyBakeLight11_0")
+            .expect("missing skinned body mesh");
+        let eyes = find("Eyes_Eye_0");
+        let eyes_lock = find("EyesLock_Skin_0");
+        let teeth_u = find("Tand_TandUppe_0");
+        let teeth_l = find("Tand_TandNere_0");
+        let hair = find("Hair_HairMap1_0");
+        let hat = find("PREFAB_Hat_Santa1_MAT_Hat_Santa_0");
+        let lleg = find("GrannyLleg2_GrannyLeg_0");
+        let rleg = find("GrannyRleg2_GrannyLeg_0");
+        let bat_blood = find("BatBloody_Blood_0");
+        let bat_wood = find("BatBloody_ASHSEN_2_0");
+
+        let skin = body.skin.as_ref().expect("body must be skinned");
+        let head_idx = skin
+            .bones
+            .iter()
+            .position(|b| b.name == "Bip01 Head_020")
+            .expect("missing Bip01 Head_020");
+        let lhand_idx = skin
+            .bones
+            .iter()
+            .position(|b| b.name == "Bip01 L Hand_027")
+            .expect("missing Bip01 L Hand_027");
+        let rhand_idx = skin
+            .bones
+            .iter()
+            .position(|b| b.name == "Bip01 R Hand_046")
+            .expect("missing Bip01 R Hand_046");
+
+        let head_verts: Vec<Vec3> = body
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| skin.corner_bones[i][0] as usize == head_idx && skin.corner_weights[i][0] > 0.5)
+            .map(|(_, &p)| p)
+            .collect();
+        let (head_lo, head_hi) = aabb(&head_verts);
+        let (eyes_lo, eyes_hi) = aabb(&eyes.positions);
+        let (eyes_lock_lo, _eyes_lock_hi) = aabb(&eyes_lock.positions);
+        let (tu_lo, tu_hi) = aabb(&teeth_u.positions);
+        let (tl_lo, tl_hi) = aabb(&teeth_l.positions);
+        let (hair_lo, hair_hi) = aabb(&hair.positions);
+        let (hat_lo, hat_hi) = aabb(&hat.positions);
+        let (body_lo, body_hi) = aabb(&body.positions);
+        let (lleg_lo, _) = aabb(&lleg.positions);
+        let (rleg_lo, _) = aabb(&rleg.positions);
+        let (bat_b_lo, bat_b_hi) = aabb(&bat_blood.positions);
+        let (bat_w_lo, bat_w_hi) = aabb(&bat_wood.positions);
+
+        // Granny faces -X: nose tip (head_lo.x) must project IN FRONT of eyes and teeth
+        // (regression guard against 3-cycle [1,2,0] X compression that pushed eyes/teeth out in front).
+        assert!(
+            head_lo.x < eyes_lo.x - 0.0005,
+            "eyes jutting out in front of face: head_lo.x={:.5} vs eyes_lo.x={:.5}",
+            head_lo.x,
+            eyes_lo.x
+        );
+        assert!(
+            head_lo.x < eyes_lock_lo.x - 0.0005,
+            "EyesLock jutting out in front of face: head_lo.x={:.5} vs eyes_lock_lo.x={:.5}",
+            head_lo.x,
+            eyes_lock_lo.x
+        );
+        assert!(
+            head_lo.x < tu_lo.x - 0.0005 && head_lo.x < tl_lo.x - 0.0005,
+            "teeth jutting out in front of face: head_lo.x={:.5} vs teeth_u={:.5} teeth_l={:.5}",
+            head_lo.x,
+            tu_lo.x,
+            tl_lo.x
+        );
+        // Eyes and teeth must sit strictly inside the head's Y and Z envelopes.
+        assert!(
+            eyes_lo.y > head_lo.y && eyes_hi.y < head_hi.y && eyes_lo.z > head_lo.z && eyes_hi.z < head_hi.z,
+            "eyes [{eyes_lo:?}, {eyes_hi:?}] outside head [{head_lo:?}, {head_hi:?}]"
+        );
+        assert!(
+            tu_lo.y > head_lo.y && tu_hi.y < head_hi.y && tl_lo.y > head_lo.y && tl_hi.y < head_hi.y,
+            "teeth Y outside head Y [{:.5}, {:.5}]",
+            head_lo.y,
+            head_hi.y
+        );
+        // Back of head and width must align tightly with Hair (within 0.0005 world units = 0.05 studs at 100x).
+        assert!(
+            (head_hi.x - hair_hi.x).abs() < 0.0005,
+            "head back X {:.5} drifted from hair back X {:.5}",
+            head_hi.x,
+            hair_hi.x
+        );
+        assert!(
+            (head_lo.z - hair_lo.z).abs() < 0.0005 && (head_hi.z - hair_hi.z).abs() < 0.0005,
+            "head Z [{:.5}, {:.5}] drifted from hair Z [{:.5}, {:.5}]",
+            head_lo.z,
+            head_hi.z,
+            hair_lo.z,
+            hair_hi.z
+        );
+        // Crown of head must sit right under the Santa hat rim (within 0.001 of 0.1657).
+        assert!(
+            head_hi.y > hat_lo.y && head_hi.y < hat_hi.y && (head_hi.y - 0.16571).abs() < 0.0004,
+            "head top Y {:.5} misaligned with hat [{:.5}, {:.5}]",
+            head_hi.y,
+            hat_lo.y,
+            hat_hi.y
+        );
+        // Body feet must align closely with rigid leg meshes (within 0.0008 world units).
+        assert!(
+            (body_lo.y - lleg_lo.y).abs() < 0.0008 && (body_lo.y - rleg_lo.y).abs() < 0.0008,
+            "body bottom Y {:.5} drifted from legs ({:.5}, {:.5})",
+            body_lo.y,
+            lleg_lo.y,
+            rleg_lo.y
+        );
+        assert!(body_hi.y >= head_hi.y - 1e-5);
+        // Hand vertices must stay tightly centered on L/R hand bones (within 0.0006 world units).
+        for (h_idx, h_name) in [(lhand_idx, "L Hand"), (rhand_idx, "R Hand")] {
+            let pts: Vec<Vec3> = body
+                .positions
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| skin.corner_bones[i][0] as usize == h_idx && skin.corner_weights[i][0] > 0.5)
+                .map(|(_, &p)| p)
+                .collect();
+            let ctr = pts.iter().copied().fold(Vec3::ZERO, |a, b| a + b) / (pts.len() as f32);
+            let dist = (ctr - skin.bones[h_idx].pos).length();
+            assert!(
+                dist < 0.0006,
+                "{h_name} verts centroid {ctr:?} drifted {dist:.5} from bone {:?}",
+                skin.bones[h_idx].pos
+            );
+        }
+        // Bat parts must share exact glTF world coordinates near the right hand.
+        assert!(
+            (bat_b_hi - bat_w_hi).length() < 0.01 && (bat_b_lo.y - bat_w_lo.y).abs() < 0.005,
+            "bat submeshes misaligned: blood=[{bat_b_lo:?},{bat_b_hi:?}] wood=[{bat_w_lo:?},{bat_w_hi:?}]"
+        );
+    }
+
+    #[test]
+    fn permuted_ibm_scale_fix_uses_exact_scene_node_pivot_and_2cycle_fallback() {
+        // Synthetic skinned mesh with non-uniform scale S = [0.8, 0.7, 1.4] and a -90 deg X
+        // rotation (Y<->Z swap) around a non-zero world pivot P0 = [10, 5, -2].
+        let s_ibm = Vec3::new(0.8, 0.7, 1.4);
+        let s_mesh = Vec3::new(0.8, 1.4, 0.7); // perm = [0, 2, 1]
+        let p0 = Vec3::new(10.0, 5.0, -2.0);
+        let world_scale = 0.01f32;
+        // Bind-pose joint world positions (standing along Y, spread along Z, thin along X)
+        let joint_world_pos = [
+            p0 + Vec3::new(0.0, 0.0, 0.0),
+            p0 + Vec3::new(0.0, 0.5, 0.0),
+            p0 + Vec3::new(0.0, 1.0, 0.0),
+            p0 + Vec3::new(0.0, 0.8, 0.4),
+            p0 + Vec3::new(0.0, 0.8, -0.4),
+        ];
+        // Build IBMs with scale s_ibm and world scale 0.01: W_j * IBM_j = diag(0.01 * s_ibm)
+        let mut ibms = Vec::new();
+        let mut rest_skin_mats = Vec::new();
+        let mut bones = Vec::new();
+        let mut world_xforms = HashMap::new();
+        let mut node_parents = HashMap::new();
+        let mut joint_to_bone = HashMap::new();
+        for (i, &jw) in joint_world_pos.iter().enumerate() {
+            let w_j = Mat4::from_scale_rotation_translation(Vec3::splat(world_scale), Quat::IDENTITY, jw);
+            let m_bind = Mat4::from_scale(s_ibm * world_scale);
+            let ibm = w_j.inverse() * m_bind;
+            ibms.push(ibm);
+            rest_skin_mats.push(w_j * ibm);
+            world_xforms.insert(i + 1, w_j);
+            joint_to_bone.insert(i + 1, i);
+            if i > 0 {
+                node_parents.insert(i + 1, 1);
+            }
+            bones.push(ImportedBone {
+                name: format!("J{i}"),
+                parent: if i == 0 { None } else { Some(0) },
+                rot: Mat3::IDENTITY,
+                pos: jw,
+                local_rot: Mat3::IDENTITY,
+                local_pos: if i == 0 { jw } else { jw - joint_world_pos[0] },
+            });
+        }
+        // Build vertices with permuted scale around p0: v_raw = origin + (p_world - p0) / (world_scale * s_mesh)
+        let origin_in_mesh = p0 / (s_ibm * world_scale);
+        let mut raw_pos = Vec::new();
+        let mut joints_attr = Vec::new();
+        let mut weights_attr = Vec::new();
+        for (ji, &jw) in joint_world_pos.iter().enumerate() {
+            // Add slight front/back X offset to mimic a humanoid body (testing 2-cycle vs 3-cycle!)
+            let x_off = if ji == 0 { -0.05 } else { 0.02 };
+            let target_w = jw + Vec3::new(x_off, 0.0, 0.0);
+            let v_raw = origin_in_mesh + (target_w - p0) / (s_mesh * world_scale);
+            raw_pos.push(v_raw);
+            joints_attr.push([ji as u16, 0, 0, 0]);
+            weights_attr.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        let skin_ref = ParsedGltfSkin {
+            bones,
+            rest_skin_mats: rest_skin_mats.clone(),
+            ibms,
+            joint_to_bone,
+            orig_joint_count: 5,
+        };
+
+        // Case 1: Scene node 0 carries the source non-uniform scale + -90 deg X rotation at P0.
+        let q_neg90_x = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let nodes = vec![serde_json::json!({
+            "name": "SourceMeshNode",
+            "rotation": [q_neg90_x.x, q_neg90_x.y, q_neg90_x.z, q_neg90_x.w],
+            "scale": [s_ibm.x, s_ibm.y, s_ibm.z]
+        })];
+        world_xforms.insert(0, Mat4::from_scale_rotation_translation(s_ibm * world_scale, q_neg90_x, p0));
+
+        let fix = detect_permuted_ibm_scale_fix(
+            &raw_pos,
+            &joints_attr,
+            &weights_attr,
+            &skin_ref,
+            &nodes,
+            &node_parents,
+            &world_xforms,
+        )
+        .expect("must detect exact scene-node permuted IBM scale fix");
+        for (ji, &jw) in joint_world_pos.iter().enumerate() {
+            let x_off = if ji == 0 { -0.05 } else { 0.02 };
+            let expected_w = jw + Vec3::new(x_off, 0.0, 0.0);
+            let got_w = (rest_skin_mats[ji] * fix).transform_point3(raw_pos[ji]);
+            assert!(
+                (got_w - expected_w).length() < 1e-4,
+                "joint {ji} world pos mismatch: got {got_w:?} vs expected {expected_w:?}"
+            );
+        }
+
+        // Case 2: Source node stripped — fallback must still select 2-cycle [0,2,1] (k.x == 1.0).
+        let fix_fallback = detect_permuted_ibm_scale_fix(
+            &raw_pos,
+            &joints_attr,
+            &weights_attr,
+            &skin_ref,
+            &[],
+            &node_parents,
+            &world_xforms,
+        )
+        .expect("fallback must detect 2-cycle permutation when source node is stripped");
+        assert!(
+            (fix_fallback.x_axis.x - 1.0).abs() < 1e-4,
+            "fallback must keep unchanged X axis at scale 1.0, got {}",
+            fix_fallback.x_axis.x
+        );
+    }
+
     fn make_tiny_png(rgba: [u8; 4]) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba(rgba));
         let mut out = Vec::new();

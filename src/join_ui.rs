@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
-use rustudio_net::live::JoinStage;
+use rustudio_net::live::{DiagLog, JoinStage};
 
 use crate::app::Editor;
 use rustudio_engine::theme;
@@ -21,6 +21,9 @@ const LOCAL_COPY_AFTER: Duration = Duration::from_secs(15);
 const LOCAL_COPY_QUIET: Duration = Duration::from_secs(12);
 /// Show a gentle download-progress reassurance on large places after this long.
 const LARGE_DOWNLOAD_NOTICE: Duration = Duration::from_secs(20);
+
+/// How long the "Copied!" confirmation remains visible after clicking Copy Log.
+const COPY_CONFIRM_DURATION: Duration = Duration::from_secs(2);
 
 pub struct JoinProgress {
     pub place: u64,
@@ -45,11 +48,16 @@ pub struct JoinProgress {
     pub error: Option<String>,
     failed_after: Option<Duration>,
     total_failed_after: Option<Duration>,
+    diag: DiagLog,
+    pub log_open: bool,
+    copied_at: Option<Instant>,
 }
 
 impl JoinProgress {
     pub fn new(place: u64) -> Self {
         let now = Instant::now();
+        let diag = DiagLog::with_started(now);
+        diag.log_line(format!("Started opening place {place}"));
         JoinProgress {
             place,
             universe: 0,
@@ -71,7 +79,88 @@ impl JoinProgress {
             error: None,
             failed_after: None,
             total_failed_after: None,
+            diag,
+            log_open: false,
+            copied_at: None,
         }
+    }
+
+    pub fn diag_log(&self) -> &DiagLog {
+        &self.diag
+    }
+
+    pub fn log_line(&self, msg: impl AsRef<str>) {
+        self.diag.log_line(msg);
+    }
+
+    /// Formats the complete diagnostic report copied to the clipboard when the
+    /// user clicks "Copy Log".
+    pub fn format_diagnostic_report(&self) -> String {
+        let stage_name = self
+            .stage
+            .map(|s| s.label())
+            .unwrap_or("Looking up the place");
+        let mode = if self.as_copy {
+            match self.version {
+                Some(v) => format!("Local Copy (version {v})"),
+                None => "Local Copy".into(),
+            }
+        } else if self.joining() {
+            "Team Create (Live)".into()
+        } else {
+            match self.version {
+                Some(v) => format!("Cloud Place (version {v})"),
+                None => "Cloud Place".into(),
+            }
+        };
+        let status = if let Some(err) = &self.error {
+            format!("Error: {err}")
+        } else if let Some((n, msg)) = &self.waiting {
+            if msg.is_empty() {
+                format!("Waiting (check {n})")
+            } else {
+                format!("Waiting (check {n}): {msg}")
+            }
+        } else {
+            "In progress".into()
+        };
+        let mut out = String::new();
+        out.push_str("=== Rustudio Team Create Diagnostic Log ===
+");
+        out.push_str(&format!("Place ID: {}
+", self.place));
+        if self.universe != 0 {
+            out.push_str(&format!("Universe ID: {}
+", self.universe));
+        }
+        if !self.name.is_empty() {
+            out.push_str(&format!("Place Name: {}
+", self.name));
+        }
+        if !self.experience.is_empty() && self.experience != self.name {
+            out.push_str(&format!("Experience: {}
+", self.experience));
+        }
+        out.push_str(&format!("Mode: {mode}
+"));
+        out.push_str(&format!("Current Stage: {stage_name}
+"));
+        out.push_str(&format!("Elapsed: {}
+", secs(self.elapsed())));
+        out.push_str(&format!(
+            "Counters: {} instances | {} packets | {} batches | {} recovered errors
+",
+            self.instances,
+            self.packets.max(self.batches),
+            self.batches,
+            self.recovered_errors
+        ));
+        out.push_str(&format!("Status: {status}
+"));
+        out.push_str(&format!("--- Log ({} lines) ---
+", self.diag.len()));
+        out.push_str(&self.diag.format_text());
+        out
     }
 
     pub fn with_open_options(mut self, version: Option<u64>, as_copy: bool) -> Self {
@@ -104,6 +193,10 @@ impl JoinProgress {
         self.universe = universe;
         self.name = name.to_string();
         self.experience = experience.to_string();
+        self.diag.log_line(format!(
+            "Place resolved: place={} universe={universe} name={name:?} experience={experience:?}",
+            self.place
+        ));
         if self.lookup.is_none() {
             self.lookup = Some(self.stage_started.elapsed());
             self.stage_started = Instant::now();
@@ -138,6 +231,7 @@ impl JoinProgress {
         self.stage = Some(s);
         self.stage_started = Instant::now();
         self.waiting = None;
+        self.diag.log_line(format!("Stage -> {:?} ({})", s, s.label()));
     }
 
     pub fn waiting(&mut self, attempt: u32, message: String) {
@@ -164,6 +258,7 @@ impl JoinProgress {
     /// The open failed: the step under way stops its clock.
     pub fn fail(&mut self, e: String) {
         if self.error.is_none() {
+            self.diag.log_line(format!("Failed: {e}"));
             self.failed_after = Some(self.stage_started.elapsed());
             self.total_failed_after = Some(self.started.elapsed());
             self.error = Some(e);
@@ -269,9 +364,21 @@ impl Editor {
             && (j.error.is_some()
                 || stage_elapsed >= LOCAL_COPY_AFTER
                 || j.quiet() >= LOCAL_COPY_QUIET);
+        let pal = crate::studio_ui::theme::current();
+        let log_open = j.log_open;
+        let copied_recently = j
+            .copied_at
+            .is_some_and(|at| at.elapsed() < COPY_CONFIRM_DURATION);
+        let log_count = j.diag.len();
+        let log_lines = if log_open { j.diag.lines() } else { Vec::new() };
+        let dropped_lines = if log_open { j.diag.dropped() } else { 0 };
+        let max_modal_w = (ctx.content_rect().width() - 32.0).max(300.0);
+        let modal_w = (if log_open { 460.0f32 } else { 400.0f32 }).min(max_modal_w);
         let mut cancel = false;
         let mut retry = false;
         let mut open_local_copy = false;
+        let mut toggle_log = false;
+        let mut copy_log = false;
         egui::Modal::new(egui::Id::new("join_modal"))
             .frame(
                 egui::Frame::new()
@@ -281,7 +388,7 @@ impl Editor {
                     .inner_margin(22.0),
             )
             .show(ctx, |ui| {
-                ui.set_width(400.0);
+                ui.set_width(modal_w);
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 // The place.
                 ui.vertical_centered(|ui| {
@@ -436,8 +543,124 @@ impl Editor {
                     }
                 }
 
+                // Diagnostic Log toggle & Copy Log bar (available in all states).
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let toggle_label = if log_open {
+                        format!("Hide Log ({log_count})")
+                    } else {
+                        format!("Open Log ({log_count})")
+                    };
+                    let toggle_btn = egui::Button::new(
+                        RichText::new(toggle_label).size(11.5).color(pal.text),
+                    )
+                    .fill(pal.pill_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(4.0)
+                    .min_size(egui::vec2(88.0, 22.0));
+                    if ui
+                        .add(toggle_btn)
+                        .on_hover_text("Toggle live Team Create diagnostic log")
+                        .clicked()
+                    {
+                        toggle_log = true;
+                    }
+                    ui.add_space(6.0);
+                    let copy_text = if copied_recently {
+                        RichText::new("Copied!").size(11.5).color(pal.success).strong()
+                    } else {
+                        RichText::new("Copy Log").size(11.5).color(pal.text)
+                    };
+                    let copy_btn = egui::Button::new(copy_text)
+                        .fill(pal.pill_bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if copied_recently { pal.success } else { pal.border },
+                        ))
+                        .corner_radius(4.0)
+                        .min_size(egui::vec2(74.0, 22.0));
+                    if ui
+                        .add(copy_btn)
+                        .on_hover_text("Copy full diagnostic log to clipboard")
+                        .clicked()
+                    {
+                        copy_log = true;
+                    }
+                });
+                if log_open {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(pal.input_bg)
+                        .stroke(egui::Stroke::new(1.0, pal.border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("join_diag_log")
+                                .max_height(170.0)
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if dropped_lines > 0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "… ({dropped_lines} earlier line(s) truncated)"
+                                            ))
+                                            .font(egui::FontId::monospace(10.5))
+                                            .color(pal.text_dim),
+                                        );
+                                    }
+                                    if log_lines.is_empty() {
+                                        ui.label(
+                                            RichText::new("No diagnostic entries yet…")
+                                                .font(egui::FontId::monospace(10.5))
+                                                .color(pal.text_dim),
+                                        );
+                                    } else {
+                                        for line in &log_lines {
+                                            let lower = line.to_ascii_lowercase();
+                                            let color = if lower.contains("failed")
+                                                || lower.contains("error")
+                                                || lower.contains("fatal")
+                                                || lower.contains("timed out")
+                                                || lower.contains("timeout")
+                                                || lower.contains("panicked")
+                                            {
+                                                pal.danger
+                                            } else if lower.contains("warn")
+                                                || lower.contains("retry")
+                                                || lower.contains("stall")
+                                                || lower.contains("skipped")
+                                                || lower.contains("backoff")
+                                            {
+                                                pal.warning
+                                            } else if lower.contains("ready")
+                                                || lower.contains("connected")
+                                                || lower.contains(" ok")
+                                            {
+                                                pal.success
+                                            } else {
+                                                pal.text
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(line)
+                                                        .font(egui::FontId::monospace(10.5))
+                                                        .color(color),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    }
+                                });
+                        });
+                }
+
                 // Footer.
-                ui.add_space(16.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Elapsed {}", secs(j.elapsed()))).size(12.0).color(theme::TEXT_DIM));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -468,8 +691,21 @@ impl Editor {
                     });
                 });
             });
-        if j.error.is_none() {
+        if j.error.is_none() || copied_recently {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if copy_log {
+            if let Some(j) = self.cloud.join.as_mut() {
+                let report = j.format_diagnostic_report();
+                ctx.copy_text(report);
+                j.copied_at = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if toggle_log {
+            if let Some(j) = self.cloud.join.as_mut() {
+                j.log_open = !j.log_open;
+            }
         }
         if retry {
             self.cancel_join();
@@ -493,5 +729,29 @@ impl Editor {
         if !failed {
             self.info("Cancelled opening the place");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_progress_log_line_redacts_and_formats_diagnostic_report() {
+        let mut jp = JoinProgress::new(123456789).with_open_options(None, false);
+        jp.found(987654, "locust", "Locust Experience");
+        jp.stage(JoinStage::Connecting);
+        jp.progress(42, 15, 1);
+        jp.log_line("Header Cookie=.ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.--secretvalue");
+
+        let report = jp.format_diagnostic_report();
+        assert!(report.contains("Place ID: 123456789"), "{report}");
+        assert!(report.contains("Universe ID: 987654"), "{report}");
+        assert!(report.contains("Place Name: locust"), "{report}");
+        assert!(report.contains("Counters: 15 instances | 42 packets"), "{report}");
+        assert!(report.contains("1 recovered errors"), "{report}");
+        assert!(!report.contains("DO-NOT-SHARE-THIS"), "cookie leaked in report: {report}");
+        assert!(!report.contains("secretvalue"), "secret leaked in report: {report}");
+        assert!(report.contains("<redacted>"), "{report}");
     }
 }

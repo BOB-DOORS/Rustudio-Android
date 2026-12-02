@@ -668,8 +668,14 @@ impl MobileWindowManager {
 
     /// Returns `true` if a floating window hosting `tab` is open.
     pub fn contains_tab(&self, tab: &Tab) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        if self.windows.iter().any(|w| w.tab == *tab) {
+            return true;
+        }
         let id = window_id_for_tab(tab);
-        self.windows.iter().any(|w| w.id == id || w.tab == *tab)
+        self.windows.iter().any(|w| w.id == id)
     }
 
     /// Returns the `id` of the topmost (highest `z_order`) floating window.
@@ -770,23 +776,46 @@ impl MobileWindowManager {
     /// Touch input handlers and the 3D viewport can query this to avoid passing
     /// touch drags or taps through floating windows.
     pub fn hit_rects(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        self.fill_hit_rects(&mut out);
+        out
+    }
+
+    /// Writes the screen rectangles occupied by visible floating windows in
+    /// ascending `z_order` into `out`, reusing its capacity.
+    pub fn fill_hit_rects(&self, out: &mut Vec<Rect>) {
+        out.clear();
+        if self.windows.is_empty() {
+            return;
+        }
         let title_h = self.current_title_bar_height();
         let mut order: Vec<usize> = (0..self.windows.len())
             .filter(|&i| !self.windows[i].minimized)
             .collect();
         order.sort_by_key(|&i| (self.windows[i].z_order, i));
-        order
-            .into_iter()
-            .map(|i| self.windows[i].visible_rect(title_h))
-            .collect()
+        out.reserve(order.len());
+        for i in order {
+            out.push(self.windows[i].visible_rect(title_h));
+        }
     }
 
     /// Returns title-bar and resize-grip rects for immediate touch dragging.
     pub fn drag_handle_rects(&self) -> Vec<Rect> {
+        let mut out = Vec::new();
+        self.fill_drag_handle_rects(&mut out);
+        out
+    }
+
+    /// Writes title-bar and resize-grip rects for immediate touch dragging
+    /// into `out`, reusing its capacity.
+    pub fn fill_drag_handle_rects(&self, out: &mut Vec<Rect>) {
+        out.clear();
+        if self.windows.is_empty() {
+            return;
+        }
         let title_h = self.current_title_bar_height();
         let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
         let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
-        let mut out = Vec::new();
         for w in self.windows.iter().filter(|w| !w.minimized) {
             let r = w.visible_rect(title_h);
             let title_r = Rect::from_min_max(r.min, Pos2::new(r.max.x, (r.min.y + title_h).min(r.max.y)));
@@ -800,7 +829,6 @@ impl MobileWindowManager {
                 out.push(corner);
             }
         }
-        out
     }
 
     /// Returns `true` if `pos` falls inside any visible (non-minimized) floating window.
@@ -823,6 +851,11 @@ impl MobileWindowManager {
             return true;
         }
         false
+    }
+
+    /// Returns `true` if any floating window is currently minimized.
+    pub fn has_minimized(&self) -> bool {
+        self.windows.iter().any(|w| w.minimized)
     }
 
     /// Lists currently minimized floating windows as `(id, title, tab)`.

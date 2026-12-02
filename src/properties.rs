@@ -3573,9 +3573,6 @@ fn has_valid_primary_part(doc: &doc::Document, m: Ref) -> bool {
 }
 
 fn model_pivot_doc(doc: &doc::Document, r: Ref) -> Option<Xform> {
-    if let Some(xf) = crate::part_drag::editor_model_pivot(doc, r) {
-        return Some(xf);
-    }
     if !doc.class_of(r).is_some_and(|c| doc::is_a(&c, "Model")) {
         return None;
     }
@@ -3590,25 +3587,68 @@ fn model_pivot_doc(doc: &doc::Document, r: Ref) -> Option<Xform> {
     if let Some(wp) = cf_of(doc.prop(r, "WorldPivotData")) {
         return Some(wp);
     }
-    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-    for desc in doc.dom.descendants_of(r) {
-        if !doc::is_a(desc.class.as_str(), "BasePart") {
-            continue;
-        }
-        let Some(xf) = cf_of(doc.prop(desc.referent(), "CFrame")) else { continue };
-        let size = match doc.prop(desc.referent(), "Size") {
-            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
-            _ => Vec3::ONE,
-        };
-        let half = Vec3::new(
-            (xf.rot.x_axis.x.abs() * size.x + xf.rot.y_axis.x.abs() * size.y + xf.rot.z_axis.x.abs() * size.z) * 0.5,
-            (xf.rot.x_axis.y.abs() * size.x + xf.rot.y_axis.y.abs() * size.y + xf.rot.z_axis.y.abs() * size.z) * 0.5,
-            (xf.rot.x_axis.z.abs() * size.x + xf.rot.y_axis.z.abs() * size.y + xf.rot.z_axis.z.abs() * size.z) * 0.5,
-        );
-        lo = lo.min(xf.pos - half);
-        hi = hi.max(xf.pos + half);
+    // Cache fallback descendant AABB pivot per (doc.id, tree_revision, journal_end, r)
+    // and skip Bones / animation data subtrees so skinned models with 30k+ descendants
+    // never stall the Properties panel.
+    thread_local! {
+        static MODEL_PIVOT_CACHE: std::cell::RefCell<Vec<((u64, u64, u64, Ref), Xform)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    Some(Xform { pos: if lo.is_finite() { (lo + hi) * 0.5 } else { Vec3::ZERO }, rot: glam::Mat3::IDENTITY })
+    let key = (doc.id, doc.tree_revision, doc.journal_end(), r);
+    if let Some(hit) = MODEL_PIVOT_CACHE.with(|c| {
+        c.borrow().iter().find(|(k, _)| *k == key).map(|(_, xf)| *xf)
+    }) {
+        return Some(hit);
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    if let Some(root_inst) = doc.dom.get_by_ref(r) {
+        let mut stack: Vec<Ref> = root_inst.children().to_vec();
+        while let Some(cur) = stack.pop() {
+            let Some(desc) = doc.dom.get_by_ref(cur) else {
+                continue;
+            };
+            if matches!(
+                desc.class.as_str(),
+                "Bone"
+                    | "KeyframeSequence"
+                    | "CurveAnimation"
+                    | "Keyframe"
+                    | "Pose"
+                    | "NumberPose"
+                    | "KeyframeMarker"
+            ) {
+                continue;
+            }
+            if doc::is_a(desc.class.as_str(), "BasePart") {
+                if let Some(xf) = cf_of(doc.prop(cur, "CFrame")) {
+                    let size = match doc.prop(cur, "Size") {
+                        Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                        _ => Vec3::ONE,
+                    };
+                    let half = Vec3::new(
+                        (xf.rot.x_axis.x.abs() * size.x + xf.rot.y_axis.x.abs() * size.y + xf.rot.z_axis.x.abs() * size.z) * 0.5,
+                        (xf.rot.x_axis.y.abs() * size.x + xf.rot.y_axis.y.abs() * size.y + xf.rot.z_axis.y.abs() * size.z) * 0.5,
+                        (xf.rot.x_axis.z.abs() * size.x + xf.rot.y_axis.z.abs() * size.y + xf.rot.z_axis.z.abs() * size.z) * 0.5,
+                    );
+                    lo = lo.min(xf.pos - half);
+                    hi = hi.max(xf.pos + half);
+                }
+            }
+            stack.extend_from_slice(desc.children());
+        }
+    }
+    let res = Xform {
+        pos: if lo.is_finite() { (lo + hi) * 0.5 } else { Vec3::ZERO },
+        rot: glam::Mat3::IDENTITY,
+    };
+    MODEL_PIVOT_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() >= 16 {
+            v.remove(0);
+        }
+        v.push((key, res));
+    });
+    Some(res)
 }
 
 fn attachment_parent_world_xform(doc: &doc::Document, r: Ref) -> Xform {
@@ -5092,5 +5132,53 @@ mod tests {
         let (mut doc, ws) = test_doc();
         let part = doc.insert(ws, InstanceBuilder::new("Part"));
         assert_eq!(read_prop_value_doc(&doc, None, part, "Part", "ResizeableFaces"), Some(Variant::Faces(Faces::all())));
+    }
+
+    #[test]
+    fn model_world_pivot_skips_bones_and_anim_subtrees_and_invalidates_cache() {
+        let (mut doc, ws) = test_doc();
+        let model = doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("SkinnedModel"));
+        let p1 = doc.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_name("Body")
+                .with_property("CFrame", cf(glam::Vec3::new(0.0, 2.0, 0.0)))
+                .with_property("Size", v3_var(glam::Vec3::new(2.0, 2.0, 2.0))),
+        );
+        let p2 = doc.insert(
+            model,
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("CFrame", cf(glam::Vec3::new(0.0, 6.0, 0.0)))
+                .with_property("Size", v3_var(glam::Vec3::new(2.0, 2.0, 2.0))),
+        );
+        // Add Bones and KeyframeSequences with extreme CFrames that must not affect Model pivot
+        for i in 0..50 {
+            doc.insert(
+                p1,
+                rbx_dom_weak::InstanceBuilder::new("Bone")
+                    .with_name(format!("Bone_{i}"))
+                    .with_property("CFrame", cf(glam::Vec3::new(999.0, 999.0, 999.0))),
+            );
+        }
+        let kfs = doc.insert(model, rbx_dom_weak::InstanceBuilder::new("KeyframeSequence").with_name("Idle"));
+        let kf = doc.insert(kfs, rbx_dom_weak::InstanceBuilder::new("Keyframe"));
+        doc.insert(
+            kf,
+            rbx_dom_weak::InstanceBuilder::new("Pose")
+                .with_name("Bone_0")
+                .with_property("CFrame", cf(glam::Vec3::new(-999.0, -999.0, -999.0))),
+        );
+
+        let piv1 = super::model_pivot_doc(&doc, model).expect("pivot");
+        assert_vec3_near(piv1.pos, glam::Vec3::new(0.0, 4.0, 0.0), 1e-3);
+        // Second call hits cache with identical result
+        let piv2 = super::model_pivot_doc(&doc, model).expect("cached pivot");
+        assert_vec3_near(piv2.pos, glam::Vec3::new(0.0, 4.0, 0.0), 1e-3);
+
+        // Moving p2 bumps journal_end and invalidates cache immediately
+        doc.set_prop_live(p2, rbx_dom_weak::ustr("CFrame"), cf(glam::Vec3::new(0.0, 10.0, 0.0)));
+        let piv3 = super::model_pivot_doc(&doc, model).expect("updated pivot");
+        assert_vec3_near(piv3.pos, glam::Vec3::new(0.0, 6.0, 0.0), 1e-3);
     }
 }

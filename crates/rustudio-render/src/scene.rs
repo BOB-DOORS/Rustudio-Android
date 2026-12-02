@@ -450,7 +450,7 @@ pub struct Scene {
     pub bounds: Vec<Vec4>,
     is_part: HashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
-    owners: HashMap<Ref, Vec<Ref>>,
+    owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     changes: SceneChanges,
     /// The voxel terrain needs re-meshing.
     pub terrain_dirty: bool,
@@ -464,6 +464,7 @@ pub struct Scene {
     scratch_moved: rustc_hash::FxHashSet<Ref>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    scratch_skinned: rustc_hash::FxHashSet<Ref>,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -761,10 +762,14 @@ impl Scene {
         let mut restyled = std::mem::take(&mut self.scratch_restyled);
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
         let mut retinted = std::mem::take(&mut self.scratch_retinted);
+        // Skinned MeshParts whose Bone/FaceControls pose changed: ScenePart
+        // metadata and owner deps are unchanged, only skinning needs to run.
+        let mut skinned = std::mem::take(&mut self.scratch_skinned);
         full.clear();
         moved.clear();
         restyled.clear();
         retinted.clear();
+        skinned.clear();
         let cframe = rbx_dom_weak::ustr("CFrame");
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed:
         // skinned parts look their Bones up again and are redrawn.
@@ -805,8 +810,17 @@ impl Scene {
                     if let Some(o) = self.owners.get(&r) {
                         // A SurfaceAppearance's Color is instance data in Studio
                         // (a per-frame tint re-reads no textures or meshes).
-                        if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                        let class = doc.class_of(r);
+                        if name.as_str() == "Color" && class.is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
+                        } else if (matches!(name.as_str(), "Transform" | "CFrame")
+                            && class.is_some_and(|c| c == "Bone"))
+                            || (name.as_str() == "CFrame"
+                                && class.is_some_and(|c| doc::is_a(&c, "Attachment")))
+                            || (name.as_str() != "Name"
+                                && class.is_some_and(|c| c == "FaceControls"))
+                        {
+                            skinned.extend(o.iter().copied());
                         } else {
                             full.extend(o.iter().copied());
                         }
@@ -886,6 +900,11 @@ impl Scene {
                         self.changes.removed.push(r);
                     }
                 }
+            }
+        }
+        for r in skinned.iter().copied() {
+            if !full.contains(&r) && self.index.contains_key(&r) {
+                self.changes.changed.push(r);
             }
         }
         for r in restyled.iter().copied() {
@@ -1037,10 +1056,12 @@ impl Scene {
         moved.clear();
         restyled.clear();
         retinted.clear();
+        skinned.clear();
         self.scratch_full = full;
         self.scratch_moved = moved;
         self.scratch_restyled = restyled;
         self.scratch_retinted = retinted;
+        self.scratch_skinned = skinned;
     }
 
     pub fn get(&self, r: Ref) -> Option<&ScenePart> {

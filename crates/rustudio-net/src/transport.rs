@@ -222,7 +222,28 @@ pub async fn connect_quic_with_timeout(
     t: &QuicTarget,
     timeout: std::time::Duration,
 ) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+    connect_quic_with_timeout_log(t, timeout, None).await
+}
+
+/// Like [`connect_quic_with_timeout`], emitting sanitized diagnostic log entries
+/// for QUIC dial attempts, latency, and TLS/cert/timeout errors.
+pub async fn connect_quic_with_timeout_log(
+    t: &QuicTarget,
+    timeout: std::time::Duration,
+    diag: Option<&crate::live::DiagLog>,
+) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
     use std::sync::Arc;
+    let started = std::time::Instant::now();
+    if let Some(d) = diag {
+        d.log_line(format!(
+            "QUIC dial relay={} rcc={}:{} pinned_certs={} timeout={}s",
+            t.relay,
+            t.rcc.0,
+            t.rcc.1,
+            t.cert_hashes.len(),
+            timeout.as_secs()
+        ));
+    }
     let provider = rustls::crypto::ring::default_provider();
     let algs = provider.signature_verification_algorithms;
     let mut provider = provider;
@@ -260,30 +281,65 @@ pub async fn connect_quic_with_timeout(
     tc.receive_window((128u32 << 20).into());
     cfg.transport_config(Arc::new(tc));
 
-    let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token)
-        .map_err(|e| NetError::Other(format!("udp bind: {e}")))?;
+    let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token).map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC udp bind failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("udp bind: {e}"))
+    })?;
     let mut ep = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
         sock.clone(),
         Arc::new(quinn::TokioRuntime),
     )
-    .map_err(|e| NetError::Other(format!("endpoint: {e}")))?;
+    .map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC endpoint init failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("endpoint: {e}"))
+    })?;
     ep.set_default_client_config(cfg);
     let server_name = t.rcc.0.to_string();
-    let connecting = ep
-        .connect(t.relay, &server_name)
-        .map_err(|e| NetError::Other(format!("connect: {e}")))?;
+    let connecting = ep.connect(t.relay, &server_name).map_err(|e| {
+        if let Some(d) = diag {
+            d.log_line(format!("QUIC connect init failed for {} ({}ms): {e}", t.relay, started.elapsed().as_millis()));
+        }
+        NetError::Other(format!("connect: {e}"))
+    })?;
     let conn = tokio::time::timeout(timeout, connecting)
         .await
         .map_err(|_| {
+            if let Some(d) = diag {
+                d.log_line(format!(
+                    "QUIC handshake to {} timed out after {}ms",
+                    t.relay,
+                    started.elapsed().as_millis()
+                ));
+            }
             NetError::Other(format!(
                 "QUIC handshake to {} timed out after {}s",
                 t.relay,
                 timeout.as_secs()
             ))
         })?
-        .map_err(|e| NetError::Other(format!("QUIC handshake: {e}")))?;
+        .map_err(|e| {
+            if let Some(d) = diag {
+                d.log_line(format!(
+                    "QUIC handshake to {} failed ({}ms): {e}",
+                    t.relay,
+                    started.elapsed().as_millis()
+                ));
+            }
+            NetError::Other(format!("QUIC handshake: {e}"))
+        })?;
+    if let Some(d) = diag {
+        d.log_line(format!(
+            "QUIC connected to {} in {}ms",
+            t.relay,
+            started.elapsed().as_millis()
+        ));
+    }
     Ok((ep, conn, sock))
 }
 

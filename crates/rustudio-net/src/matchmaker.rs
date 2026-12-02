@@ -299,12 +299,32 @@ impl<'a> Matchmaker<'a> {
         &self,
         universe_id: u64,
         place_id: u64,
-        _consent: LiveJoinConsent,
+        consent: LiveJoinConsent,
         budget: PollBudget,
         cancel: &std::sync::atomic::AtomicBool,
         progress: &mut dyn FnMut(u32, &str),
     ) -> Result<JoinResult> {
+        self.join_with_progress_cancel_log(universe_id, place_id, consent, budget, cancel, progress, None)
+    }
+
+    /// Like [`Self::join_with_progress_cancel`], emitting redacted per-poll
+    /// diagnostics to `diag`.
+    pub fn join_with_progress_cancel_log(
+        &self,
+        universe_id: u64,
+        place_id: u64,
+        _consent: LiveJoinConsent,
+        budget: PollBudget,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(u32, &str),
+        diag: Option<&crate::live::DiagLog>,
+    ) -> Result<JoinResult> {
         use std::sync::atomic::Ordering;
+        let log_diag = |msg: String| {
+            if let Some(d) = diag {
+                d.log_line(msg);
+            }
+        };
         let sleep_cancellable = |dur: std::time::Duration| -> bool {
             let end = std::time::Instant::now() + dur;
             while std::time::Instant::now() < end {
@@ -325,7 +345,19 @@ impl<'a> Matchmaker<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
-        self.can_collaborate(universe_id)?;
+        let collab_started = std::time::Instant::now();
+        log_diag(format!("Matchmaker: checking GetCanCollaborate(universe={universe_id})"));
+        if let Err(e) = self.can_collaborate(universe_id) {
+            log_diag(format!(
+                "Matchmaker: GetCanCollaborate failed ({}ms): {e}",
+                collab_started.elapsed().as_millis()
+            ));
+            return Err(e);
+        }
+        log_diag(format!(
+            "Matchmaker: GetCanCollaborate OK ({}ms)",
+            collab_started.elapsed().as_millis()
+        ));
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
@@ -335,6 +367,10 @@ impl<'a> Matchmaker<'a> {
         let mut attempt_rotations: u32 = 0;
         let mut last = String::new();
         let mut last_logged_status: Option<Option<i64>> = None;
+        log_diag(format!(
+            "Matchmaker: polling /v1/team-create place={place_id} attempt_id={}",
+            &attempt_id[..8.min(attempt_id.len())]
+        ));
         for attempt in 0..budget.attempts {
             if cancel.load(Ordering::Acquire) {
                 return Err(NetError::Other("Cancelled".into()));
@@ -342,6 +378,7 @@ impl<'a> Matchmaker<'a> {
             progress(attempt + 1, &last);
             let remaining = total.saturating_sub(started.elapsed());
             if remaining.is_zero() { break; }
+            let req_started = std::time::Instant::now();
             let reply = self.post_timeout(
                 GAMEJOIN_TEAM_CREATE,
                 &body,
@@ -349,35 +386,82 @@ impl<'a> Matchmaker<'a> {
                 Some(place_id),
                 remaining.min(std::time::Duration::from_secs(10)),
             );
+            let req_ms = req_started.elapsed().as_millis();
             if cancel.load(Ordering::Acquire) {
                 return Err(NetError::Other("Cancelled".into()));
             }
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
+                    let delay = poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()));
                     last = format!("Temporary server error (HTTP {status}); retrying");
                     log::warn!("team-create place {place_id} check {}: HTTP {status}", attempt + 1);
+                    log_diag(format!(
+                        "Matchmaker poll #{}: HTTP {status} ({req_ms}ms) -> retryable, backoff {}ms",
+                        attempt + 1,
+                        delay.as_millis()
+                    ));
                     progress(attempt + 1, &last);
-                    if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
+                    if sleep_cancellable(delay) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
                     continue;
                 }
                 Ok(reply) => reply,
-                Err(_) => {
+                Err(err) => {
+                    let delay = poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()));
                     last = "Request timed out or connection failed; retrying".into();
-                    log::warn!("team-create place {place_id} check {}: transport error", attempt + 1);
+                    log::warn!("team-create place {place_id} check {}: transport error: {err}", attempt + 1);
+                    log_diag(format!(
+                        "Matchmaker poll #{}: transport error ({req_ms}ms): {err}; backoff {}ms",
+                        attempt + 1,
+                        delay.as_millis()
+                    ));
                     progress(attempt + 1, &last);
-                    if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
+                    if sleep_cancellable(delay) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
                     continue;
                 }
             };
             if status != 200 {
+                log_diag(format!(
+                    "Matchmaker poll #{}: fatal HTTP {status} ({req_ms}ms)",
+                    attempt + 1
+                ));
                 return Err(NetError::Http { what: "Team Create request".into(), status });
             }
-            let resp: GameJoinResponse = serde_json::from_str(&text)?;
+            let resp: GameJoinResponse = match serde_json::from_str(&text) {
+                Ok(r) => r,
+                Err(err) => {
+                    log_diag(format!(
+                        "Matchmaker poll #{}: HTTP 200 JSON parse error ({req_ms}ms): {err}",
+                        attempt + 1
+                    ));
+                    return Err(err.into());
+                }
+            };
             let status_data_info = resp.status_data_summary();
+            let job_tag = if resp.has_allocated_job() {
+                let raw_id = resp.job_id.as_deref().unwrap_or("").trim();
+                let short = &raw_id[..8.min(raw_id.len())];
+                format!("yes({short})")
+            } else {
+                "none".to_string()
+            };
+            let has_inline_script = resp.join_script.as_ref().is_some_and(|v| match v {
+                serde_json::Value::String(s) => !s.trim().is_empty(),
+                serde_json::Value::Object(m) => !m.is_empty(),
+                _ => false,
+            });
+            let has_url = resp.join_script_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+            log_diag(format!(
+                "Matchmaker poll #{}: HTTP 200 ({req_ms}ms) status={:?} job={job_tag} queue={:?} script={has_inline_script} url={has_url} msg={:?} statusData={:?}",
+                attempt + 1,
+                resp.status,
+                resp.queue_position,
+                resp.message.as_deref().unwrap_or(""),
+                status_data_info.as_deref().unwrap_or("")
+            ));
             if attempt == 0 || last_logged_status != Some(resp.status) || (attempt + 1) % 5 == 0 {
                 last_logged_status = Some(resp.status);
                 log::info!(
@@ -396,32 +480,49 @@ impl<'a> Matchmaker<'a> {
             // Accept a join payload whenever present, even if `status` differs from 2
             // or was omitted.
             if resp.is_ready() {
-                if resp.join_script.as_ref().is_some_and(|v| match v {
-                    serde_json::Value::String(s) => !s.trim().is_empty(),
-                    serde_json::Value::Object(m) => !m.is_empty(),
-                    _ => false,
-                }) {
+                if has_inline_script {
                     let js = resp.join_script.as_ref().unwrap();
                     let raw = match js {
                         serde_json::Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    return Ok(JoinResult { join: resp.parse_join_script()?, raw: crate::Redacted::new(raw) });
+                    let join = resp.parse_join_script().map_err(|e| {
+                        log_diag(format!("Matchmaker poll #{}: inline joinScript parse failed: {e}", attempt + 1));
+                        e
+                    })?;
+                    log_diag(format!("Matchmaker poll #{}: parsed inline joinScript", attempt + 1));
+                    return Ok(JoinResult { join, raw: crate::Redacted::new(raw) });
                 }
                 if let Some(url) = resp.join_script_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
                     if cancel.load(Ordering::Acquire) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
+                    let safe_url = url.split('?').next().unwrap_or(url);
+                    let fetch_started = std::time::Instant::now();
+                    log_diag(format!("Matchmaker poll #{}: fetching joinScriptUrl {safe_url}", attempt + 1));
                     let owned = team_create_headers(self.session.profile.id, universe_id, Some(place_id));
                     let borrowed: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                    let (st, fetched) = self.session.get_with_headers(url, &borrowed)?;
+                    let (st, fetched) = self.session.get_with_headers(url, &borrowed).map_err(|e| {
+                        log_diag(format!(
+                            "Matchmaker poll #{}: joinScriptUrl fetch error ({}ms): {e}",
+                            attempt + 1,
+                            fetch_started.elapsed().as_millis()
+                        ));
+                        e
+                    })?;
+                    let fetch_ms = fetch_started.elapsed().as_millis();
                     if cancel.load(Ordering::Acquire) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
                     if st == 200 {
-                        let join = JoinScript::parse(&fetched).map_err(NetError::JoinScript)?;
+                        let join = JoinScript::parse(&fetched).map_err(|e| {
+                            log_diag(format!("Matchmaker poll #{}: joinScriptUrl parse failed ({fetch_ms}ms): {e}", attempt + 1));
+                            NetError::JoinScript(e)
+                        })?;
+                        log_diag(format!("Matchmaker poll #{}: fetched & parsed joinScriptUrl HTTP 200 ({fetch_ms}ms)", attempt + 1));
                         return Ok(JoinResult { join, raw: crate::Redacted::new(fetched) });
                     }
+                    log_diag(format!("Matchmaker poll #{}: joinScriptUrl returned HTTP {st} ({fetch_ms}ms)", attempt + 1));
                     return Err(NetError::JoinScript(format!(
                         "joinScriptUrl returned HTTP {st}"
                     )));
@@ -443,16 +544,22 @@ impl<'a> Matchmaker<'a> {
                     "team-create place {place_id} check {}: HTTP 200 missing status field (keys: {keys})",
                     attempt + 1
                 );
+                log_diag(format!(
+                    "Matchmaker poll #{}: HTTP 200 missing status field (keys: {keys})",
+                    attempt + 1
+                ));
                 return Err(NetError::Other(format!(
                     "Unexpected Team Create response (missing status; keys: {keys})"
                 )));
             };
             if !resp.is_waiting() {
-                return Err(NetError::Other(describe_matchmaker_status(
+                let reason = describe_matchmaker_status(
                     code,
                     resp.message.as_deref(),
                     status_data_info.as_deref(),
-                )));
+                );
+                log_diag(format!("Matchmaker poll #{}: rejected -> {reason}", attempt + 1));
+                return Err(NetError::Other(reason));
             }
             // Keep the same gameJoinAttemptId while a cold RCC server boots (commonly
             // 25-55 s). Only rotate at most once after 60 s if Roblox has still not
@@ -470,18 +577,28 @@ impl<'a> Matchmaker<'a> {
                 log::warn!(
                     "team-create place {place_id} stuck at status=0 for 60s without jobId; rotating gameJoinAttemptId (retry {attempt_rotations})"
                 );
+                log_diag(format!(
+                    "Matchmaker poll #{}: stuck at status=0 for 60s without jobId; rotated gameJoinAttemptId -> {} (rotation #{attempt_rotations})",
+                    attempt + 1,
+                    &attempt_id[..8.min(attempt_id.len())]
+                ));
                 last = format!("Retrying Team Create server request (attempt {})", attempt_rotations + 1);
             } else {
                 last = describe_waiting_status(code, &resp);
             }
             progress(attempt + 1, &last);
-            if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
+            let delay = poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()));
+            if sleep_cancellable(delay) {
                 return Err(NetError::Other("Cancelled".into()));
             }
         }
         if !last.is_empty() {
             log::warn!("team-create place {place_id} timed out: {last}");
         }
+        log_diag(format!(
+            "Matchmaker timed out after {}ms (last={last:?})",
+            started.elapsed().as_millis()
+        ));
         Err(NetError::MatchmakerTimeout)
     }
 }

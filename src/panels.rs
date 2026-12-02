@@ -683,6 +683,30 @@ pub enum Location {
 
 impl Panels {
     pub fn remember_windows(&mut self) {
+        if self.popped.is_empty() {
+            return;
+        }
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        thread_local! {
+            static LAST_REMEMBER: Cell<(usize, usize, u64)> = const { Cell::new((0, 0, 0)) };
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.popped.len().hash(&mut h);
+        for w in &self.popped {
+            w.key.hash(&mut h);
+            dock_fingerprint(&w.dock).hash(&mut h);
+            w.size[0].to_bits().hash(&mut h);
+            w.size[1].to_bits().hash(&mut h);
+            w.pos.map(|p| [p[0].to_bits(), p[1].to_bits()]).hash(&mut h);
+            w.wm.is_some().hash(&mut h);
+        }
+        let fp = h.finish();
+        let self_ptr = self as *const Self as usize;
+        let sig = (self_ptr, self.homes.len(), fp);
+        if LAST_REMEMBER.with(|c| c.get() == sig) {
+            return;
+        }
         for saved in crate::layout_store::saved_popped(self) {
             let key = format!("__window:{}", saved.key);
             let keep = match self.homes.get(&key) {
@@ -694,6 +718,7 @@ impl Panels {
                 if let Ok(json) = serde_json::to_string(&saved) { self.homes.insert(key, Home::Window(json)); }
             }
         }
+        LAST_REMEMBER.with(|c| c.set((self_ptr, self.homes.len(), fp)));
     }
 
     pub fn restore_window(&mut self, main: &DockState<Tab>, tab: Tab) -> bool {

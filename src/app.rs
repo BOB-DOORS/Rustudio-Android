@@ -469,6 +469,10 @@ pub struct RustudioApp {
     discord_rpc: crate::discord_rpc::DiscordRpc,
     discord_prompt_open: bool,
     prev_discord_rpc_enabled: bool,
+    discord_ui_dirty: bool,
+    last_discord_ui_sync: Option<Instant>,
+    #[cfg(target_os = "android")]
+    last_memory_doing: (u64, bool, String),
     /// Last applied theme generation from `theme::generation()` for live switching.
     last_theme_gen: u64,
     /// The display's refresh rate in Hz (0 unknown): the frame budget the
@@ -872,6 +876,10 @@ impl RustudioApp {
                         .discord_refresh_token
                         .is_empty()),
             prev_discord_rpc_enabled: rustudio_core::rustudio_settings::discord_rpc_enabled(),
+            discord_ui_dirty: true,
+            last_discord_ui_sync: None,
+            #[cfg(target_os = "android")]
+            last_memory_doing: (0, false, String::new()),
             last_theme_gen: theme::generation(),
             refresh_hz: display_refresh_hz(),
             cpu_usage: None,
@@ -2151,6 +2159,10 @@ impl Editor {
                             }
                         }
                     }
+                    // Track canonical Bone skeletons per parent Model so multi-mesh FBX rigs
+                    // share one Bone hierarchy via WeldConstraint instead of duplicating all
+                    // bones on every MeshPart.
+                    let mut fbx_rig_roots: Vec<(Ref, Ref, std::collections::HashMap<String, (Vec3, glam::Mat3)>)> = Vec::new();
                     let mut made: Vec<Option<Ref>> = Vec::with_capacity(nodes.len());
                     for (i, n) in nodes.iter().enumerate() {
                         let mut p_ref = root_model;
@@ -2291,6 +2303,30 @@ impl Editor {
                                     let _ = self.game.doc.insert(part_ref, sa);
                                 }
                                 if let Some(skin) = &n.skin {
+                                    let shared_root = fbx_rig_roots.iter().find_map(|(parent_m, root_part, map)| {
+                                        if *parent_m != p_ref || skin.bones.is_empty() {
+                                            return None;
+                                        }
+                                        let all_match = skin.bones.iter().all(|b| {
+                                            map.get(&b.name).is_some_and(|(pos, rot)| {
+                                                (*pos - b.pos).length_squared() < 1e-4
+                                                    && rot.x_axis.dot(b.rot.x_axis) > 0.999
+                                                    && rot.y_axis.dot(b.rot.y_axis) > 0.999
+                                                    && rot.z_axis.dot(b.rot.z_axis) > 0.999
+                                            })
+                                        });
+                                        all_match.then_some(*root_part)
+                                    });
+                                    if let Some(root_part) = shared_root {
+                                        let _ = self.game.doc.insert(
+                                            part_ref,
+                                            InstanceBuilder::new("WeldConstraint")
+                                                .with_name("RigWeld")
+                                                .with_property("Part0", Variant::Ref(root_part))
+                                                .with_property("Part1", Variant::Ref(part_ref))
+                                                .with_property("Enabled", Variant::Bool(true)),
+                                        );
+                                    } else {
                                     let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
                                     let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
                                     while !remaining.is_empty() {
@@ -2357,6 +2393,14 @@ impl Editor {
                                             break;
                                         }
                                         remaining = next_rem;
+                                    }
+                                    if !skin.bones.is_empty() {
+                                        let mut map = std::collections::HashMap::with_capacity(skin.bones.len());
+                                        for b in &skin.bones {
+                                            map.entry(b.name.clone()).or_insert((b.pos, b.rot));
+                                        }
+                                        fbx_rig_roots.push((p_ref, part_ref, map));
+                                    }
                                     }
                                 }
                                 Some(part_ref)
@@ -2437,6 +2481,11 @@ impl Editor {
                         None
                     };
                     let target_parent = container.unwrap_or(parent);
+                    // Track canonical Bone skeletons under `container` (Model) so multi-part
+                    // skinned glTF/GLB rigs create ONE Bone hierarchy and connect sibling
+                    // MeshParts via WeldConstraint instead of duplicating ~50+ Bones on every part.
+                    let mut gltf_rig_roots: Vec<(Ref, std::collections::HashMap<String, (Vec3, glam::Mat3)>)> = Vec::new();
+                    let can_share_skeleton = container.is_some();
                     let mut inserted = Vec::new();
                     for (i, m) in meshes.iter().enumerate() {
                         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -2527,6 +2576,31 @@ impl Editor {
                         }
                         let part_ref = self.game.doc.insert(target_parent, builder);
                         if let Some(skin) = &m.skin {
+                            let shared_root = if can_share_skeleton && !skin.bones.is_empty() {
+                                gltf_rig_roots.iter().find_map(|(root_part, map)| {
+                                    let all_match = skin.bones.iter().all(|b| {
+                                        map.get(&b.name).is_some_and(|(pos, rot)| {
+                                            (*pos - b.pos).length_squared() < 1e-4
+                                                && rot.x_axis.dot(b.rot.x_axis) > 0.999
+                                                && rot.y_axis.dot(b.rot.y_axis) > 0.999
+                                                && rot.z_axis.dot(b.rot.z_axis) > 0.999
+                                        })
+                                    });
+                                    all_match.then_some(*root_part)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(root_part) = shared_root {
+                                let _ = self.game.doc.insert(
+                                    part_ref,
+                                    InstanceBuilder::new("WeldConstraint")
+                                        .with_name("RigWeld")
+                                        .with_property("Part0", Variant::Ref(root_part))
+                                        .with_property("Part1", Variant::Ref(part_ref))
+                                        .with_property("Enabled", Variant::Bool(true)),
+                                );
+                            } else {
                             let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
                             let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
                             while !remaining.is_empty() {
@@ -2593,6 +2667,14 @@ impl Editor {
                                     break;
                                 }
                                 remaining = next_rem;
+                            }
+                            if can_share_skeleton && !skin.bones.is_empty() {
+                                let mut map = std::collections::HashMap::with_capacity(skin.bones.len());
+                                for b in &skin.bones {
+                                    map.entry(b.name.clone()).or_insert((b.pos, b.rot));
+                                }
+                                gltf_rig_roots.push((part_ref, map));
+                            }
                             }
                         }
                         let has_alpha_mode = !matches!(m.alpha_mode, crate::export_3d::GltfAlphaMode::Opaque);
@@ -5115,7 +5197,9 @@ impl RustudioApp {
             if disconnected_msg {
                 self.ed.info("Disconnected from Discord");
             }
+            let mut discord_notice = false;
             if let Some((is_err, msg)) = self.discord_rpc.take_notice() {
+                discord_notice = true;
                 if is_err {
                     self.ed.warn(msg);
                     if self.discord_rpc.auth_failed_without_tokens() {
@@ -5126,7 +5210,18 @@ impl RustudioApp {
                     self.ed.info(msg);
                 }
             }
-            {
+            let sync_discord_ui = self.discord_ui_dirty
+                || started_auth
+                || disconnected_msg
+                || discord_notice
+                || self.ed.ui.studio_settings.open
+                || (rpc_enabled
+                    && self
+                        .last_discord_ui_sync
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)));
+            if sync_discord_ui {
+                self.discord_ui_dirty = false;
+                self.last_discord_ui_sync = Some(Instant::now());
                 let toks = rustudio_core::rustudio_settings::discord_tokens();
                 let auth_st = self.discord_rpc.auth_state();
                 let busy = matches!(
@@ -5820,16 +5915,21 @@ impl RustudioApp {
             };
             self.ed.ui.minimized_tabs.retain(|t| !is_tab_open(t));
             let mut tray_tabs: Vec<Tab> = self.ed.ui.minimized_tabs.clone();
-            let mut default_tabs = vec![Tab::Explorer, Tab::Properties, Tab::Output];
-            if native_tab_enabled(Tab::Toolbox, self.ed.builtin_tools) {
-                default_tabs.push(Tab::Toolbox);
-            }
-            for dt in default_tabs {
+            let default_tabs: &[Tab] = if native_tab_enabled(Tab::Toolbox, self.ed.builtin_tools) {
+                &[Tab::Explorer, Tab::Properties, Tab::Output, Tab::Toolbox]
+            } else {
+                &[Tab::Explorer, Tab::Properties, Tab::Output]
+            };
+            for &dt in default_tabs {
                 if !is_tab_open(&dt) && !tray_tabs.contains(&dt) {
                     tray_tabs.push(dt);
                 }
             }
-            let min_floating = self.mobile_windows.minimized_windows();
+            let min_floating = if self.mobile_windows.has_minimized() {
+                self.mobile_windows.minimized_windows()
+            } else {
+                Vec::new()
+            };
             let total_min = tray_tabs.len() + min_floating.len();
             let mut tray_handle_rect: Option<egui::Rect> = None;
             if total_min > 0 {
@@ -5935,24 +6035,23 @@ impl RustudioApp {
             }
         }
 
-        self.ed.mobile_window_rects = self.mobile_windows.hit_rects();
-        let mut drag_rects = self.mobile_windows.drag_handle_rects();
+        self.mobile_windows.fill_hit_rects(&mut self.ed.mobile_window_rects);
+        self.mobile_windows.fill_drag_handle_rects(&mut self.ed.mobile_drag_rects);
         let sep_rects = ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("egui_dock_separator_dragged_this_frame"), false);
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")))
         });
-        drag_rects.extend(sep_rects);
+        self.ed.mobile_drag_rects.extend(sep_rects);
         if self.ed.ui.studio_settings.open {
             if let Some(r) = self.ed.ui.studio_settings.rect {
-                drag_rects.push(egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x, (r.min.y + 36.0).min(r.max.y))));
+                self.ed.mobile_drag_rects.push(egui::Rect::from_min_max(r.min, egui::Pos2::new(r.max.x, (r.min.y + 36.0).min(r.max.y))));
             }
         }
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::new("rustudio_modal_direct_drag"), Vec::<egui::Rect>::new());
         });
-        self.ed.mobile_drag_rects = drag_rects.clone();
         self.ed.game.touch.zones.direct_drag.clear();
-        self.ed.game.touch.zones.direct_drag.extend(drag_rects);
+        self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
         let _dock_scope = rustudio_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = if self.panels.popped.is_empty() {
             Vec::new()
@@ -6048,28 +6147,27 @@ impl RustudioApp {
                 }
             }
         }
-        self.ed.mobile_window_rects = self.mobile_windows.hit_rects();
-        let mut end_drag_rects = self.mobile_windows.drag_handle_rects();
-        let frame_sep_rects = ctx.data(|d| {
-            d.get_temp::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
-                .unwrap_or_default()
+        self.mobile_windows.fill_hit_rects(&mut self.ed.mobile_window_rects);
+        self.mobile_windows.fill_drag_handle_rects(&mut self.ed.mobile_drag_rects);
+        ctx.data(|d| {
+            if let Some(frame_sep_rects) = d.get_temp::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")) {
+                self.ed.mobile_drag_rects.extend_from_slice(&frame_sep_rects);
+            }
+            if let Some(Some(tr)) = d.get_temp::<Option<egui::Rect>>(egui::Id::new("rustudio_tray_handle_rect")) {
+                self.ed.mobile_drag_rects.push(tr);
+            }
         });
-        end_drag_rects.extend(frame_sep_rects);
         if let Some(sr) = self.ed.scripts.portrait_slider_rect {
-            end_drag_rects.push(sr);
-        }
-        if let Some(tr) = ctx.data(|d| d.get_temp::<Option<egui::Rect>>(egui::Id::new("rustudio_tray_handle_rect")).flatten()) {
-            end_drag_rects.push(tr);
+            self.ed.mobile_drag_rects.push(sr);
         }
         let modal_drag_rects = ctx.data_mut(|d| {
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
         });
-        end_drag_rects.extend(modal_drag_rects);
-        self.ed.mobile_drag_rects = end_drag_rects.clone();
+        self.ed.mobile_drag_rects.extend(modal_drag_rects);
         if self.ed.game.play_game_input() {
             self.ed.game.touch.zones.direct_drag.clear();
         } else {
-            self.ed.game.touch.zones.direct_drag.extend(end_drag_rects);
+            self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
         }
         self.reset_document_tabs();
         // Window > Explorer / Properties / Output / Avatar Settings toggles
@@ -6197,7 +6295,8 @@ impl RustudioApp {
             self.ed.plugin_drag_tick(&ctx);
             self.ed.plugin_widget_shots(&ctx);
         }
-        self.ed.ui.panels_open = [
+        self.ed.ui.panels_open.clear();
+        for (t, name) in [
             (Tab::Explorer, "Explorer"),
             (Tab::Properties, "Properties"),
             (Tab::Output, "Output"),
@@ -6208,14 +6307,13 @@ impl RustudioApp {
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
             (Tab::Profiler, "MicroProfiler"),
-        ]
-        .into_iter()
-        .filter(|(t, _)| {
-            self.panels.locate(&self.dock, t).is_some()
-                || self.mobile_windows.windows().iter().any(|w| !w.minimized && w.tab == *t)
-        })
-        .map(|(_, n)| n)
-        .collect();
+        ] {
+            if self.panels.locate(&self.dock, &t).is_some()
+                || self.mobile_windows.windows().iter().any(|w| !w.minimized && w.tab == t)
+            {
+                self.ed.ui.panels_open.insert(name);
+            }
+        }
         // Closing the MicroProfiler stops recording.
         if self.ed.profiler.is_some() && !self.ed.ui.panels_open.contains("MicroProfiler") {
             self.ed.profiler = None;
@@ -6224,21 +6322,24 @@ impl RustudioApp {
         ed.open_script_tabs(&mut self.dock, &mut self.panels);
         ed.process_place_tab_actions(&mut self.dock, &mut self.panels);
         crate::panels::record_homes(&self.dock, &mut self.panels.homes);
-        self.ed.ui.popped = self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())).collect();
+        self.ed.ui.popped.clear();
+        if !self.panels.popped.is_empty() {
+            self.ed.ui.popped.extend(self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())));
+        }
         // A script tab in front of the 3D view (plugin toolbar buttons
         // without ClickableWhenViewportHidden grey out: ui_ribbon.rs).
-        self.ed.ui.viewport_hidden = self.dock.find_main_surface_tab(&Tab::Viewport).is_some_and(|(n, _t)| {
-            matches!(
-                &self.dock.main_surface()[n],
-                egui_dock::Node::Leaf(l)
-                    if !matches!(l.tabs.get(l.active.0), Some(Tab::Viewport | Tab::Subplace(_)))
-            )
-        });
-        self.ed.ui.viewport_group = self
-            .dock
-            .find_main_surface_tab(&Tab::Viewport)
-            .and_then(|(n, _)| self.dock.main_surface()[n].tabs().map(|t| t.to_vec()))
-            .unwrap_or_default();
+        self.ed.ui.viewport_group.clear();
+        if let Some((n, _)) = self.dock.find_main_surface_tab(&Tab::Viewport) {
+            if let egui_dock::Node::Leaf(l) = &self.dock.main_surface()[n] {
+                self.ed.ui.viewport_hidden =
+                    !matches!(l.tabs.get(l.active.0), Some(Tab::Viewport | Tab::Subplace(_)));
+                self.ed.ui.viewport_group.extend_from_slice(l.tabs());
+            } else {
+                self.ed.ui.viewport_hidden = false;
+            }
+        } else {
+            self.ed.ui.viewport_hidden = false;
+        }
         if let Some(s) = self.layout.as_mut() {
             s.tick(&ctx, &self.dock, &self.panels, &self.mobile_windows, &self.ed);
         }
@@ -6303,15 +6404,21 @@ impl RustudioApp {
         // The memory, as it grows (src/android/memory.rs).
         #[cfg(target_os = "android")]
         {
-            let doing = match (&self.ed.game.doc.path, self.ed.game.play.is_some()) {
-                (Some(p), playing) => format!(
-                    "{} {}",
-                    if playing { "playing" } else { "editing" },
-                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                ),
-                (None, _) => String::new(),
-            };
-            crate::android::memory::tick(&doing);
+            let doc_id = self.ed.game.doc.id;
+            let playing = self.ed.game.play.is_some();
+            if self.last_memory_doing.0 != doc_id || self.last_memory_doing.1 != playing {
+                self.last_memory_doing.0 = doc_id;
+                self.last_memory_doing.1 = playing;
+                self.last_memory_doing.2 = match &self.ed.game.doc.path {
+                    Some(p) => format!(
+                        "{} {}",
+                        if playing { "playing" } else { "editing" },
+                        p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+                    ),
+                    None => String::new(),
+                };
+            }
+            crate::android::memory::tick(&self.last_memory_doing.2);
         }
     }
 }

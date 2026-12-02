@@ -37,6 +37,21 @@ pub mod packet_id {
     pub const COMPRESSED: u8 = 0xa9;
 }
 
+/// Human-readable name for a top-level Roblox packet id (for diagnostic logs).
+pub fn packet_id_name(id: u8) -> &'static str {
+    match id {
+        packet_id::SET_GLOBALS => "SET_GLOBALS",
+        packet_id::DATA => "DATA",
+        packet_id::MARKER => "MARKER",
+        packet_id::TERRAIN => "TERRAIN",
+        packet_id::PROTOCOL_SYNC => "PROTOCOL_SYNC",
+        packet_id::NEW_SCHEMA => "NEW_SCHEMA",
+        packet_id::SOLID_MESH => "SOLID_MESH",
+        packet_id::COMPRESSED => "COMPRESSED",
+        _ => "UNKNOWN",
+    }
+}
+
 /// The replicator item kinds. Names match the type names (`NewObjectItem`,
 /// `ChangePropertyItem`, …).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

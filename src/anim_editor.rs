@@ -7,6 +7,7 @@
 //! - UGC Validation (real checks on selected Model/Accessory)
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -169,6 +170,14 @@ pub struct AnimEditorState {
     // UGC Validation cache
     ugc_results: Vec<UgcCheckResult>,
     ugc_last_target: Option<Ref>,
+
+    // Per-generation caches (avoid walking 30k+ DOM descendants every frame)
+    cached_rigs: Option<((u64, u64), Rc<Vec<(Ref, String)>>)>,
+    cached_clips: Option<((u64, u64, Option<Ref>, Vec<Ref>), Rc<Vec<(Ref, String)>>)>,
+    cached_joints: Option<((u64, u64, Ref), Rc<Vec<RigJointInfo>>)>,
+    cached_kfs: Option<((u64, u64, u64, Ref), Rc<Vec<KeyframeData>>)>,
+    cached_tree: Option<((u64, u64, Ref, u64), Rc<Vec<JointTreeRow>>)>,
+    cached_sel_rig: Option<((u64, u64, Vec<Ref>), Option<Ref>)>,
 }
 
 impl AnimEditorState {
@@ -265,6 +274,13 @@ impl Default for AnimEditorState {
 
             ugc_results: Vec::new(),
             ugc_last_target: None,
+
+            cached_rigs: None,
+            cached_clips: None,
+            cached_joints: None,
+            cached_kfs: None,
+            cached_tree: None,
+            cached_sel_rig: None,
         }
     }
 }
@@ -296,6 +312,46 @@ fn is_anim_clip_class(class: &str) -> bool {
     matches!(class, "KeyframeSequence" | "CurveAnimation")
 }
 
+/// Classes whose subtrees only hold animation data (never rig Models, Motor6Ds, or Bones).
+/// Skipping these avoids traversing tens of thousands of `Pose` / `Keyframe` instances.
+#[inline]
+fn is_anim_data_subtree_class(class: &str) -> bool {
+    matches!(
+        class,
+        "KeyframeSequence"
+            | "CurveAnimation"
+            | "Keyframe"
+            | "Pose"
+            | "NumberPose"
+            | "KeyframeMarker"
+            | "FloatCurve"
+            | "EulerRotationCurve"
+            | "RotationCurve"
+            | "Vector3Curve"
+            | "MarkerCurve"
+    )
+}
+
+fn has_nested_rig_controller(doc: &Document, model_r: Ref) -> bool {
+    let Some(inst) = doc.dom.get_by_ref(model_r) else {
+        return false;
+    };
+    let mut stack: Vec<Ref> = inst.children().to_vec();
+    while let Some(cur) = stack.pop() {
+        let Some(sub) = doc.dom.get_by_ref(cur) else {
+            continue;
+        };
+        if is_rig_controller_class(sub.class.as_str()) {
+            return true;
+        }
+        if is_anim_data_subtree_class(sub.class.as_str()) || sub.class == "Bone" {
+            continue;
+        }
+        stack.extend_from_slice(sub.children());
+    }
+    false
+}
+
 pub(crate) fn is_rig_model_ref(doc: &Document, r: Ref) -> bool {
     is_rig_model(doc, r)
 }
@@ -318,14 +374,12 @@ fn is_rig_model(doc: &Document, r: Ref) -> bool {
         ) {
             return true;
         }
+        if is_anim_data_subtree_class(d.class.as_str()) {
+            continue;
+        }
         // Stop descent at nested rig boundaries (nested Models that own a Humanoid,
         // AnimationController, or Animator) so nested rigs do not leak together.
-        if d.class == "Model"
-            && doc
-                .dom
-                .descendants_of(cur)
-                .any(|sub| sub.referent() != cur && is_rig_controller_class(sub.class.as_str()))
-        {
+        if d.class == "Model" && has_nested_rig_controller(doc, cur) {
             continue;
         }
         stack.extend_from_slice(d.children());
@@ -337,11 +391,23 @@ fn find_all_rigs(doc: &Document) -> Vec<(Ref, String)> {
     let Some(ws) = doc.workspace() else {
         return Vec::new();
     };
+    let Some(ws_inst) = doc.dom.get_by_ref(ws) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for inst in doc.dom.descendants_of(ws) {
-        let r = inst.referent();
-        if r != ws && is_rig_model(doc, r) {
+    let mut stack: Vec<Ref> = ws_inst.children().iter().rev().copied().collect();
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if is_anim_data_subtree_class(inst.class.as_str()) || inst.class == "Bone" {
+            continue;
+        }
+        if inst.class == "Model" && is_rig_model(doc, r) {
             out.push((r, inst.name.clone()));
+        }
+        for &ch in inst.children().iter().rev() {
+            stack.push(ch);
         }
     }
     out
@@ -360,42 +426,58 @@ fn detect_selected_rig(doc: &Document) -> Option<Ref> {
     None
 }
 
+fn collect_clips_under(
+    doc: &Document,
+    root: Ref,
+    suffix: Option<&str>,
+    seen: &mut HashSet<Ref>,
+    out: &mut Vec<(Ref, String)>,
+) {
+    let mut stack = vec![root];
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if is_anim_clip_class(inst.class.as_str()) {
+            if seen.insert(r) {
+                let label = match suffix {
+                    Some(s) => format!("{} ({s})", inst.name),
+                    None => inst.name.clone(),
+                };
+                out.push((r, label));
+            }
+            // Clips do not contain nested clips; skip their thousands of Keyframe/Pose children.
+            continue;
+        }
+        if is_anim_data_subtree_class(inst.class.as_str()) || inst.class == "Bone" {
+            continue;
+        }
+        for &ch in inst.children().iter().rev() {
+            stack.push(ch);
+        }
+    }
+}
+
 fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     if let Some(rig_r) = rig {
-        for inst in doc.dom.descendants_of(rig_r) {
-            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
-                out.push((inst.referent(), inst.name.clone()));
-            }
-        }
+        collect_clips_under(doc, rig_r, None, &mut seen, &mut out);
         // Also check siblings of rig (e.g. parent model/folder containing rig + AnimSaves)
         if let Some(parent) = doc.dom.get_by_ref(rig_r).map(|i| i.parent()) {
             if parent.is_some() && doc.workspace() != Some(parent) {
-                for inst in doc.dom.descendants_of(parent) {
-                    if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
-                        out.push((inst.referent(), inst.name.clone()));
-                    }
-                }
+                collect_clips_under(doc, parent, None, &mut seen, &mut out);
             }
         }
     }
     if let Some(ws) = doc.workspace() {
-        for inst in doc.dom.descendants_of(ws) {
-            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
-                out.push((inst.referent(), format!("{} (Workspace)", inst.name)));
-            }
-        }
+        collect_clips_under(doc, ws, Some("Workspace"), &mut seen, &mut out);
     }
     // Also discover clips in ReplicatedStorage / ServerStorage (where File > Import Animation places clips when no rig is selected).
     let root = doc.dom.root_ref();
     for svc_name in ["ReplicatedStorage", "ServerStorage"] {
         if let Some(svc) = doc.find_child(root, svc_name) {
-            for inst in doc.dom.descendants_of(svc) {
-                if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
-                    out.push((inst.referent(), format!("{} ({svc_name})", inst.name)));
-                }
-            }
+            collect_clips_under(doc, svc, Some(svc_name), &mut seen, &mut out);
         }
     }
     // Also discover clips under currently selected instances.
@@ -403,11 +485,7 @@ fn find_clips(doc: &Document, rig: Option<Ref>) -> Vec<(Ref, String)> {
         if !doc.exists(sel) {
             continue;
         }
-        for inst in doc.dom.descendants_of(sel) {
-            if is_anim_clip_class(inst.class.as_str()) && seen.insert(inst.referent()) {
-                out.push((inst.referent(), inst.name.clone()));
-            }
-        }
+        collect_clips_under(doc, sel, None, &mut seen, &mut out);
     }
     out
 }
@@ -420,12 +498,20 @@ struct RigJointInfo {
     part0_name: String,
     part1_name: String,
     is_bone: bool,
+    /// Additional `Bone` instances in sibling `MeshPart`s sharing `part1_name`
+    /// (deduplicated from the timeline UI while kept synchronized during posing/playback).
+    sibling_bones: Vec<Ref>,
+    /// Precomputed normalized and prefix-stripped keys for O(1) pose lookup.
+    norm_name: String,
+    stripped_name: String,
+    motor_norm: String,
+    motor_stripped: String,
 }
 
 fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
     let rig = Rig::read(doc, rig_r);
     let mut out = Vec::new();
-    let mut seen_refs = std::collections::HashSet::new();
+    let mut seen_refs = HashSet::new();
     for j in &rig.joints {
         if !doc
             .class_of(j.motor)
@@ -444,6 +530,10 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             .map(|i| i.name.clone())
             .unwrap_or_else(|| j.name.clone());
         seen_refs.insert(j.motor);
+        let norm_name = normalize_joint_key(&p1);
+        let stripped_name = strip_rig_prefix_key(&p1);
+        let motor_norm = normalize_joint_key(&j.name);
+        let motor_stripped = strip_rig_prefix_key(&j.name);
         out.push(RigJointInfo {
             motor: j.motor,
             part1: j.part1,
@@ -451,17 +541,39 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
             part0_name: p0,
             part1_name: p1,
             is_bone: false,
+            sibling_bones: Vec::new(),
+            norm_name,
+            stripped_name,
+            motor_norm,
+            motor_stripped,
         });
     }
-    if out.is_empty() {
-        // Fallback: list Motor6D / AnimationConstraint descendants even if root is missing
-        for inst in doc.dom.descendants_of(rig_r) {
-            if is_animatable_joint_class(inst.class.as_str()) && seen_refs.insert(inst.referent()) {
-                let p0 = match doc.prop(inst.referent(), "Part0") {
+    // Single iterative traversal for fallback Motor6Ds (when Rig::read found none)
+    // AND deduplicated skinned Bone hierarchy (glTF/GLB/FBX multi-MeshPart rigs),
+    // skipping animation data subtrees and nested rig controller boundaries.
+    let need_motor_fallback = out.is_empty();
+    let mut bone_name_to_idx: HashMap<String, usize> = HashMap::new();
+    if let Some(root_inst) = doc.dom.get_by_ref(rig_r) {
+        let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = doc.dom.get_by_ref(cur) else {
+                continue;
+            };
+            if is_anim_data_subtree_class(inst.class.as_str()) {
+                continue;
+            }
+            if inst.class == "Model" && has_nested_rig_controller(doc, cur) {
+                continue;
+            }
+            if need_motor_fallback
+                && is_animatable_joint_class(inst.class.as_str())
+                && seen_refs.insert(cur)
+            {
+                let p0 = match doc.prop(cur, "Part0") {
                     Some(Variant::Ref(r)) => doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default(),
                     _ => String::new(),
                 };
-                let p1_ref = match doc.prop(inst.referent(), "Part1") {
+                let p1_ref = match doc.prop(cur, "Part1") {
                     Some(Variant::Ref(r)) => r,
                     _ => Ref::none(),
                 };
@@ -470,47 +582,50 @@ fn rig_joints(doc: &Document, rig_r: Ref) -> Vec<RigJointInfo> {
                     .get_by_ref(p1_ref)
                     .map(|i| i.name.clone())
                     .unwrap_or_else(|| inst.name.clone());
+                let norm_name = normalize_joint_key(&p1);
+                let stripped_name = strip_rig_prefix_key(&p1);
+                let motor_norm = normalize_joint_key(&inst.name);
+                let motor_stripped = strip_rig_prefix_key(&inst.name);
                 out.push(RigJointInfo {
-                    motor: inst.referent(),
+                    motor: cur,
                     part1: p1_ref,
                     motor_name: inst.name.clone(),
                     part0_name: p0,
                     part1_name: p1,
                     is_bone: false,
+                    sibling_bones: Vec::new(),
+                    norm_name,
+                    stripped_name,
+                    motor_norm,
+                    motor_stripped,
                 });
-            }
-        }
-    }
-    // Also discover skinned Bone hierarchy (glTF/GLB/FBX skinned meshes & facial rigs),
-    // traversing in parent-before-child order and stopping at nested rig controller boundaries.
-    if let Some(root_inst) = doc.dom.get_by_ref(rig_r) {
-        let mut stack: Vec<Ref> = root_inst.children().iter().rev().copied().collect();
-        while let Some(cur) = stack.pop() {
-            let Some(inst) = doc.dom.get_by_ref(cur) else {
-                continue;
-            };
-            if inst.class == "Model"
-                && doc
-                    .dom
-                    .descendants_of(cur)
-                    .any(|sub| sub.referent() != cur && is_rig_controller_class(sub.class.as_str()))
-            {
-                continue;
-            }
-            if inst.class == "Bone" && seen_refs.insert(cur) {
-                let p0 = doc
-                    .dom
-                    .get_by_ref(inst.parent())
-                    .map(|i| i.name.clone())
-                    .unwrap_or_default();
-                out.push(RigJointInfo {
-                    motor: cur,
-                    part1: cur,
-                    motor_name: inst.name.clone(),
-                    part0_name: p0,
-                    part1_name: inst.name.clone(),
-                    is_bone: true,
-                });
+            } else if inst.class == "Bone" && seen_refs.insert(cur) {
+                if let Some(&existing_idx) = bone_name_to_idx.get(&inst.name) {
+                    out[existing_idx].sibling_bones.push(cur);
+                } else {
+                    let p0 = doc
+                        .dom
+                        .get_by_ref(inst.parent())
+                        .map(|i| i.name.clone())
+                        .unwrap_or_default();
+                    let norm_name = normalize_joint_key(&inst.name);
+                    let stripped_name = strip_rig_prefix_key(&inst.name);
+                    let idx = out.len();
+                    bone_name_to_idx.insert(inst.name.clone(), idx);
+                    out.push(RigJointInfo {
+                        motor: cur,
+                        part1: cur,
+                        motor_name: inst.name.clone(),
+                        part0_name: p0,
+                        part1_name: inst.name.clone(),
+                        is_bone: true,
+                        sibling_bones: Vec::new(),
+                        norm_name: norm_name.clone(),
+                        stripped_name: stripped_name.clone(),
+                        motor_norm: norm_name,
+                        motor_stripped: stripped_name,
+                    });
+                }
             }
             for &ch in inst.children().iter().rev() {
                 stack.push(ch);
@@ -707,6 +822,120 @@ struct KeyframeData {
     time: f32,
     poses: HashMap<String, PoseData>,
     markers: Vec<KeyframeMarkerData>,
+    /// Precomputed normalized & prefix-stripped key indices for O(1) pose lookup.
+    norm_index: HashMap<String, String>,
+    stripped_index: HashMap<String, String>,
+}
+
+impl KeyframeData {
+    fn new(
+        kf_ref: Ref,
+        time: f32,
+        poses: HashMap<String, PoseData>,
+        markers: Vec<KeyframeMarkerData>,
+    ) -> Self {
+        let mut norm_index = HashMap::with_capacity(poses.len());
+        let mut stripped_index = HashMap::with_capacity(poses.len());
+        for (k, p) in &poses {
+            let nk = normalize_joint_key(k);
+            if !nk.is_empty() {
+                let insert = match norm_index.get(&nk).and_then(|ek| poses.get(ek)) {
+                    Some(ex) => p.weight > 0.0 && ex.weight <= 0.0,
+                    None => true,
+                };
+                if insert {
+                    norm_index.insert(nk, k.clone());
+                }
+            }
+            let sk = strip_rig_prefix_key(k);
+            if !sk.is_empty() {
+                let insert = match stripped_index.get(&sk).and_then(|ek| poses.get(ek)) {
+                    Some(ex) => p.weight > 0.0 && ex.weight <= 0.0,
+                    None => true,
+                };
+                if insert {
+                    stripped_index.insert(sk, k.clone());
+                }
+            }
+        }
+        Self {
+            kf_ref,
+            time,
+            poses,
+            markers,
+            norm_index,
+            stripped_index,
+        }
+    }
+
+    /// O(1) zero-allocation pose lookup using precomputed keys on `RigJointInfo`.
+    #[inline]
+    fn lookup_joint(&self, j: &RigJointInfo) -> Option<&PoseData> {
+        if let Some(p) = self.poses.get(&j.part1_name) {
+            return Some(p);
+        }
+        if j.motor_name != j.part1_name {
+            if let Some(p) = self.poses.get(&j.motor_name) {
+                return Some(p);
+            }
+        }
+        if let Some(k) = self.norm_index.get(&j.norm_name) {
+            return self.poses.get(k);
+        }
+        if j.motor_norm != j.norm_name {
+            if let Some(k) = self.norm_index.get(&j.motor_norm) {
+                return self.poses.get(k);
+            }
+        }
+        if !j.stripped_name.is_empty() {
+            if let Some(k) = self.stripped_index.get(&j.stripped_name) {
+                return self.poses.get(k);
+            }
+        }
+        if j.motor_stripped != j.stripped_name && !j.motor_stripped.is_empty() {
+            if let Some(k) = self.stripped_index.get(&j.motor_stripped) {
+                return self.poses.get(k);
+            }
+        }
+        None
+    }
+
+    /// O(1) pose lookup by name/alias without scanning `poses`.
+    fn lookup_name(&self, part1_name: &str, motor_name: Option<&str>) -> Option<&PoseData> {
+        if let Some(p) = self.poses.get(part1_name) {
+            return Some(p);
+        }
+        if let Some(m) = motor_name {
+            if let Some(p) = self.poses.get(m) {
+                return Some(p);
+            }
+        }
+        let p1_norm = normalize_joint_key(part1_name);
+        if let Some(k) = self.norm_index.get(&p1_norm) {
+            return self.poses.get(k);
+        }
+        if let Some(m) = motor_name {
+            let m_norm = normalize_joint_key(m);
+            if let Some(k) = self.norm_index.get(&m_norm) {
+                return self.poses.get(k);
+            }
+        }
+        let p1_stripped = strip_rig_prefix_key(part1_name);
+        if !p1_stripped.is_empty() {
+            if let Some(k) = self.stripped_index.get(&p1_stripped) {
+                return self.poses.get(k);
+            }
+        }
+        if let Some(m) = motor_name {
+            let m_stripped = strip_rig_prefix_key(m);
+            if !m_stripped.is_empty() {
+                if let Some(k) = self.stripped_index.get(&m_stripped) {
+                    return self.poses.get(k);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn normalize_joint_key(s: &str) -> String {
@@ -1207,12 +1436,7 @@ fn read_curve_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
             );
         }
         let markers = marker_map.remove(&tick).unwrap_or_default();
-        kfs.push(KeyframeData {
-            kf_ref: Ref::none(),
-            time,
-            poses,
-            markers,
-        });
+        kfs.push(KeyframeData::new(Ref::none(), time, poses, markers));
     }
     kfs
 }
@@ -1290,12 +1514,7 @@ fn read_keyframes(doc: &Document, clip_r: Ref) -> Vec<KeyframeData> {
                 });
             }
         }
-        kfs.push(KeyframeData {
-            kf_ref: child,
-            time,
-            poses,
-            markers,
-        });
+        kfs.push(KeyframeData::new(child, time, poses, markers));
     }
     kfs.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
     kfs
@@ -1384,43 +1603,78 @@ fn slerp_xform(a: Xform, b: Xform, alpha: f32) -> Xform {
 /// Evaluates the KeyframeSequence at time `t`, returning per-joint-name Xform
 /// with per-keyframe PoseEasingStyle and PoseEasingDirection curves.
 fn evaluate_clip(kfs: &[KeyframeData], t: f32) -> HashMap<String, Xform> {
-    let mut tracks: HashMap<String, Vec<(f32, Xform, PoseEasingStyle, PoseEasingDirection)>> =
+    // Track only the bracketing keyframe pair (prev <= t, next >= t) per joint in a single pass
+    // instead of allocating a Vec of every keyframe sample for every joint.
+    let mut bracket: HashMap<&str, (Option<(f32, &PoseData)>, Option<(f32, &PoseData)>)> =
         HashMap::new();
     for kf in kfs {
         for (name, p) in &kf.poses {
-            if p.weight > 0.0 {
-                tracks
-                    .entry(name.clone())
-                    .or_default()
-                    .push((kf.time, p.xform, p.easing_style, p.easing_dir));
+            if p.weight <= 0.0 {
+                continue;
+            }
+            let entry = bracket.entry(name.as_str()).or_insert((None, None));
+            if kf.time <= t {
+                entry.0 = Some((kf.time, p));
+            } else if entry.1.is_none() {
+                entry.1 = Some((kf.time, p));
             }
         }
     }
-    let mut out = HashMap::new();
-    for (name, samples) in tracks {
-        if samples.is_empty() {
-            continue;
-        }
-        let xf = if samples.len() == 1 || t <= samples[0].0 {
-            samples[0].1
-        } else if t >= samples[samples.len() - 1].0 {
-            samples[samples.len() - 1].1
-        } else {
-            let mut res = samples[0].1;
-            for w in samples.windows(2) {
-                if t >= w[0].0 && t <= w[1].0 {
-                    let span = (w[1].0 - w[0].0).max(1e-5);
-                    let raw = (t - w[0].0) / span;
-                    let eased = evaluate_easing(raw, w[0].2, w[0].3);
-                    res = slerp_xform(w[0].1, w[1].1, eased);
-                    break;
-                }
+    let mut out = HashMap::with_capacity(bracket.len());
+    for (name, (prev, next)) in bracket {
+        let xf = match (prev, next) {
+            (Some((t0, p0)), Some((t1, p1))) => {
+                let span = (t1 - t0).max(1e-5);
+                let raw = (t - t0) / span;
+                let eased = evaluate_easing(raw, p0.easing_style, p0.easing_dir);
+                slerp_xform(p0.xform, p1.xform, eased)
             }
-            res
+            (Some((_, p0)), None) => p0.xform,
+            (None, Some((_, p1))) => p1.xform,
+            (None, None) => continue,
         };
-        out.insert(name, xf);
+        out.insert(name.to_string(), xf);
     }
     out
+}
+
+/// Evaluates a single joint at time `t` in O(kfs.len()) with zero HashMap allocations.
+fn evaluate_single_joint(
+    kfs: &[KeyframeData],
+    t: f32,
+    joint_name: &str,
+    motor_alias: Option<&str>,
+) -> Xform {
+    let mut prev: Option<(f32, &PoseData)> = None;
+    let mut next: Option<(f32, &PoseData)> = None;
+    for kf in kfs {
+        let Some(p) = kf.lookup_name(joint_name, motor_alias) else {
+            continue;
+        };
+        if p.weight <= 0.0 {
+            continue;
+        }
+        if kf.time <= t {
+            prev = Some((kf.time, p));
+        } else if next.is_none() {
+            next = Some((kf.time, p));
+            break;
+        }
+    }
+    match (prev, next) {
+        (Some((t0, p0)), Some((t1, p1))) => {
+            let span = (t1 - t0).max(1e-5);
+            let raw = (t - t0) / span;
+            let eased = evaluate_easing(raw, p0.easing_style, p0.easing_dir);
+            slerp_xform(p0.xform, p1.xform, eased)
+        }
+        (Some((_, p0)), None) => p0.xform,
+        (None, Some((_, p1))) => p1.xform,
+        (None, None) => Xform {
+            pos: Vec3::ZERO,
+            rot: Mat3::IDENTITY,
+        },
+    }
 }
 
 fn part_cframe(doc: &Document, r: Ref) -> Xform {
@@ -1936,6 +2190,97 @@ fn sanitize_xform(xf: Xform) -> Xform {
 /// propagating `Part1.CFrame = Part0.CFrame * C0 * Transform * C1^-1` top-down through
 /// both the primary `Rig::read` hierarchy and any disconnected/non-standard `Motor6D`
 /// or `AnimationConstraint` chains, plus skinned `Bone.Transform` nodes.
+struct EvaluatedLookup<'a> {
+    exact: &'a HashMap<String, Xform>,
+    norm: HashMap<String, Xform>,
+    stripped: HashMap<String, Xform>,
+}
+
+impl<'a> EvaluatedLookup<'a> {
+    fn new(exact: &'a HashMap<String, Xform>) -> Self {
+        let mut norm = HashMap::with_capacity(exact.len());
+        let mut stripped = HashMap::with_capacity(exact.len());
+        for (k, &xf) in exact {
+            let nk = normalize_joint_key(k);
+            if !nk.is_empty() {
+                norm.entry(nk).or_insert(xf);
+            }
+            let sk = strip_rig_prefix_key(k);
+            if !sk.is_empty() {
+                stripped.entry(sk).or_insert(xf);
+            }
+        }
+        Self { exact, norm, stripped }
+    }
+
+    #[inline]
+    fn get_joint(&self, j: &RigJointInfo) -> Option<Xform> {
+        if let Some(&v) = self.exact.get(&j.part1_name) {
+            return Some(v);
+        }
+        if j.motor_name != j.part1_name {
+            if let Some(&v) = self.exact.get(&j.motor_name) {
+                return Some(v);
+            }
+        }
+        if let Some(&v) = self.norm.get(&j.norm_name) {
+            return Some(v);
+        }
+        if j.motor_norm != j.norm_name {
+            if let Some(&v) = self.norm.get(&j.motor_norm) {
+                return Some(v);
+            }
+        }
+        if !j.stripped_name.is_empty() {
+            if let Some(&v) = self.stripped.get(&j.stripped_name) {
+                return Some(v);
+            }
+        }
+        if j.motor_stripped != j.stripped_name && !j.motor_stripped.is_empty() {
+            if let Some(&v) = self.stripped.get(&j.motor_stripped) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn get_name(&self, part1_name: &str, motor_name: Option<&str>) -> Option<Xform> {
+        if let Some(&v) = self.exact.get(part1_name) {
+            return Some(v);
+        }
+        if let Some(m) = motor_name {
+            if let Some(&v) = self.exact.get(m) {
+                return Some(v);
+            }
+        }
+        let p1_norm = normalize_joint_key(part1_name);
+        if let Some(&v) = self.norm.get(&p1_norm) {
+            return Some(v);
+        }
+        if let Some(m) = motor_name {
+            let m_norm = normalize_joint_key(m);
+            if let Some(&v) = self.norm.get(&m_norm) {
+                return Some(v);
+            }
+        }
+        let p1_stripped = strip_rig_prefix_key(part1_name);
+        if !p1_stripped.is_empty() {
+            if let Some(&v) = self.stripped.get(&p1_stripped) {
+                return Some(v);
+            }
+        }
+        if let Some(m) = motor_name {
+            let m_stripped = strip_rig_prefix_key(m);
+            if !m_stripped.is_empty() {
+                if let Some(&v) = self.stripped.get(&m_stripped) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+}
+
 fn apply_pose_to_rig(
     doc: &mut Document,
     rig_r: Ref,
@@ -1943,156 +2288,176 @@ fn apply_pose_to_rig(
     muted_joints: &HashSet<String>,
     rest_root: Option<Xform>,
 ) -> usize {
-    let rig = Rig::read(doc, rig_r);
-    let mut transforms: HashMap<Ref, Xform> = HashMap::new();
-    let mut handled_motors: HashSet<Ref> = HashSet::new();
+    apply_pose_to_rig_with_joints(doc, rig_r, None, evaluated, muted_joints, rest_root)
+}
 
-    for j in &rig.joints {
-        if !doc
-            .class_of(j.motor)
-            .is_some_and(|c| is_animatable_joint_class(&c))
-        {
-            continue;
+fn apply_pose_to_rig_with_joints(
+    doc: &mut Document,
+    rig_r: Ref,
+    cached_joints: Option<&[RigJointInfo]>,
+    evaluated: &HashMap<String, Xform>,
+    muted_joints: &HashSet<String>,
+    rest_root: Option<Xform>,
+) -> usize {
+    let eval_idx = EvaluatedLookup::new(evaluated);
+    let owned_joints;
+    let joints: &[RigJointInfo] = match cached_joints {
+        Some(j) => j,
+        None => {
+            owned_joints = rig_joints(doc, rig_r);
+            &owned_joints
         }
-        let p1_name = doc
-            .dom
-            .get_by_ref(j.part1)
-            .map(|i| i.name.as_str())
-            .unwrap_or("");
-        let raw_xf = if muted_joints.contains(p1_name) {
-            Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            }
-        } else {
-            lookup_joint_value(evaluated, p1_name, Some(j.name.as_str()))
-                .copied()
-                .unwrap_or(Xform {
-                    pos: Vec3::ZERO,
-                    rot: Mat3::IDENTITY,
-                })
-        };
-        let xf = sanitize_xform(raw_xf);
-        transforms.insert(j.motor, xf);
-        handled_motors.insert(j.motor);
-        doc.set_prop_live(j.motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
-    }
+    };
+    let has_motor_joints = joints.iter().any(|j| !j.is_bone);
 
     let mut posed_count = 0usize;
-    let mut world_parts: HashMap<Ref, Xform> = HashMap::new();
-    if rig.root.is_some() && !rig.joints.is_empty() {
-        let root_xf = rest_root.unwrap_or_else(|| part_cframe(doc, rig.root));
-        let solved = rig.solve(root_xf, &transforms);
-        for &(r, xf) in &solved {
-            world_parts.insert(r, xf);
-        }
-        posed_count += solved.len();
-        write_pose(doc, &solved, None);
-    }
+    if has_motor_joints {
+        let rig = Rig::read(doc, rig_r);
+        let mut transforms: HashMap<Ref, Xform> = HashMap::new();
+        let mut handled_motors: HashSet<Ref> = HashSet::new();
 
-    // Fallback FK propagation for any Motor6D / AnimationConstraint under `rig_r`
-    // that `Rig::read` could not chain from `rig.root` (e.g. non-standard root or
-    // PrimaryPart set to a limb).
-    let mut extra_joints: Vec<(Ref, String, Ref, Ref, Xform, Xform)> = Vec::new();
-    for inst in doc.dom.descendants_of(rig_r) {
-        let mr = inst.referent();
-        if handled_motors.contains(&mr) || !is_animatable_joint_class(inst.class.as_str()) {
-            continue;
-        }
-        if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(doc, mr) {
-            extra_joints.push((mr, inst.name.clone(), p0, p1, c0, c1));
-        }
-    }
-    if !extra_joints.is_empty() {
-        let mut extra_solved: Vec<(Ref, Xform)> = Vec::new();
-        let mut remaining = extra_joints;
-        let mut guard = 0usize;
-        while !remaining.is_empty() && guard < 32 {
-            guard += 1;
-            let before = remaining.len();
-            let mut next_remaining = Vec::new();
-            for (mr, mname, p0, p1, c0, c1) in remaining {
-                let p0_xf = world_parts.get(&p0).copied().or_else(|| {
-                    let is_pending_child = next_remaining.iter().any(|(_, _, _, op1, _, _)| *op1 == p0);
-                    if !is_pending_child {
-                        Some(part_cframe(doc, p0))
-                    } else {
-                        None
-                    }
-                });
-                let Some(p0_xf) = p0_xf else {
-                    next_remaining.push((mr, mname, p0, p1, c0, c1));
-                    continue;
-                };
-                let p1_name = doc
-                    .dom
-                    .get_by_ref(p1)
-                    .map(|i| i.name.as_str())
-                    .unwrap_or("");
-                let raw_xf = if muted_joints.contains(p1_name) {
-                    Xform {
+        for j in &rig.joints {
+            if !doc
+                .class_of(j.motor)
+                .is_some_and(|c| is_animatable_joint_class(&c))
+            {
+                continue;
+            }
+            let p1_name = doc
+                .dom
+                .get_by_ref(j.part1)
+                .map(|i| i.name.as_str())
+                .unwrap_or("");
+            let raw_xf = if muted_joints.contains(p1_name) {
+                Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                }
+            } else {
+                eval_idx
+                    .get_name(p1_name, Some(j.name.as_str()))
+                    .unwrap_or(Xform {
                         pos: Vec3::ZERO,
                         rot: Mat3::IDENTITY,
-                    }
-                } else {
-                    lookup_joint_value(evaluated, p1_name, Some(mname.as_str()))
-                        .copied()
-                        .unwrap_or(Xform {
+                    })
+            };
+            let xf = sanitize_xform(raw_xf);
+            transforms.insert(j.motor, xf);
+            handled_motors.insert(j.motor);
+            doc.set_prop_live(j.motor, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+        }
+
+        let mut world_parts: HashMap<Ref, Xform> = HashMap::new();
+        if rig.root.is_some() && !rig.joints.is_empty() {
+            let root_xf = rest_root.unwrap_or_else(|| part_cframe(doc, rig.root));
+            let solved = rig.solve(root_xf, &transforms);
+            for &(r, xf) in &solved {
+                world_parts.insert(r, xf);
+            }
+            posed_count += solved.len();
+            write_pose(doc, &solved, None);
+        }
+
+        // Fallback FK propagation for any Motor6D / AnimationConstraint under `rig_r`
+        // that `Rig::read` could not chain from `rig.root`.
+        let mut extra_joints: Vec<(Ref, String, Ref, Ref, Xform, Xform)> = Vec::new();
+        for j in joints {
+            if j.is_bone || handled_motors.contains(&j.motor) {
+                continue;
+            }
+            if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(doc, j.motor) {
+                extra_joints.push((j.motor, j.motor_name.clone(), p0, p1, c0, c1));
+            }
+        }
+        if !extra_joints.is_empty() {
+            let mut extra_solved: Vec<(Ref, Xform)> = Vec::new();
+            let mut remaining = extra_joints;
+            let mut guard = 0usize;
+            while !remaining.is_empty() && guard < 32 {
+                guard += 1;
+                let before = remaining.len();
+                let mut next_remaining = Vec::new();
+                for (mr, mname, p0, p1, c0, c1) in remaining {
+                    let p0_xf = world_parts.get(&p0).copied().or_else(|| {
+                        let is_pending_child = next_remaining.iter().any(|(_, _, _, op1, _, _)| *op1 == p0);
+                        if !is_pending_child {
+                            Some(part_cframe(doc, p0))
+                        } else {
+                            None
+                        }
+                    });
+                    let Some(p0_xf) = p0_xf else {
+                        next_remaining.push((mr, mname, p0, p1, c0, c1));
+                        continue;
+                    };
+                    let p1_name = doc
+                        .dom
+                        .get_by_ref(p1)
+                        .map(|i| i.name.as_str())
+                        .unwrap_or("");
+                    let raw_xf = if muted_joints.contains(p1_name) {
+                        Xform {
                             pos: Vec3::ZERO,
                             rot: Mat3::IDENTITY,
-                        })
-                };
-                let xf = sanitize_xform(raw_xf);
-                doc.set_prop_live(mr, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
-                let p1_xf = rustudio_engine::ltypes::cf_mul(
-                    &rustudio_engine::ltypes::cf_mul(
-                        &rustudio_engine::ltypes::cf_mul(&p0_xf, &c0),
-                        &xf,
-                    ),
-                    &rustudio_engine::ltypes::cf_inv(&c1),
-                );
-                world_parts.insert(p0, p0_xf);
-                world_parts.insert(p1, p1_xf);
-                extra_solved.push((p1, p1_xf));
+                        }
+                    } else {
+                        eval_idx
+                            .get_name(p1_name, Some(mname.as_str()))
+                            .unwrap_or(Xform {
+                                pos: Vec3::ZERO,
+                                rot: Mat3::IDENTITY,
+                            })
+                    };
+                    let xf = sanitize_xform(raw_xf);
+                    doc.set_prop_live(mr, ustr("Transform"), Variant::CFrame(xf.to_cframe()));
+                    let p1_xf = rustudio_engine::ltypes::cf_mul(
+                        &rustudio_engine::ltypes::cf_mul(
+                            &rustudio_engine::ltypes::cf_mul(&p0_xf, &c0),
+                            &xf,
+                        ),
+                        &rustudio_engine::ltypes::cf_inv(&c1),
+                    );
+                    world_parts.insert(p0, p0_xf);
+                    world_parts.insert(p1, p1_xf);
+                    extra_solved.push((p1, p1_xf));
+                }
+                if next_remaining.len() == before {
+                    break;
+                }
+                remaining = next_remaining;
             }
-            if next_remaining.len() == before {
-                break;
+            if !extra_solved.is_empty() {
+                posed_count += extra_solved.len();
+                write_pose(doc, &extra_solved, None);
             }
-            remaining = next_remaining;
-        }
-        if !extra_solved.is_empty() {
-            posed_count += extra_solved.len();
-            write_pose(doc, &extra_solved, None);
         }
     }
 
-    // Apply Bone.Transform for skinned Bone rigs (e.g. Granny GLB, Blender/Mixamo skinned meshes).
-    let bone_joints: Vec<(Ref, String)> = rig_joints(doc, rig_r)
-        .into_iter()
-        .filter(|j| j.is_bone)
-        .map(|j| (j.motor, j.part1_name))
-        .collect();
-    for (bone_r, bone_name) in bone_joints {
-        let xf = if muted_joints.contains(&bone_name) {
+    // Apply Bone.Transform for skinned Bone rigs (resolving each unique bone name ONCE and
+    // synchronizing all sibling MeshPart bones sharing that name).
+    let tr_prop = ustr("Transform");
+    for j in joints {
+        if !j.is_bone {
+            continue;
+        }
+        let xf = if muted_joints.contains(&j.part1_name) {
             Xform {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
             }
         } else {
-            lookup_joint_value(evaluated, &bone_name, None)
-                .copied()
-                .unwrap_or(Xform {
-                    pos: Vec3::ZERO,
-                    rot: Mat3::IDENTITY,
-                })
+            eval_idx.get_joint(j).unwrap_or(Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            })
         };
-        let safe_xf = sanitize_xform(xf);
-        doc.set_prop_live(
-            bone_r,
-            ustr("Transform"),
-            Variant::CFrame(safe_xf.to_cframe()),
-        );
+        let safe_cf = sanitize_xform(xf).to_cframe();
+        doc.set_prop_live(j.motor, tr_prop, Variant::CFrame(safe_cf));
         posed_count += 1;
+        for &sb in &j.sibling_bones {
+            doc.set_prop_live(sb, tr_prop, Variant::CFrame(safe_cf));
+            posed_count += 1;
+        }
     }
 
     posed_count
@@ -2141,8 +2506,109 @@ impl Editor {
         }
     }
 
+    fn anim_cached_rigs(&mut self) -> Rc<Vec<(Ref, String)>> {
+        let key = (self.game.doc.id, self.game.doc.tree_revision);
+        if let Some((k, v)) = &self.ui.anim.cached_rigs {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(find_all_rigs(&self.game.doc));
+        self.ui.anim.cached_rigs = Some((key, v.clone()));
+        v
+    }
+
+    fn anim_cached_clips(&mut self, rig_r: Option<Ref>) -> Rc<Vec<(Ref, String)>> {
+        let doc_id = self.game.doc.id;
+        let tree_rev = self.game.doc.tree_revision;
+        if let Some(((d, tr, rr, sel), v)) = &self.ui.anim.cached_clips {
+            if *d == doc_id && *tr == tree_rev && *rr == rig_r && *sel == self.game.doc.selection {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(find_clips(&self.game.doc, rig_r));
+        self.ui.anim.cached_clips = Some(((doc_id, tree_rev, rig_r, self.game.doc.selection.clone()), v.clone()));
+        v
+    }
+
+    fn anim_cached_joints(&mut self, rig_r: Ref) -> Rc<Vec<RigJointInfo>> {
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        if let Some((k, v)) = &self.ui.anim.cached_joints {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(rig_joints(&self.game.doc, rig_r));
+        self.ui.anim.cached_joints = Some((key, v.clone()));
+        v
+    }
+
+    fn anim_cached_kfs(&mut self, clip_r: Ref) -> Rc<Vec<KeyframeData>> {
+        let key = (
+            self.game.doc.id,
+            self.game.doc.tree_revision,
+            self.game.doc.journal_end(),
+            clip_r,
+        );
+        if let Some((k, v)) = &self.ui.anim.cached_kfs {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(read_keyframes(&self.game.doc, clip_r));
+        self.ui.anim.cached_kfs = Some((key, v.clone()));
+        v
+    }
+
+    /// Advances the cached keyframe journal watermark after live rig-only writes
+    /// (`Bone.Transform`, `Motor6D.Transform`, `Part.CFrame`) that do not touch clip data.
+    fn bump_cached_kfs_journal(&mut self) {
+        let doc_id = self.game.doc.id;
+        let tree_rev = self.game.doc.tree_revision;
+        let journal = self.game.doc.journal_end();
+        if let Some(((d, tr, j, _), _)) = &mut self.ui.anim.cached_kfs {
+            if *d == doc_id && *tr == tree_rev {
+                *j = journal;
+            }
+        }
+    }
+
+    fn anim_cached_tree(&mut self, rig_r: Ref, joints: &[RigJointInfo]) -> Rc<Vec<JointTreeRow>> {
+        use std::hash::{Hash, Hasher};
+        let collapsed_fp = self.ui.anim.collapsed_joints.iter().fold(
+            self.ui.anim.collapsed_joints.len() as u64,
+            |acc, s| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                s.hash(&mut h);
+                acc ^ h.finish()
+            },
+        );
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r, collapsed_fp);
+        if let Some((k, v)) = &self.ui.anim.cached_tree {
+            if *k == key {
+                return v.clone();
+            }
+        }
+        let v = Rc::new(build_joint_tree(joints, &self.ui.anim.collapsed_joints));
+        self.ui.anim.cached_tree = Some((key, v.clone()));
+        v
+    }
+
+    fn anim_detect_selected_rig_cached(&mut self) -> Option<Ref> {
+        let doc_id = self.game.doc.id;
+        let tree_rev = self.game.doc.tree_revision;
+        if let Some(((d, tr, sel), res)) = &self.ui.anim.cached_sel_rig {
+            if *d == doc_id && *tr == tree_rev && *sel == self.game.doc.selection {
+                return *res;
+            }
+        }
+        let res = detect_selected_rig(&self.game.doc);
+        self.ui.anim.cached_sel_rig = Some(((doc_id, tree_rev, self.game.doc.selection.clone()), res));
+        res
+    }
+
     fn sync_anim_selection(&mut self) {
-        if let Some(sel_rig) = detect_selected_rig(&self.game.doc) {
+        if let Some(sel_rig) = self.anim_detect_selected_rig_cached() {
             if self.ui.anim.rig_ref != Some(sel_rig) {
                 self.stop_anim_preview();
                 self.ui.anim.rig_ref = Some(sel_rig);
@@ -2155,12 +2621,13 @@ impl Editor {
             .rig_ref
             .is_none_or(|r| !self.game.doc.exists(r) || !is_rig_model(&self.game.doc, r))
         {
-            self.ui.anim.rig_ref = find_all_rigs(&self.game.doc).first().map(|(r, _)| *r);
+            let rigs = self.anim_cached_rigs();
+            self.ui.anim.rig_ref = rigs.first().map(|(r, _)| *r);
         }
 
         if let Some(rig_r) = self.ui.anim.rig_ref {
             if self.ui.anim.clip_ref.is_none_or(|c| !self.game.doc.exists(c)) {
-                let clips = find_clips(&self.game.doc, Some(rig_r));
+                let clips = self.anim_cached_clips(Some(rig_r));
                 if let Some((c, _)) = clips.first() {
                     self.ui.anim.clip_ref = Some(*c);
                     self.sync_timeline_to_clip(*c);
@@ -2169,10 +2636,13 @@ impl Editor {
                     }
                 }
             }
-            let joints = rig_joints(&self.game.doc, rig_r);
-            // If user selected a specific limb part (or motor) of the rig in the 3D viewport, focus that joint by Ref.
+            let joints = self.anim_cached_joints(rig_r);
+            // If user selected a specific limb part (or motor/bone) of the rig in the 3D viewport, focus that joint by Ref.
             if let Some(&sel) = self.game.doc.selection.first() {
-                if let Some(j) = joints.iter().find(|j| j.part1 == sel || j.motor == sel) {
+                if let Some(j) = joints
+                    .iter()
+                    .find(|j| j.part1 == sel || j.motor == sel || j.sibling_bones.contains(&sel))
+                {
                     if self.ui.anim.selected_joint.as_deref() != Some(j.part1_name.as_str()) {
                         self.ui.anim.selected_joint = Some(j.part1_name.clone());
                         self.ui.anim.pose_euler_cache = None;
@@ -2186,6 +2656,7 @@ impl Editor {
     }
 
     /// Snapshot rest pose of the rig before applying live transforms.
+    /// Only snapshots `BasePart` CFrames (never `Pose.CFrame` or `Bone.CFrame`).
     fn ensure_pose_snapshot(&mut self, rig_r: Ref) {
         if self.ui.anim.active_pose_rig == Some(rig_r) {
             return;
@@ -2195,9 +2666,18 @@ impl Editor {
         self.stop_anim_preview();
         self.ui.anim.playing = was_playing;
         self.ui.anim.last_tick = was_tick;
-        let rig = Rig::read(&self.game.doc, rig_r);
-        let root_xf = if rig.root.is_some() {
-            part_cframe(&self.game.doc, rig.root)
+        let joints = self.anim_cached_joints(rig_r);
+        let has_motor = joints.iter().any(|j| !j.is_bone);
+        let root_xf = if has_motor {
+            let rig = Rig::read(&self.game.doc, rig_r);
+            if rig.root.is_some() {
+                part_cframe(&self.game.doc, rig.root)
+            } else {
+                Xform {
+                    pos: Vec3::ZERO,
+                    rot: Mat3::IDENTITY,
+                }
+            }
         } else {
             Xform {
                 pos: Vec3::ZERO,
@@ -2205,9 +2685,23 @@ impl Editor {
             }
         };
         let mut saved = Vec::new();
-        for desc in self.game.doc.dom.descendants_of(rig_r) {
-            if let Some(Variant::CFrame(cf)) = self.game.doc.prop(desc.referent(), "CFrame") {
-                saved.push((desc.referent(), cf));
+        if has_motor {
+            if let Some(root_inst) = self.game.doc.dom.get_by_ref(rig_r) {
+                let mut stack: Vec<Ref> = root_inst.children().to_vec();
+                while let Some(cur) = stack.pop() {
+                    let Some(desc) = self.game.doc.dom.get_by_ref(cur) else {
+                        continue;
+                    };
+                    if is_anim_data_subtree_class(desc.class.as_str()) || desc.class == "Bone" {
+                        continue;
+                    }
+                    if rustudio_core::doc::is_a(desc.class.as_str(), "BasePart") {
+                        if let Some(Variant::CFrame(cf)) = self.game.doc.prop(cur, "CFrame") {
+                            saved.push((cur, cf));
+                        }
+                    }
+                    stack.extend_from_slice(desc.children());
+                }
             }
         }
         self.ui.anim.active_pose_rig = Some(rig_r);
@@ -2241,14 +2735,32 @@ impl Editor {
         if !self.game.doc.exists(rig_r) {
             return None;
         }
-        let rig = Rig::read(&self.game.doc, rig_r);
-        let joint = rig.joints.into_iter().find(|j| {
-            j.part1 == part_r
-                && self
-                    .game
-                    .doc
-                    .class_of(j.motor)
-                    .is_some_and(|c| is_animatable_joint_class(&c))
+        thread_local! {
+            static RIG_JOINT_CACHE: std::cell::RefCell<Option<((u64, u64, Ref), Vec<rustudio_engine::rig::Joint>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        let joint = RIG_JOINT_CACHE.with(|c| {
+            let mut borrow = c.borrow_mut();
+            let list = match borrow.as_ref() {
+                Some((k, v)) if *k == key => v,
+                _ => {
+                    let rig = Rig::read(&self.game.doc, rig_r);
+                    let anim_joints: Vec<_> = rig
+                        .joints
+                        .into_iter()
+                        .filter(|j| {
+                            self.game
+                                .doc
+                                .class_of(j.motor)
+                                .is_some_and(|cl| is_animatable_joint_class(&cl))
+                        })
+                        .collect();
+                    *borrow = Some((key, anim_joints));
+                    &borrow.as_ref().unwrap().1
+                }
+            };
+            list.iter().find(|j| j.part1 == part_r).cloned()
         })?;
         Some((rig_r, joint))
     }
@@ -2318,18 +2830,26 @@ impl Editor {
             .doc
             .set_prop_live(motor, ustr("Transform"), Variant::CFrame(safe_cf));
         if self.game.doc.class_of(motor).as_deref() == Some("Bone") {
-            if let Some(bname) = self.game.doc.dom.get_by_ref(motor).map(|i| i.name.clone()) {
-                let siblings: Vec<Ref> = rig_joints(&self.game.doc, rig_r)
-                    .into_iter()
-                    .filter(|j| j.is_bone && j.motor != motor && j.part1_name == bname)
-                    .map(|j| j.motor)
-                    .collect();
-                for sb in siblings {
+            let joints = self.anim_cached_joints(rig_r);
+            if let Some(j) = joints
+                .iter()
+                .find(|j| j.is_bone && (j.motor == motor || j.sibling_bones.contains(&motor)))
+            {
+                let tr_prop = ustr("Transform");
+                if j.motor != motor {
                     self.game
                         .doc
-                        .set_prop_live(sb, ustr("Transform"), Variant::CFrame(safe_cf));
+                        .set_prop_live(j.motor, tr_prop, Variant::CFrame(safe_cf));
+                }
+                for &sb in &j.sibling_bones {
+                    if sb != motor {
+                        self.game
+                            .doc
+                            .set_prop_live(sb, tr_prop, Variant::CFrame(safe_cf));
+                    }
                 }
             }
+            self.bump_cached_kfs_journal();
             return;
         }
         let rig = Rig::read(&self.game.doc, rig_r);
@@ -2395,7 +2915,7 @@ impl Editor {
     /// Fits the timeline length to `clip_r`'s actual duration (so short 0.60s loops
     /// don't stay stretched to 2.00s and freeze at the end).
     fn sync_timeline_to_clip(&mut self, clip_r: Ref) {
-        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let kfs = self.anim_cached_kfs(clip_r);
         let dur = clip_duration(&kfs);
         self.ui.anim.timeline_length = if dur > 0.01 {
             dur.clamp(0.1, 120.0)
@@ -2463,15 +2983,18 @@ impl Editor {
     /// (supporting both `Motor6D`/`AnimationConstraint` rigs and skinned `Bone` rigs).
     fn apply_live_pose(&mut self, rig_r: Ref, clip_r: Ref) {
         self.ensure_pose_snapshot(rig_r);
-        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let kfs = self.anim_cached_kfs(clip_r);
+        let joints = self.anim_cached_joints(rig_r);
         let evaluated = evaluate_clip(&kfs, self.ui.anim.time);
-        apply_pose_to_rig(
+        apply_pose_to_rig_with_joints(
             &mut self.game.doc,
             rig_r,
+            Some(&joints),
             &evaluated,
             &self.ui.anim.muted_joints,
             self.ui.anim.rest_root,
         );
+        self.bump_cached_kfs_journal();
         self.game.scene.sync(&mut self.game.doc);
     }
 
@@ -2556,14 +3079,22 @@ impl Editor {
         if let Some(rig_r) = self.ui.anim.active_pose_rig.take() {
             if self.game.doc.exists(rig_r) {
                 let id_cf = cframe_identity();
-                let motors: Vec<Ref> = self
-                    .game
-                    .doc
-                    .dom
-                    .descendants_of(rig_r)
-                    .filter(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint" | "Bone"))
-                    .map(|i| i.referent())
-                    .collect();
+                let mut motors: Vec<Ref> = Vec::new();
+                if let Some(root_inst) = self.game.doc.dom.get_by_ref(rig_r) {
+                    let mut stack: Vec<Ref> = root_inst.children().to_vec();
+                    while let Some(cur) = stack.pop() {
+                        let Some(inst) = self.game.doc.dom.get_by_ref(cur) else {
+                            continue;
+                        };
+                        if is_anim_data_subtree_class(inst.class.as_str()) {
+                            continue;
+                        }
+                        if matches!(inst.class.as_str(), "Motor6D" | "AnimationConstraint" | "Bone") {
+                            motors.push(cur);
+                        }
+                        stack.extend_from_slice(inst.children());
+                    }
+                }
                 for m in motors {
                     self.game
                         .doc
@@ -3130,7 +3661,7 @@ impl Editor {
 
             if let (Some(rig_r), Some(clip_r)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
                 if self.game.doc.exists(rig_r) && self.game.doc.exists(clip_r) {
-                    let kfs = read_keyframes(&self.game.doc, clip_r);
+                    let kfs = self.anim_cached_kfs(clip_r);
                     let kfs_dur = clip_duration(&kfs);
                     let dur = if kfs_dur > 0.01 {
                         kfs_dur
@@ -3508,9 +4039,9 @@ impl Editor {
         // Compact ~24px toolbar rows (22px mobile / 20px desktop controls + 1px top/bottom margin).
         let btn_h = if is_mobile { 22.0 } else { 20.0 };
         let sq = Vec2::new(if is_mobile { 26.0 } else { 22.0 }, btn_h);
-        let rigs = find_all_rigs(&self.game.doc);
+        let rigs = self.anim_cached_rigs();
         let rig_r = self.ui.anim.rig_ref;
-        let clips = find_clips(&self.game.doc, rig_r);
+        let clips = self.anim_cached_clips(rig_r);
         let clip_r = self.ui.anim.clip_ref;
 
         // -------------------------------------------------------------------
@@ -3556,7 +4087,7 @@ impl Editor {
                                 .selected_text(rig_label)
                                 .width(if is_mobile { 74.0 } else { 98.0 })
                                 .show_ui(ui, |ui| {
-                                    for (r, name) in &rigs {
+                                    for (r, name) in rigs.iter() {
                                         if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
                                             self.stop_anim_preview();
                                             self.ui.anim.rig_ref = Some(*r);
@@ -3575,7 +4106,7 @@ impl Editor {
                                 .selected_text(clip_label)
                                 .width(if is_mobile { 84.0 } else { 116.0 })
                                 .show_ui(ui, |ui| {
-                                    for (c, name) in &clips {
+                                    for (c, name) in clips.iter() {
                                         if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
                                             self.ui.anim.clip_ref = Some(*c);
                                             self.ui.anim.time = 0.0;
@@ -3779,7 +4310,7 @@ impl Editor {
             return;
         };
 
-        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let kfs = self.anim_cached_kfs(clip_r);
         let kfs_dur = clip_duration(&kfs);
         if kfs_dur > self.ui.anim.timeline_length {
             self.ui.anim.timeline_length = kfs_dur;
@@ -3798,18 +4329,19 @@ impl Editor {
         let near_kf_ref = near_kf.map(|k| k.kf_ref);
         let near_kf_time = near_kf.map(|k| k.time);
 
+        let joints = self.anim_cached_joints(rig_r);
         let sel_joint_motor = self.ui.anim.selected_joint.as_deref().and_then(|sj| {
-            rig_joints(&self.game.doc, rig_r)
-                .into_iter()
+            joints
+                .iter()
                 .find(|j| j.part1_name == sj)
-                .map(|j| j.motor_name)
+                .map(|j| j.motor_name.as_str())
         });
         let cur_pose_for_easing = near_kf.and_then(|kf| {
             self.ui
                 .anim
                 .selected_joint
                 .as_deref()
-                .and_then(|sj| lookup_joint_value(&kf.poses, sj, sel_joint_motor.as_deref()))
+                .and_then(|sj| kf.lookup_name(sj, sel_joint_motor))
                 .or_else(|| kf.poses.values().next())
         });
         let cur_style = cur_pose_for_easing
@@ -4189,7 +4721,6 @@ impl Editor {
         // -------------------------------------------------------------------
         // Main Content Area (Responsive Mobile Landscape & Desktop Layout)
         // -------------------------------------------------------------------
-        let joints = rig_joints(&self.game.doc, rig_r);
         let avail_w = ui.available_width().max(240.0);
         let avail_h = ui.available_height().max(80.0);
 
@@ -4841,31 +5372,31 @@ impl Editor {
                     }
                 });
 
-                // --- 4. Synchronized Vertical Scroll Area: Hierarchical Joint Tree + Per-Joint Keyframe Lanes ---
-                let tree_rows = build_joint_tree(joints, &self.ui.anim.collapsed_joints);
+                // --- 4. Synchronized Vertical Scroll Area: Virtualized Joint Tree + Per-Joint Keyframe Lanes ---
+                let tree_rows = self.anim_cached_tree(rig_r, joints);
                 let pan_bar_h = if max_pan_px > 1.0 { 16.0 } else { 0.0 };
                 let scroll_h = (ui.available_height() - pan_bar_h).max(48.0);
 
+                if tree_rows.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("No Motor6D / AnimationConstraint / Bone joints found on this rig.")
+                            .color(anim_pal().text_dim),
+                    );
+                } else {
                 egui::ScrollArea::vertical()
                     .id_salt("ruanim_dope_tracks_scroll")
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    .show_rows(ui, row_h, tree_rows.len(), |ui, row_range| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
                         let scroll_clip = ui.clip_rect();
-                        if tree_rows.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("No Motor6D / AnimationConstraint / Bone joints found on this rig.")
-                                    .color(anim_pal().text_dim),
-                            );
-                        }
-
                         let pal = anim_pal();
                         let outline_col = if pal.is_light { pal.border_strong } else { pal.canvas };
 
-                        for (visual_idx, row) in tree_rows.iter().enumerate() {
+                        for visual_idx in row_range {
+                            let row = &tree_rows[visual_idx];
                             let j = &joints[row.joint_idx];
                             let is_sel_joint =
                                 self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str());
@@ -5032,11 +5563,7 @@ impl Editor {
                                 let visible_lane = lane_rect.intersect(scroll_clip);
                                 let mut diamond_clicked = false;
                                 for (kf_idx, kf) in kfs.iter().enumerate() {
-                                    let Some(pose) = lookup_joint_value(
-                                        &kf.poses,
-                                        &j.part1_name,
-                                        Some(j.motor_name.as_str()),
-                                    ) else {
+                                    let Some(pose) = kf.lookup_joint(j) else {
                                         continue;
                                     };
                                     if pose.weight <= 0.0 {
@@ -5148,6 +5675,7 @@ impl Editor {
                             });
                         }
                     });
+                }
 
                 // --- 5. Compact Horizontal Pan Bar when zoomed in ---
                 if max_pan_px > 1.0 {
@@ -5302,13 +5830,7 @@ impl Editor {
             });
         }
 
-        let evaluated = evaluate_clip(kfs, self.ui.anim.time);
-        let cur_xf = lookup_joint_value(&evaluated, &joint_name, motor_alias.as_deref())
-            .copied()
-            .unwrap_or(Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            });
+        let cur_xf = evaluate_single_joint(kfs, self.ui.anim.time, &joint_name, motor_alias.as_deref());
         let mut rot = match &self.ui.anim.pose_euler_cache {
             Some((cached_joint, cached_rot)) if cached_joint == &joint_name => *cached_rot,
             _ => cur_xf.orientation_deg(),
@@ -5712,7 +6234,7 @@ impl Editor {
 
         let mut samples: Vec<GraphSample> = Vec::new();
         for kf in kfs {
-            if let Some(p) = lookup_joint_value(&kf.poses, &joint_name, motor_alias.as_deref()) {
+            if let Some(p) = kf.lookup_name(&joint_name, motor_alias.as_deref()) {
                 if p.weight > 0.0 {
                     let deg = p.xform.orientation_deg();
                     samples.push(GraphSample {
@@ -6017,7 +6539,7 @@ impl Editor {
 
     fn avatar_setup_panel_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
-        let rigs = find_all_rigs(&self.game.doc);
+        let rigs = self.anim_cached_rigs();
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Active Rig:").strong());
@@ -6031,7 +6553,7 @@ impl Editor {
             egui::ComboBox::from_id_salt("setup_rig_combo")
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    for (r, name) in &rigs {
+                    for (r, name) in rigs.iter() {
                         if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
                             self.ui.anim.rig_ref = Some(*r);
                         }
@@ -6078,7 +6600,7 @@ impl Editor {
             return;
         };
 
-        let joints = rig_joints(&self.game.doc, rig_r);
+        let joints = self.anim_cached_joints(rig_r);
         let has_upper_torso = self.game.doc.find_named(rig_r, "UpperTorso").is_some();
         let has_torso = self.game.doc.find_named(rig_r, "Torso").is_some();
         let detected_type = if has_upper_torso {
@@ -6140,7 +6662,7 @@ impl Editor {
         ui.add_space(6.0);
         ui.label(RichText::new("Rig Joints (Motor6D / Bone)").strong());
         egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource::ALL).max_height(180.0).show(ui, |ui| {
-            for j in &joints {
+            for j in joints.iter() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&j.motor_name).strong());
                     ui.label(
@@ -7586,5 +8108,100 @@ mod tests {
         ] {
             assert!(ti::has(icon), "Missing Tabler vector icon: {icon}");
         }
+    }
+
+    #[test]
+    fn skinned_multi_meshpart_bone_dedup_sibling_sync_and_virtualization() {
+        let (mut doc, ws) = test_doc();
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("granny_7"));
+        let anim_saves = doc.dom.insert(rig, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+
+        // 11 MeshParts x 68 Bones = 748 Bone instances sharing 68 bone names
+        let mut hips_refs = Vec::new();
+        let mut head_refs = Vec::new();
+        for m in 0..11 {
+            let mp = doc.dom.insert(
+                rig,
+                InstanceBuilder::new("MeshPart").with_name(format!("MeshPart_{m}")),
+            );
+            let hips = doc.dom.insert(mp, InstanceBuilder::new("Bone").with_name("mixamorig:Hips"));
+            hips_refs.push(hips);
+            let mut parent = hips;
+            for b in 1..67 {
+                parent = doc.dom.insert(
+                    parent,
+                    InstanceBuilder::new("Bone").with_name(format!("mixamorig:Bone_{b}")),
+                );
+            }
+            let head = doc.dom.insert(parent, InstanceBuilder::new("Bone").with_name("mixamorig:Head"));
+            head_refs.push(head);
+        }
+
+        // 9 KeyframeSequences under AnimSaves
+        let mut first_clip = Ref::none();
+        for c in 0..9 {
+            let kfs = doc.dom.insert(
+                anim_saves,
+                InstanceBuilder::new("KeyframeSequence").with_name(format!("Clip_{c}")),
+            );
+            if c == 0 {
+                first_clip = kfs;
+            }
+            let kf0 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(0.0)));
+            let kf1 = doc.dom.insert(kfs, InstanceBuilder::new("Keyframe").with_property("Time", Variant::Float32(1.0)));
+            doc.dom.insert(
+                kf0,
+                InstanceBuilder::new("Pose")
+                    .with_name("Head")
+                    .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 0.0, 0.0)).to_cframe())),
+            );
+            doc.dom.insert(
+                kf1,
+                InstanceBuilder::new("Pose")
+                    .with_name("Head")
+                    .with_property("CFrame", Variant::CFrame(Xform::from_orientation_deg(Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.0, 40.0, 0.0)).to_cframe())),
+            );
+        }
+
+        let rigs = find_all_rigs(&doc);
+        assert_eq!(rigs.len(), 1);
+        assert_eq!(rigs[0].0, rig);
+
+        let clips = find_clips(&doc, Some(rig));
+        assert_eq!(clips.len(), 9);
+
+        let joints = rig_joints(&doc, rig);
+        assert_eq!(joints.len(), 68, "748 sibling MeshPart bones must deduplicate to 68 unique tracks");
+        for j in &joints {
+            assert!(j.is_bone);
+            assert_eq!(j.sibling_bones.len(), 10, "each deduplicated bone must track its 10 sibling MeshPart bones");
+        }
+
+        let kfs = read_keyframes(&doc, first_clip);
+        assert_eq!(kfs.len(), 2);
+        let head_joint = joints.iter().find(|j| j.part1_name == "mixamorig:Head").unwrap();
+        assert!(kfs[0].lookup_joint(head_joint).is_some(), "O(1) lookup_joint must match prefix-stripped Pose");
+
+        let eval = evaluate_clip(&kfs, 0.5);
+        let single = evaluate_single_joint(&kfs, 0.5, "mixamorig:Head", None);
+        assert!((single.pos.y - 1.0).abs() < 1e-3);
+        assert!((single.orientation_deg().y - 20.0).abs() < 0.5);
+
+        let posed = apply_pose_to_rig_with_joints(&mut doc, rig, Some(&joints), &eval, &HashSet::new(), None);
+        assert_eq!(posed, 748, "all 748 Bone instances across 11 MeshParts must be posed");
+        for &hr in &head_refs {
+            let Some(Variant::CFrame(cf)) = doc.prop(hr, "Transform") else {
+                panic!("missing Bone.Transform on sibling Head bone");
+            };
+            assert!((cf.position.y - 1.0).abs() < 1e-3, "every sibling MeshPart Head bone must stay synchronized");
+        }
+
+        // Verify dope sheet uses virtualized show_rows
+        let source = include_str!("anim_editor.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            prod.contains(".show_rows(ui, row_h, tree_rows.len()"),
+            "eclipse_dope_sheet_ui must use show_rows vertical virtualization"
+        );
     }
 }

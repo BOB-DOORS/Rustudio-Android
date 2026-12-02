@@ -490,19 +490,28 @@ impl Editor {
             | (u8::from(vis_prefs.show_hidden) << 1)
             | (u8::from(vis_prefs.show_core_gui) << 2)
             | (u8::from(vis_prefs.show_plugin_gui) << 3);
-        let key = (
-            self.game.doc.id,
-            self.game.doc.tree_revision,
-            expanded_key(&self.explorer),
-            vis_bits,
-            self.explorer.filter.clone(),
-        );
+        let exp_key = expanded_key(&self.explorer);
         let rows = match &self.explorer.rows_cache {
-            Some((k, rows)) if *k == key => rows.clone(),
+            Some((k, rows))
+                if k.0 == self.game.doc.id
+                    && k.1 == self.game.doc.tree_revision
+                    && k.2 == exp_key
+                    && k.3 == vis_bits
+                    && k.4 == self.explorer.filter =>
+            {
+                rows.clone()
+            }
             _ => {
                 let _p = rustudio_core::bench::scope("explorer_rebuild");
                 let (rows, forced) = flatten(&self.game.doc, &self.explorer);
                 let rows = std::rc::Rc::new(rows);
+                let key = (
+                    self.game.doc.id,
+                    self.game.doc.tree_revision,
+                    exp_key,
+                    vis_bits,
+                    self.explorer.filter.clone(),
+                );
                 self.explorer.forced_open = forced;
                 self.explorer.rows_cache = Some((key, rows.clone()));
                 rows
@@ -556,10 +565,12 @@ impl Editor {
                     row_w = needed;
                 }
             }
+            let sel_set: Option<HashSet<Ref>> = (self.game.doc.selection.len() > 8)
+                .then(|| self.game.doc.selection.iter().copied().collect());
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, i, row_w, &mut actions);
+                self.explorer_row(ui, r, depth, i, row_w, sel_set.as_ref(), &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + ROW_H))));
                 self.hud.explorer_rows += 1;
             }
@@ -583,12 +594,12 @@ impl Editor {
         self.explorer.offset = out.state.offset.y;
         self.explorer.view_h = out.inner_rect.height();
         let (vis_top, vis_bottom) = (out.inner_rect.min.y, out.inner_rect.max.y);
-        self.explorer.row_rects = drawn.clone();
         self.explorer.visible = drawn
-            .into_iter()
+            .iter()
             .filter(|(_, r)| r.min.y >= vis_top - 0.5 && r.max.y <= vis_bottom + 0.5)
-            .map(|(r, _)| r)
+            .map(|(r, _)| *r)
             .collect();
+        self.explorer.row_rects = drawn;
         for a in actions {
             self.apply_row_action(a, &rows);
         }
@@ -663,7 +674,7 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_idx: usize, row_w: f32, sel_set: Option<&HashSet<Ref>>, actions: &mut Vec<RowAction>) {
         let pal = crate::studio_ui::theme::current();
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
@@ -677,7 +688,10 @@ impl Editor {
         });
         let parent = inst.parent();
         let has_children = !inst.children().is_empty();
-        let selected = self.game.doc.selection.contains(&r);
+        let selected = match sel_set {
+            Some(set) => set.contains(&r),
+            None => self.game.doc.selection.contains(&r),
+        };
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, ROW_H), Sense::click_and_drag());
@@ -751,19 +765,26 @@ impl Editor {
         }
         let text_pos = Pos2::new(x0 + 34.0, rect.center().y);
         // The "+" just right of the name while the row is hovered (Studio's quick insert).
-        let label = if name.is_empty() { format!("({class})") } else { name.clone() };
-        let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), pal.text).size().x);
-        let vis_right = rect.max.x.min(ui.clip_rect().max.x);
-        let plus_x = (text_pos.x + name_w + 6.0 + 8.0)
-            .min(vis_right - 10.0)
-            .max(rect.min.x + 10.0);
-        let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+        // Only measure text width when the row is actually hot so we don't lay out every
+        // visible row's name twice per frame.
         let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
         let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
         let row_hot = show_plus
             && (ui.rect_contains_pointer(rect) || (touch_mode && selected))
             && !egui::DragAndDrop::has_any_payload(ui.ctx());
-        let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
+        let (plus_rect, plus) = if row_hot {
+            let label = if name.is_empty() { format!("({class})") } else { name.clone() };
+            let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), pal.text).size().x);
+            let vis_right = rect.max.x.min(ui.clip_rect().max.x);
+            let plus_x = (text_pos.x + name_w + 6.0 + 8.0)
+                .min(vis_right - 10.0)
+                .max(rect.min.x + 10.0);
+            let pr = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+            let resp = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
+            (pr, Some(resp))
+        } else {
+            (Rect::NOTHING, None)
+        };
         if let Some(p) = &plus {
             if p.hovered() {
                 painter.rect_filled(plus_rect.expand(1.0), 4.0, pal.pill_hover);

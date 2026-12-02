@@ -473,11 +473,31 @@ impl Editor {
             self.hover_outline_refs = (None, Vec::new());
             return;
         }
-        let key = (hover, self.game.doc.id, self.game.doc.journal_end());
+        let key = (hover, self.game.doc.id, self.game.doc.tree_revision);
         if self.hover_outline_refs.0 != Some(key) {
-            let refs = std::iter::once(hover)
-                .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
-                .collect();
+            let mut refs = Vec::new();
+            let mut stack = vec![hover];
+            while let Some(r) = stack.pop() {
+                let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+                    continue;
+                };
+                if matches!(
+                    inst.class.as_str(),
+                    "Bone"
+                        | "KeyframeSequence"
+                        | "CurveAnimation"
+                        | "Keyframe"
+                        | "Pose"
+                        | "NumberPose"
+                        | "KeyframeMarker"
+                ) {
+                    continue;
+                }
+                if self.game.scene.get(r).is_some() {
+                    refs.push(r);
+                }
+                stack.extend_from_slice(inst.children());
+            }
             self.hover_outline_refs = (Some(key), refs);
         }
     }
@@ -538,8 +558,27 @@ impl Editor {
             }
         }
         if self.game.doc.selection.len() == 1 {
-            if let Some(pivot) = crate::part_drag::editor_model_pivot(&self.game.doc, self.game.doc.selection[0]) {
+            let sel0 = self.game.doc.selection[0];
+            if self.game.doc.class_of(sel0).as_deref() == Some("Model") {
                 let (mn, mx) = self.selection_bounds()?;
+                let pivot = if let Some(Variant::Ref(pp)) = self.game.doc.prop(sel0, "PrimaryPart") {
+                    if let Some(Variant::CFrame(cf)) = self.game.doc.prop(pp, "CFrame") {
+                        let base = Xform::from_cframe(&cf);
+                        let offset = match self.game.doc.prop(pp, "PivotOffset") {
+                            Some(Variant::CFrame(ocf)) => Xform::from_cframe(&ocf),
+                            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                        };
+                        Xform { pos: base.apply(offset.pos), rot: base.rot * offset.rot }
+                    } else if let Some(Variant::OptionalCFrame(Some(cf))) = self.game.doc.prop(sel0, "WorldPivotData") {
+                        Xform::from_cframe(&cf)
+                    } else {
+                        Xform { pos: (mn + mx) * 0.5, rot: Mat3::IDENTITY }
+                    }
+                } else if let Some(Variant::OptionalCFrame(Some(cf))) = self.game.doc.prop(sel0, "WorldPivotData") {
+                    Xform::from_cframe(&cf)
+                } else {
+                    Xform { pos: (mn + mx) * 0.5, rot: Mat3::IDENTITY }
+                };
                 let half = (mx - pivot.pos).abs().max((mn - pivot.pos).abs());
                 return Some((pivot.pos, if self.game.local_space { pivot.rot } else { Mat3::IDENTITY }, half));
             }
@@ -2338,9 +2377,51 @@ impl Editor {
             // A skinned mesh: its deformed triangles (Studio's selection
             // box and Highlight trace the drawn shape). Only a mesh with a
             // parsed skinning base can have them (posed_triangles).
-            let posed = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| rustudio_render::skin::posed_triangles(&self.game.doc, *r, &a.id));
-            let (bounds, tris) = match posed {
-                Some(v) => (triangle_bounds(&v), std::sync::Arc::new(IndexedTris::unshared(&v))),
+            let posed_cached = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| {
+                #[derive(Clone, Copy, PartialEq, Eq)]
+                struct SkinnedOutlineKey {
+                    doc: u64,
+                    tree: u64,
+                    journal: u64,
+                    r: Ref,
+                    asset_ptr: usize,
+                    asset_len: usize,
+                }
+                thread_local! {
+                    static SKINNED_OUTLINE_CACHE: std::cell::RefCell<
+                        Vec<(SkinnedOutlineKey, Option<(Vec3, Vec3)>, std::sync::Arc<IndexedTris>)>
+                    > = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let skey = SkinnedOutlineKey {
+                    doc: self.game.doc.id,
+                    tree: self.game.doc.tree_revision,
+                    journal: self.game.doc.journal_end(),
+                    r: *r,
+                    asset_ptr: a.id.as_ptr() as usize,
+                    asset_len: a.id.len(),
+                };
+                if !self.game.is_playing() {
+                    if let Some(hit) = SKINNED_OUTLINE_CACHE.with(|c| {
+                        c.borrow().iter().find(|(k, _, _)| *k == skey).map(|(_, b, t)| (*b, t.clone()))
+                    }) {
+                        return Some(hit);
+                    }
+                }
+                let v = rustudio_render::skin::posed_triangles(&self.game.doc, *r, &a.id)?;
+                let entry = (triangle_bounds(&v), std::sync::Arc::new(IndexedTris::unshared(&v)));
+                if !self.game.is_playing() {
+                    SKINNED_OUTLINE_CACHE.with(|c| {
+                        let mut v = c.borrow_mut();
+                        if v.len() >= 32 {
+                            v.remove(0);
+                        }
+                        v.push((skey, entry.0, entry.1.clone()));
+                    });
+                }
+                Some(entry)
+            });
+            let (bounds, tris) = match posed_cached {
+                Some((b, t)) => (b, t),
                 None => {
                     let t = asset.as_deref().map(Vec::as_slice).unwrap_or_else(|| rustudio_render::render::outline_triangles(d.mesh));
                     let e = cache.bounds
@@ -2392,6 +2473,38 @@ impl Editor {
         }
     }
 
+    fn cached_rig_overlay_joints(&self, rig_r: Ref) -> std::rc::Rc<Vec<(Ref, Ref, Vec3)>> {
+        thread_local! {
+            static RIG_OVERLAY_CACHE: std::cell::RefCell<
+                Option<((u64, u64, Ref), std::rc::Rc<Vec<(Ref, Ref, Vec3)>>)>
+            > = const { std::cell::RefCell::new(None) };
+        }
+        let key = (self.game.doc.id, self.game.doc.tree_revision, rig_r);
+        RIG_OVERLAY_CACHE.with(|c| {
+            let mut borrow = c.borrow_mut();
+            if let Some((k, v)) = borrow.as_ref() {
+                if *k == key {
+                    return v.clone();
+                }
+            }
+            let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+            let list: Vec<(Ref, Ref, Vec3)> = rig
+                .joints
+                .iter()
+                .filter(|j| {
+                    self.game
+                        .doc
+                        .class_of(j.motor)
+                        .is_some_and(|cl| matches!(cl.as_str(), "Motor6D" | "AnimationConstraint"))
+                })
+                .map(|j| (j.part0, j.part1, j.c0.pos))
+                .collect();
+            let rc = std::rc::Rc::new(list);
+            *borrow = Some((key, rc.clone()));
+            rc
+        })
+    }
+
     /// Picks the nearest active rig joint pivot marker within screen-space hit radius (returns `joint.part1`).
     fn pick_rig_joint_pivot(&self, rect: Rect, p: Pos2) -> Option<Ref> {
         if !self.ui.anim.anim_open {
@@ -2401,26 +2514,21 @@ impl Editor {
         if !self.game.doc.exists(rig_r) {
             return None;
         }
-        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let joints = self.cached_rig_overlay_joints(rig_r);
+        if joints.is_empty() {
+            return None;
+        }
         let hit_r = if cfg!(target_os = "android") { 18.0 } else { 11.0 };
         let mut best: Option<(f32, Ref)> = None;
-        for j in &rig.joints {
-            if !self
-                .game
-                .doc
-                .class_of(j.motor)
-                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
-            {
-                continue;
-            }
-            let Some(p0) = self.game.scene.get(j.part0) else {
+        for &(part0, part1, c0_pos) in joints.iter() {
+            let Some(p0) = self.game.scene.get(part0) else {
                 continue;
             };
-            let pivot = p0.xf.apply(j.c0.pos);
+            let pivot = p0.xf.apply(c0_pos);
             if let Some(sp) = self.game.cam.project(rect, pivot) {
                 let d = (sp - p).length();
                 if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, j.part1));
+                    best = Some((d, part1));
                 }
             }
         }
@@ -2435,7 +2543,10 @@ impl Editor {
         if !self.game.doc.exists(rig_r) {
             return;
         }
-        let rig = rustudio_engine::rig::Rig::read(&self.game.doc, rig_r);
+        let joints = self.cached_rig_overlay_joints(rig_r);
+        if joints.is_empty() {
+            return;
+        }
         let sel_joint_name = self.ui.anim.selected_joint_name();
         let stick_col = Color32::from_rgba_unmultiplied(110, 210, 255, 130);
         let stick_sel_col = Color32::from_rgba_unmultiplied(255, 212, 82, 210);
@@ -2444,28 +2555,20 @@ impl Editor {
         let pivot_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(12, 20, 30, 220));
         let pivot_sel_stroke = Stroke::new(1.5, Color32::BLACK);
 
-        for j in &rig.joints {
-            if !self
-                .game
-                .doc
-                .class_of(j.motor)
-                .is_some_and(|c| matches!(c.as_str(), "Motor6D" | "AnimationConstraint"))
-            {
-                continue;
-            }
-            let Some(p0) = self.game.scene.get(j.part0) else {
+        for &(part0, part1, c0_pos) in joints.iter() {
+            let Some(p0) = self.game.scene.get(part0) else {
                 continue;
             };
-            let Some(p1) = self.game.scene.get(j.part1) else {
+            let Some(p1) = self.game.scene.get(part1) else {
                 continue;
             };
-            let pivot_w = p0.xf.apply(j.c0.pos);
-            let is_sel = self.game.doc.selection.contains(&j.part1)
+            let pivot_w = p0.xf.apply(c0_pos);
+            let is_sel = self.game.doc.selection.contains(&part1)
                 || sel_joint_name.is_some_and(|n| {
                     self.game
                         .doc
                         .dom
-                        .get_by_ref(j.part1)
+                        .get_by_ref(part1)
                         .is_some_and(|i| i.name == n)
                 });
             let Some(piv_s) = self.game.cam.project(rect, pivot_w) else {

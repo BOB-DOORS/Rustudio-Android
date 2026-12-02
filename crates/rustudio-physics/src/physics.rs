@@ -438,7 +438,8 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
 /// with the hull; `pending` asks for a rebuild once it is ready.
 fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
-    let id = sig.mesh.as_deref()?;
+    let mesh_arc = sig.mesh.as_ref()?;
+    let id = mesh_arc.as_ref();
     if sig.fidelity == col::FIDELITY_BOX {
         return None;
     }
@@ -446,13 +447,13 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // of one asset share their collider shape (SharedShape is an Arc).
     // Building each one (convex hulls / a trimesh BVH) was ~2.7 s when the live place's
     // Giant map (48k parts) was cloned in.
-    type Key = (String, u32, [u32; 3], bool);
+    type Key = (std::sync::Arc<str>, u32, [u32; 3], bool);
     // An interim shape (decomposition still running) is reused until the
     // decomposition is ready.
     thread_local! {
         static SHAPES: std::cell::RefCell<HashMap<Key, (rp::SharedShape, bool)>> = Default::default();
     }
-    let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
+    let key: Key = (std::sync::Arc::clone(mesh_arc), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
     if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
         if !pending || matches!(col::hulls(id, sig.fidelity), Lookup::Pending) {
             return Some((s, pending));
@@ -2356,6 +2357,10 @@ impl Physics {
                 self.queued.insert(r);
             }
         }
+        if marks.is_empty() && self.queued.is_empty() {
+            self.sync_fluid_forces(doc);
+            return;
+        }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
         let mut moved: Vec<Ref> = Vec::new();
         let cframe = ustr("CFrame");
@@ -2478,18 +2483,26 @@ impl Physics {
             self.parts.contains_key(r)
                 || doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
         });
-        if !seeds.is_empty() {
-            let _p = rustudio_core::bench::scope("ps_build");
-            rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
-            self.build(doc, ws, seeds.clone());
-        }
-        for r in moved {
-            self.server_moved.insert(r);
-            if seeds.contains(&r) {
-                continue;
+        if moved.is_empty() {
+            if !seeds.is_empty() {
+                let _p = rustudio_core::bench::scope("ps_build");
+                rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
+                self.build(doc, ws, seeds);
             }
-            let Some(xf) = xform_of(doc, r) else { continue };
-            self.teleport(r, &xf);
+        } else {
+            if !seeds.is_empty() {
+                let _p = rustudio_core::bench::scope("ps_build");
+                rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
+                self.build(doc, ws, seeds.clone());
+            }
+            for r in moved {
+                self.server_moved.insert(r);
+                if seeds.contains(&r) {
+                    continue;
+                }
+                let Some(xf) = xform_of(doc, r) else { continue };
+                self.teleport(r, &xf);
+            }
         }
         self.sync_fluid_forces(doc);
     }

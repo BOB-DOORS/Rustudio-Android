@@ -6294,9 +6294,9 @@ impl Renderer {
         let pass = self.highlight[sample_slot(t.samples)].get_or_insert_with(|| {
             crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
         });
-        let mut work = Vec::new();
+        let mut work = Vec::with_capacity(list.len().min(crate::highlight::MAX));
         for h in list.iter().take(crate::highlight::MAX) {
-            let mut meshes = Vec::new();
+            let mut meshes = Vec::with_capacity(h.items.len());
             for r in &h.items {
                 let Some(item) = self.items.get(r) else { continue };
                 for d in &item.draws {
@@ -6927,9 +6927,13 @@ impl Renderer {
         } else {
             false
         };
+        let skin_active = self.skin.has_due();
+        if skin_active {
+            self.dyn_caster_gen = self.dyn_caster_gen.wrapping_add(1);
+        }
         let sun_due = if let (true, Some(sun)) = (shadows_on, self.sun.as_mut()) {
             sun.upload(queue, &frame.sun_cascades);
-            sun.plan(&frame.sun_cascades, scene_gen, self.dyn_caster_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || grass_cam_moved)
+            sun.plan(&frame.sun_cascades, scene_gen, self.dyn_caster_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || grass_cam_moved || skin_active)
         } else {
             if let Some(sun) = self.sun.as_mut() {
                 sun.forget();

@@ -93,6 +93,9 @@ pub fn forget_base(id: &str) {
     if let Ok(mut b) = BASES.lock() {
         b.remove(id);
     }
+    if let Ok(mut t) = POSED_TRIS.lock() {
+        t.clear();
+    }
     rustudio_core::assets::bump_mesh_generation();
     rig_changed();
 }
@@ -129,6 +132,12 @@ pub fn cached_base(id: &str) -> Option<Arc<Base>> {
     BASES.lock().ok()?.get(id).cloned().flatten()
 }
 
+/// Cached posed triangles per `(part, base_ptr)` keyed by `(doc_id, revision)`
+/// so repeated outline/picking queries on unchanged poses skip CPU skinning.
+static POSED_TRIS: std::sync::LazyLock<
+    Mutex<rustc_hash::FxHashMap<(Ref, usize), (u64, u64, Option<Vec<[Vec3; 3]>>)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(Default::default()));
+
 /// A skinned part's triangles as drawn this frame (unit box, like
 /// assets::mesh_triangles), or None at rest / not skinned.
 pub fn posed_triangles(doc: &Document, part: Ref, id: &str) -> Option<Vec<[Vec3; 3]>> {
@@ -136,9 +145,24 @@ pub fn posed_triangles(doc: &Document, part: Ref, id: &str) -> Option<Vec<[Vec3;
     if !lookup(doc, part, &base).any {
         return None;
     }
-    let (mats, scale, origin) = pose(doc, part, &base)?;
-    let (p, _) = deform(&base, &mats, scale, origin);
-    Some(p.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
+    let cache_key = (part, Arc::as_ptr(&base) as usize);
+    if let Ok(cache) = POSED_TRIS.lock() {
+        if let Some((doc_id, rev, tris)) = cache.get(&cache_key) {
+            if *doc_id == doc.id && *rev == doc.revision {
+                return tris.clone();
+            }
+        }
+    }
+    let result = pose(doc, part, &base).map(|(mats, scale, origin)| {
+        deform_positions(&base, &mats, scale, origin)
+    });
+    if let Ok(mut cache) = POSED_TRIS.lock() {
+        if cache.len() > 256 && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, (doc.id, doc.revision, result.clone()));
+    }
+    result
 }
 
 /// Groups corners by mesh vertex: (first corner of each vertex, corner →
@@ -601,8 +625,10 @@ pub fn forget_part(part: Ref) {
         m.retain(|(p, _), _| *p != part);
     }
     if let Ok(mut m) = LAST.lock() {
-        m.remove(&(part, 0));
-        m.remove(&(part, R15_CLOTHING_TAG));
+        m.retain(|(p, _), _| *p != part);
+    }
+    if let Ok(mut m) = POSED_TRIS.lock() {
+        m.retain(|(p, _), _| *p != part);
     }
 }
 
@@ -628,6 +654,9 @@ pub fn clear_caches() {
         g.clear();
     }
     if let Ok(mut g) = LAST.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = POSED_TRIS.lock() {
         g.clear();
     }
     if let Ok(mut g) = WORLD.lock() {
@@ -669,6 +698,26 @@ pub fn bones_of(doc: &Document, part: Ref) -> Vec<Ref> {
         .into_iter()
         .flat_map(|h| doc.dom.descendants_of(h).filter(|i| i.class == "Bone").map(|i| i.referent()).collect::<Vec<_>>())
         .collect()
+}
+
+fn cf_key() -> rbx_dom_weak::Ustr {
+    static K: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::ustr("CFrame"));
+    *K
+}
+
+fn transform_key() -> rbx_dom_weak::Ustr {
+    static K: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::ustr("Transform"));
+    *K
+}
+
+#[inline]
+fn inst_cf(inst: &rbx_dom_weak::Instance, key: rbx_dom_weak::Ustr) -> Xform {
+    match inst.properties.get(&key) {
+        Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+    }
 }
 
 fn cf(doc: &Document, r: Ref, k: &str) -> Xform {
@@ -716,9 +765,11 @@ impl Frames<'_> {
         let doc = self.doc;
         let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let Some(i) = doc.dom.get_by_ref(r) else { return id };
-        let mut local = cf(doc, r, "CFrame");
+        let cfk = cf_key();
+        let mut local = inst_cf(i, cfk);
         if i.class == "Bone" {
-            local = mul(&local, &cf(doc, r, "Transform"));
+            let tr = inst_cf(i, transform_key());
+            local = mul(&local, &tr);
         }
         // The nearest Attachment / BasePart above (Models and folders skipped).
         let mut up = i.parent();
@@ -728,7 +779,7 @@ impl Frames<'_> {
                 break self.world(up);
             }
             if rustudio_core::doc::is_a(&p.class, "BasePart") {
-                break if p.class == "Terrain" { id } else { cf(doc, up, "CFrame") };
+                break if p.class == "Terrain" { id } else { inst_cf(p, cfk) };
             }
             up = p.parent();
         };
@@ -750,61 +801,82 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
     }
     let mut frames = Frames { doc, memo: &mut world.memo };
     let n = base.skin.bones.len();
-    let bind: Vec<Xform> = base
-        .skin
-        .bones
-        .iter()
-        .map(|b| Xform { pos: (b.pos - base.center) * scale, rot: b.rot })
-        .collect();
-    let bind_inv: Vec<Xform> = bind.iter().map(inv).collect();
-    let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
-    let part_inv = inv(&cf(doc, part, "CFrame"));
+    let facs = base.facs.is_some().then(|| facs_offsets(doc, part, base, scale));
+    let cfk = cf_key();
+    let part_cf = doc.dom.get_by_ref(part).map_or(
+        Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+        |inst| inst_cf(inst, cfk),
+    );
+    let part_inv = inv(&part_cf);
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-    let mut mats: Vec<Option<Xform>> = vec![None; n];
+    let mut mats: Vec<Xform> = vec![ident; n];
+    // Inline resolved bitset (stack-only for rigs up to 256 bones, avoiding heap alloc).
+    let mut done_bits = [0u64; 4];
+    let mut done_extra: Vec<bool> = if n > 256 { vec![false; n - 256] } else { Vec::new() };
+    let is_done = |i: usize, bits: &[u64; 4], extra: &[bool]| -> bool {
+        if i < 256 { (bits[i >> 6] & (1u64 << (i & 63))) != 0 } else { extra[i - 256] }
+    };
+    let set_done = |i: usize, bits: &mut [u64; 4], extra: &mut [bool]| {
+        if i < 256 { bits[i >> 6] |= 1u64 << (i & 63); } else { extra[i - 256] = true; }
+    };
+    let mut remaining = n;
     // Parents come before children in Roblox meshes; resolve in passes.
     for _ in 0..n.max(1) {
+        if remaining == 0 {
+            break;
+        }
         let mut progress = false;
         for i in 0..n {
-            if mats[i].is_some() {
+            if is_done(i, &done_bits, &done_extra) {
                 continue;
             }
             let sb = &base.skin.bones[i];
             match look.bones[i] {
                 Some(Target::Bone(b)) => {
+                    let rt = sb.rot.transpose();
+                    let bp = (sb.pos - base.center) * scale;
+                    let bind_inv_i = Xform { pos: -(rt * bp), rot: rt };
                     let now = mul(&part_inv, &frames.world(b));
-                    mats[i] = Some(mul(&now, &bind_inv[i]));
+                    mats[i] = mul(&now, &bind_inv_i);
+                    set_done(i, &mut done_bits, &mut done_extra);
+                    remaining -= 1;
                     progress = true;
                 }
                 Some(Target::Part(p)) => {
                     let m = if p == part {
                         ident
                     } else if let Some(pr) = look.part_rest[i] {
-                        mul(&part_inv, &mul(&cf(doc, p, "CFrame"), &pr))
+                        let p_cf = doc.dom.get_by_ref(p).map_or(ident, |inst| inst_cf(inst, cfk));
+                        mul(&part_inv, &mul(&p_cf, &pr))
                     } else {
                         ident
                     };
-                    mats[i] = Some(m);
+                    mats[i] = m;
+                    set_done(i, &mut done_bits, &mut done_extra);
+                    remaining -= 1;
                     progress = true;
                 }
                 None => {
                     // No Bone or BasePart: follows its parent rigidly, times
                     // any FaceControls FACS offset for this bone.
-                    let local = facs.get(&sb.name).copied();
-                    let apply_facs = |base_m: Xform| match local {
-                        Some(l) => mul(&base_m, &mul(&bind[i], &mul(&l, &bind_inv[i]))),
-                        None => base_m,
+                    let parent_m = match sb.parent {
+                        None => Some(ident),
+                        Some(p) if is_done(p, &done_bits, &done_extra) => Some(mats[p]),
+                        Some(_) => None,
                     };
-                    match sb.parent {
-                        None => {
-                            mats[i] = Some(apply_facs(ident));
-                            progress = true;
-                        }
-                        Some(p) => {
-                            if let Some(pm) = mats[p] {
-                                mats[i] = Some(apply_facs(pm));
-                                progress = true;
+                    if let Some(base_m) = parent_m {
+                        let local = facs.as_ref().and_then(|f| f.get(&sb.name).copied());
+                        mats[i] = match local {
+                            Some(l) => {
+                                let bind_i = Xform { pos: (sb.pos - base.center) * scale, rot: sb.rot };
+                                let bind_inv_i = inv(&bind_i);
+                                mul(&base_m, &mul(&bind_i, &mul(&l, &bind_inv_i)))
                             }
-                        }
+                            None => base_m,
+                        };
+                        set_done(i, &mut done_bits, &mut done_extra);
+                        remaining -= 1;
+                        progress = true;
                     }
                 }
             }
@@ -813,7 +885,6 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
             break;
         }
     }
-    let mats: Vec<Xform> = mats.into_iter().map(|m| m.unwrap_or(ident)).collect();
     let rest = mats
         .iter()
         .all(|m| m.pos.length_squared() < 1e-10 && m.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
@@ -872,6 +943,49 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
     (pos, nrm)
 }
 
+/// Position-only CPU skinning for selection outlines and picking triangles:
+/// avoids normal transforms, normalization, and intermediate normal allocations.
+fn deform_positions(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> Vec<[Vec3; 3]> {
+    let to_part = base.extent * scale;
+    let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
+    let one = |i: usize| -> Vec3 {
+        let pp = base.positions[i] * to_part;
+        let ids = base.skin.corner_bones[i];
+        let ws = base.skin.corner_weights[i];
+        let mut q = Vec3::ZERO;
+        let mut total = 0.0;
+        for k in 0..4 {
+            let w = ws[k];
+            if w <= 0.0 {
+                continue;
+            }
+            if let Some(x) = mats.get(ids[k] as usize) {
+                q += (x.pos + x.rot * pp) * w;
+                total += w;
+            }
+        }
+        let short = 1.0 - total;
+        if short.abs() > 1e-4 {
+            q += origin * short;
+        }
+        q * from_part
+    };
+    let verts: Vec<Vec3> = base.firsts.iter().map(|&c| one(c as usize)).collect();
+    let corner_pos = |c: usize| -> Vec3 {
+        match base.corner_unique.get(c).and_then(|&u| verts.get(u as usize)) {
+            Some(&p) => p,
+            None => one(c),
+        }
+    };
+    let tri_count = base.positions.len() / 3;
+    let mut tris = Vec::with_capacity(tri_count);
+    for t in 0..tri_count {
+        let c = t * 3;
+        tris.push([corner_pos(c), corner_pos(c + 1), corner_pos(c + 2)]);
+    }
+    tris
+}
+
 /// The world origin in a part's space (studs).
 pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
     inv(&cf(doc, part, "CFrame")).pos
@@ -906,10 +1020,16 @@ pub fn same_pose(part: Ref, tag: u32, base: &Base, palette: &[Xform], scale: Vec
     let Ok(mut m) = LAST.lock() else { return false };
     let key = base as *const Base as usize;
     let eq = |a: &Xform, b: &Xform| a.pos == b.pos && a.rot == b.rot;
-    if let Some((k, p, s, o)) = m.get(&(part, tag)) {
+    if let Some((k, p, s, o)) = m.get_mut(&(part, tag)) {
         if *k == key && *s == scale && *o == origin && p.len() == palette.len() && p.iter().zip(palette).all(|(a, b)| eq(a, b)) {
             return true;
         }
+        *k = key;
+        p.clear();
+        p.extend_from_slice(palette);
+        *s = scale;
+        *o = origin;
+        return false;
     }
     m.insert((part, tag), (key, palette.to_vec(), scale, origin));
     false
@@ -1303,6 +1423,78 @@ mod tests {
             l_world.abs_diff_eq(u_world, 1e-5),
             "seam gap! lower={l_world:?} upper={u_world:?}"
         );
+    }
+
+    #[test]
+    fn deform_positions_matches_full_deform_and_posed_triangles_tracks_revision() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::mesh::{encode_mesh_v4_skinned, SkinBoneInput, SkinWeightInput};
+
+        let bones = vec![
+            SkinBoneInput { name: "Root".into(), parent: None, rot: Mat3::IDENTITY, pos: Vec3::ZERO },
+            SkinBoneInput { name: "Tip".into(), parent: Some(0), rot: Mat3::IDENTITY, pos: Vec3::new(0.0, 1.0, 0.0) },
+        ];
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.5),
+        ];
+        let normals = vec![Vec3::Z; 3];
+        let uvs = vec![Vec2::ZERO; 3];
+        let weights = vec![
+            SkinWeightInput { bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinWeightInput { bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+            SkinWeightInput { bones: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] },
+        ];
+        let bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let mesh_id = "rbxtemp://test/posed_triangles_cache_check.mesh";
+        let b = crate::skin::base(mesh_id, &bytes).expect("parse skinned mesh");
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("RigPart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(b.extent.x, b.extent.y, b.extent.z))
+                .with_property("InitialSize", rbx_dom_weak::types::Vector3::new(b.extent.x, b.extent.y, b.extent.z)),
+        );
+        let root_bone = doc.dom.insert(
+            part,
+            InstanceBuilder::new("Bone")
+                .with_name("Root")
+                .with_property("CFrame", Xform { pos: -b.center, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let tip_bone = doc.dom.insert(
+            root_bone,
+            InstanceBuilder::new("Bone")
+                .with_name("Tip")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        rig_changed();
+
+        let (mats, scale, origin) = pose(&doc, part, &b).expect("deformed pose");
+        let (full_pos, _) = deform(&b, &mats, scale, origin);
+        let fast_tris = deform_positions(&b, &mats, scale, origin);
+        assert_eq!(fast_tris.len(), 1);
+        for k in 0..3 {
+            assert!(fast_tris[0][k].abs_diff_eq(full_pos[k], 1e-6));
+        }
+
+        let t1 = posed_triangles(&doc, part, mesh_id).expect("first posed_triangles");
+        let t2 = posed_triangles(&doc, part, mesh_id).expect("cached posed_triangles");
+        assert_eq!(t1, t2);
+        assert_eq!(t1, fast_tris);
+
+        // Mutate Bone.Transform and bump revision: cache must invalidate and return updated triangles.
+        doc.dom.get_by_ref_mut(tip_bone).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Transform"),
+            Variant::CFrame(Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        doc.mark_prop(tip_bone, rbx_dom_weak::ustr("Transform"));
+        let t3 = posed_triangles(&doc, part, mesh_id).expect("updated posed_triangles");
+        assert!(!t3[0][2].abs_diff_eq(t1[0][2], 1e-3), "cache did not invalidate on Bone.Transform change");
     }
 }
 

@@ -290,37 +290,51 @@ impl Bootstrapper {
                                 );
                             }
                             Phase::DownloadingAssets => {
+                                let byte_f = (asset_prog.bytes_total > 0).then(|| {
+                                    (asset_prog.bytes_done as f32 / asset_prog.bytes_total as f32)
+                                        .clamp(0.0, 1.0)
+                                });
                                 let frac = if asset_prog.packages_total > 0 {
-                                    let pkg_f = asset_prog.packages_done as f32 / asset_prog.packages_total as f32;
-                                    let byte_f = if asset_prog.bytes_total > 0 {
-                                        (asset_prog.bytes_done as f32 / asset_prog.bytes_total as f32).clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    Some((pkg_f.max(byte_f * 0.95)).clamp(0.03, 0.99))
+                                    let pkg_f = asset_prog.packages_done as f32
+                                        / asset_prog.packages_total as f32;
+                                    Some((pkg_f.max(byte_f.unwrap_or(0.0) * 0.95)).clamp(0.03, 0.99))
                                 } else {
-                                    None
+                                    byte_f.map(|f| f.clamp(0.03, 0.99))
                                 };
                                 draw_progress_bar(ui, frac, self.started_at.elapsed().as_secs_f32());
                                 ui.add_space(10.0);
-                                let stage = if asset_prog.stage.is_empty() {
+                                let raw_stage = if asset_prog.stage.is_empty() {
                                     "Downloading Roblox Studio assets…"
                                 } else {
                                     asset_prog.stage.as_str()
                                 };
-                                ui.label(RichText::new(truncate_str(stage, 54)).size(13.0).color(TEXT_PRIMARY));
+                                let stage = raw_stage
+                                    .strip_prefix("Studio content: ")
+                                    .unwrap_or(raw_stage);
+                                ui.label(
+                                    RichText::new(truncate_str(stage, 64))
+                                        .size(13.0)
+                                        .color(TEXT_PRIMARY),
+                                );
                                 let detail = if asset_prog.packages_total > 0 && asset_prog.bytes_done > 0 {
-                                    format!(
-                                        "Package {}/{}  ·  {:.1} MB downloaded (saved for offline use)",
-                                        asset_prog.packages_done.min(asset_prog.packages_total),
-                                        asset_prog.packages_total,
-                                        asset_prog.bytes_done as f64 / 1_048_576.0
-                                    )
+                                    if asset_prog.bytes_total >= asset_prog.bytes_done && asset_prog.bytes_total > 0 {
+                                        format!(
+                                            "Package {}/{}  ·  {:.1} / {:.1} MB downloaded",
+                                            asset_prog.packages_done.min(asset_prog.packages_total),
+                                            asset_prog.packages_total,
+                                            asset_prog.bytes_done as f64 / 1_048_576.0,
+                                            asset_prog.bytes_total as f64 / 1_048_576.0,
+                                        )
+                                    } else {
+                                        format!(
+                                            "Package {}/{}  ·  {:.1} MB downloaded (saved for offline use)",
+                                            asset_prog.packages_done.min(asset_prog.packages_total),
+                                            asset_prog.packages_total,
+                                            asset_prog.bytes_done as f64 / 1_048_576.0
+                                        )
+                                    }
                                 } else if asset_prog.bytes_done > 0 {
-                                    format!(
-                                        "{:.1} MB downloaded (saved for offline use)",
-                                        asset_prog.bytes_done as f64 / 1_048_576.0
-                                    )
+                                    format_bytes_progress(asset_prog.bytes_done, asset_prog.bytes_total)
                                 } else {
                                     "First-time setup — works offline once downloaded".to_string()
                                 };

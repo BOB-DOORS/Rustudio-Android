@@ -159,8 +159,8 @@ impl AssetManager {
 
         let visible = self.visible_entries();
 
-        // Top toolbar (mezzanine).
-        let toolbar_h = 34.0;
+        // Top toolbar (mezzanine) — wraps cleanly onto 2 compact rows when narrow.
+        let toolbar_h = if total_rect.width() < 360.0 { 62.0 } else { 34.0 };
         let toolbar_rect = Rect::from_min_size(total_rect.min, Vec2::new(total_rect.width(), toolbar_h));
         self.draw_toolbar(ui, toolbar_rect, dctx);
 
@@ -185,8 +185,10 @@ impl AssetManager {
 
         let p = pal();
         // Adaptive sidebar & details drawer layout with 155ms ease-out cubic expand/collapse.
-        let show_sidebar = self.persist.sidebar_open && body_rect.width() >= 420.0;
-        let target_sidebar_w = self.persist.sidebar_width.clamp(140.0, (body_rect.width() * 0.42).max(140.0));
+        // Dynamically narrow sidebar on medium widths and collapse automatically below 340px.
+        let show_sidebar = self.persist.sidebar_open && body_rect.width() >= 340.0;
+        let max_side_w = (body_rect.width() * 0.36).clamp(112.0, 260.0);
+        let target_sidebar_w = self.persist.sidebar_width.clamp(112.0, max_side_w);
         let sidebar_t = ui.ctx().animate_bool_with_time(ui.id().with("am_sidebar_anim"), show_sidebar, AM_ANIM_SECS);
         let sidebar_ease = ease_out_cubic(sidebar_t);
         let sidebar_w = if sidebar_ease > 0.01 { target_sidebar_w * sidebar_ease } else { 0.0 };
@@ -260,7 +262,14 @@ impl AssetManager {
         );
 
         let inner = rect.shrink2(Vec2::new(6.0, 4.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let two_row = rect.width() < 360.0;
+        let row1_rect = if two_row {
+            Rect::from_min_size(inner.min, Vec2::new(inner.width(), 24.0))
+        } else {
+            inner
+        };
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row1_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        child.set_clip_rect(row1_rect.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing.x = 4.0;
 
         // Sidebar toggle.
@@ -291,7 +300,7 @@ impl AssetManager {
             72.0
         };
         let right_w = 6.0 * 24.0 + action_w + 8.0 * 4.0 + SEARCH_MIN_W;
-        let room = child.available_width() - right_w - 6.0;
+        let room = if two_row { 0.0 } else { child.available_width() - right_w - 6.0 };
         if room >= 48.0 {
             let h = child.available_height();
             child.allocate_ui_with_layout(Vec2::new(room, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -476,20 +485,66 @@ impl AssetManager {
                 }
             }
 
-            // Search box (takes remaining width up to 240px).
-            let search_w = ui.available_width().clamp(SEARCH_MIN_W, 240.0);
-            let (sr, _) = ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::hover());
-            ui.painter().rect_filled(sr, 4.0, pal().input_bg);
-            ui.painter().rect_stroke(sr, 4.0, Stroke::new(1.0, pal().divider), StrokeKind::Inside);
+            // Search box (in single-row mode, takes remaining width clamped safely).
+            if !two_row {
+                let avail_s = ui.available_width().max(64.0);
+                let search_w = avail_s.clamp(64.0, 240.0).min(avail_s);
+                let (sr, _) = ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::hover());
+                ui.painter().rect_filled(sr, 4.0, pal().input_bg);
+                ui.painter().rect_stroke(sr, 4.0, Stroke::new(1.0, pal().divider), StrokeKind::Inside);
+                icon(
+                    ui.painter(),
+                    Rect::from_min_size(sr.min + Vec2::new(6.0, 5.0), Vec2::splat(14.0)),
+                    "search",
+                    pal().text_muted,
+                );
+                let clear_w = if self.query.is_empty() { 4.0 } else { 20.0 };
+                let edit_r = Rect::from_min_max(sr.min + Vec2::new(23.0, 2.0), Pos2::new((sr.max.x - clear_w).max(sr.min.x + 24.0), sr.max.y - 2.0));
+                ui.put(
+                    edit_r,
+                    egui::TextEdit::singleline(&mut self.query)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(RichText::new("Search or paste Asset ID...").color(pal().text_muted).size(12.0))
+                        .font(FontId::proportional(12.0)),
+                );
+                if !self.query.is_empty() {
+                    let cr = Rect::from_min_size(Pos2::new(sr.max.x - 19.0, sr.min.y + 4.0), Vec2::splat(16.0));
+                    let cresp = ui.interact(cr, ui.id().with("am_clear_q"), Sense::click());
+                    icon(ui.painter(), cr.shrink(2.0), "x", if cresp.hovered() { pal().text } else { pal().text_muted });
+                    if cresp.clicked() {
+                        self.query.clear();
+                    }
+                }
+            }
+        });
+
+        // Second toolbar row on narrow widths: full-width search box so nothing clips.
+        if two_row {
+            let row2_rect = Rect::from_min_size(
+                Pos2::new(inner.min.x, row1_rect.bottom() + 4.0),
+                Vec2::new(inner.width(), 24.0),
+            );
+            let mut row2 = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(row2_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row2.set_clip_rect(row2_rect.intersect(ui.clip_rect()));
+            let sr = row2_rect;
+            row2.painter().rect_filled(sr, 4.0, pal().input_bg);
+            row2.painter().rect_stroke(sr, 4.0, Stroke::new(1.0, pal().divider), StrokeKind::Inside);
             icon(
-                ui.painter(),
+                row2.painter(),
                 Rect::from_min_size(sr.min + Vec2::new(6.0, 5.0), Vec2::splat(14.0)),
                 "search",
                 pal().text_muted,
             );
             let clear_w = if self.query.is_empty() { 4.0 } else { 20.0 };
-            let edit_r = Rect::from_min_max(sr.min + Vec2::new(23.0, 2.0), Pos2::new(sr.max.x - clear_w, sr.max.y - 2.0));
-            ui.put(
+            let edit_r = Rect::from_min_max(
+                sr.min + Vec2::new(23.0, 2.0),
+                Pos2::new((sr.max.x - clear_w).max(sr.min.x + 24.0), sr.max.y - 2.0),
+            );
+            row2.put(
                 edit_r,
                 egui::TextEdit::singleline(&mut self.query)
                     .frame(egui::Frame::NONE)
@@ -498,13 +553,13 @@ impl AssetManager {
             );
             if !self.query.is_empty() {
                 let cr = Rect::from_min_size(Pos2::new(sr.max.x - 19.0, sr.min.y + 4.0), Vec2::splat(16.0));
-                let cresp = ui.interact(cr, ui.id().with("am_clear_q"), Sense::click());
-                icon(ui.painter(), cr.shrink(2.0), "x", if cresp.hovered() { pal().text } else { pal().text_muted });
+                let cresp = row2.interact(cr, row2.id().with("am_clear_q_narrow"), Sense::click());
+                icon(row2.painter(), cr.shrink(2.0), "x", if cresp.hovered() { pal().text } else { pal().text_muted });
                 if cresp.clicked() {
                     self.query.clear();
                 }
             }
-        });
+        }
     }
 
     fn draw_breadcrumbs(&mut self, ui: &mut egui::Ui, dctx: &DrawCtx<'_>) {
@@ -986,17 +1041,19 @@ impl AssetManager {
     fn draw_grid(&mut self, ui: &mut egui::Ui, subfolders: &[Folder], visible: &[AssetEntry]) {
         let pad = 8.0;
         let gap = 8.0;
-        let tile_w = self.persist.tile_size.clamp(72.0, 180.0);
-        let tile_h = tile_w + 42.0;
+        let pref_tile_w = self.persist.tile_size.clamp(72.0, 180.0);
 
         // Only the rows on screen are drawn (a group with 8290 experiences
         // assets drew every tile each frame: 18 fps).
         egui::ScrollArea::vertical().id_salt("am_grid_scroll").show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(pad);
-            let avail_w = (ui.available_width() - pad * 2.0).max(tile_w);
-            let cols = (((avail_w + gap) / (tile_w + gap)).floor() as usize).max(1);
-            let actual_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).min(tile_w + 24.0);
+            let avail_w = (ui.available_width() - pad * 2.0).max(64.0);
+            let eff_tile_w = pref_tile_w.min(avail_w);
+            let cols = (((avail_w + gap) / (eff_tile_w + gap)).floor() as usize).max(1);
+            let actual_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                .clamp(60.0, (eff_tile_w + 24.0).min(avail_w));
+            let tile_h = actual_w.min(pref_tile_w) + 42.0;
 
             let total = subfolders.len() + visible.len();
             let rows = total.div_ceil(cols);

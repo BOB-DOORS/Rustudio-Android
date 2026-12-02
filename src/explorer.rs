@@ -354,17 +354,20 @@ impl Editor {
             }
         }
         ui.horizontal(|ui| {
+            let row_avail_w = ui.available_width().max(96.0);
+            let compact_hdr = row_avail_w < 190.0;
+            ui.spacing_mut().item_spacing.x = if compact_hdr { 3.0 } else { 4.0 };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let active = self.explorer.multi_select;
                 let text_col = if active { pal.text_on_accent } else { pal.text };
                 let label_galley = ui.painter().layout_no_wrap(
                     "Multi".to_string(),
-                    egui::FontId::proportional(12.0),
+                    egui::FontId::proportional(if compact_hdr { 11.0 } else { 12.0 }),
                     text_col,
                 );
-                let box_sz = 11.0;
-                let pad_x = 6.0;
-                let gap = 4.0;
+                let box_sz = if compact_hdr { 10.0 } else { 11.0 };
+                let pad_x = if compact_hdr { 4.0 } else { 6.0 };
+                let gap = if compact_hdr { 3.0 } else { 4.0 };
                 let btn_w = pad_x + box_sz + gap + label_galley.size().x + pad_x;
                 let btn_h = ui.spacing().interact_size.y.max(20.0);
                 let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
@@ -400,10 +403,11 @@ impl Editor {
                     self.explorer.multi_select = !self.explorer.multi_select;
                 }
 
+                let search_w = (ui.available_width() - 2.0).max(40.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.explorer.filter)
                         .hint_text("Search")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(search_w),
                 );
                 self.ui_rects.insert("explorer.search", r.rect);
                 // An "x" inside the box's right end clears the search.
@@ -749,7 +753,10 @@ impl Editor {
         // The "+" just right of the name while the row is hovered (Studio's quick insert).
         let label = if name.is_empty() { format!("({class})") } else { name.clone() };
         let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), pal.text).size().x);
-        let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - 10.0);
+        let vis_right = rect.max.x.min(ui.clip_rect().max.x);
+        let plus_x = (text_pos.x + name_w + 6.0 + 8.0)
+            .min(vis_right - 10.0)
+            .max(rect.min.x + 10.0);
         let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
         let show_plus = crate::studio_settings::flag("Studio", "Show plus button on hover in Explorer", true);
         let touch_mode = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
@@ -793,7 +800,22 @@ impl Editor {
         } else {
             let color = if selected { pal.selection_text } else { pal.text };
             let (label, col) = if name.is_empty() { (format!("({class})"), pal.text_dim) } else { (name.clone(), color) };
-            painter.text(text_pos, egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), col);
+            let text_max_x = if plus.is_some() {
+                (plus_rect.min.x - 4.0).max(text_pos.x)
+            } else {
+                (rect.max.x - 4.0).max(text_pos.x)
+            };
+            let text_clip = Rect::from_min_max(
+                Pos2::new(text_pos.x, rect.min.y),
+                Pos2::new(text_max_x, rect.max.y),
+            );
+            painter.with_clip_rect(text_clip).text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                col,
+            );
         }
 
         // Interaction.

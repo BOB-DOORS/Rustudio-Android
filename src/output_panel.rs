@@ -531,78 +531,137 @@ impl Editor {
             .fill(pal.bar)
             .stroke(egui::Stroke::new(1.0, pal.border))
             .corner_radius(5.0)
-            .inner_margin(egui::Margin::symmetric(6, 3))
+            .inner_margin(egui::Margin::symmetric(5, 3))
             .show(ui, |ui| {
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("out_messages")
-                .width(96.0)
-                .selected_text(match st.messages {
-                    MessageFilter::All => "All Messages",
-                    MessageFilter::Output => "Output",
-                    MessageFilter::Info => "Info",
-                    MessageFilter::Warnings => "Warnings",
-                    MessageFilter::Errors => "Errors",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [
-                        (MessageFilter::All, "All Messages"),
-                        (MessageFilter::Output, "Output"),
-                        (MessageFilter::Info, "Info"),
-                        (MessageFilter::Warnings, "Warnings"),
-                        (MessageFilter::Errors, "Errors"),
-                    ] {
-                        ui.selectable_value(&mut st.messages, v, n);
-                    }
-                });
-            egui::ComboBox::from_id_salt("out_contexts")
-                .width(96.0)
-                .selected_text(match st.contexts {
-                    ContextFilter::All => "All Contexts",
-                    ContextFilter::Server => "Server",
-                    ContextFilter::Client => "Client",
-                })
-                .show_ui(ui, |ui| {
-                    for (v, n) in [(ContextFilter::All, "All Contexts"), (ContextFilter::Server, "Server"), (ContextFilter::Client, "Client")] {
-                        ui.selectable_value(&mut st.contexts, v, n);
-                    }
-                });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let more = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Output Settings");
-                rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", pal.text);
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    if ui.checkbox(&mut st.show_timestamp, "Show Timestamp").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.show_context, "Show Context").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.show_source, "Show Source").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    if ui.checkbox(&mut st.collapse_duplicates, "Collapse Duplicates").changed() {
-                        st.log_generation = st.log_generation.wrapping_add(1);
-                    }
-                    // Studio Settings > Output > Clear Output On Start (the same setting).
-                    let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
-                    if ui.checkbox(&mut clear, "Clear On Play").changed() {
-                        crate::studio_settings::set("Studio", "Clear Output On Start", crate::studio_settings::Val::Bool(clear));
-                    }
-                    if let Some(path) = rustudio_core::diagnostics::path() {
-                        if ui.button("Copy Diagnostic Log Path").clicked() {
-                            ui.ctx().copy_text(path.display().to_string());
+                let avail_w = ui.available_width();
+                let narrow = avail_w < 360.0;
+                let combo_w = if narrow {
+                    ((avail_w - 8.0) * 0.5).clamp(68.0, 96.0)
+                } else if avail_w < 440.0 {
+                    82.0
+                } else {
+                    96.0
+                };
+
+                let show_combos = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    egui::ComboBox::from_id_salt("out_messages")
+                        .width(combo_w)
+                        .selected_text(match st.messages {
+                            MessageFilter::All => "All Messages",
+                            MessageFilter::Output => "Output",
+                            MessageFilter::Info => "Info",
+                            MessageFilter::Warnings => "Warnings",
+                            MessageFilter::Errors => "Errors",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (MessageFilter::All, "All Messages"),
+                                (MessageFilter::Output, "Output"),
+                                (MessageFilter::Info, "Info"),
+                                (MessageFilter::Warnings, "Warnings"),
+                                (MessageFilter::Errors, "Errors"),
+                            ] {
+                                ui.selectable_value(&mut st.messages, v, n);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("out_contexts")
+                        .width(combo_w)
+                        .selected_text(match st.contexts {
+                            ContextFilter::All => "All Contexts",
+                            ContextFilter::Server => "Server",
+                            ContextFilter::Client => "Client",
+                        })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in [
+                                (ContextFilter::All, "All Contexts"),
+                                (ContextFilter::Server, "Server"),
+                                (ContextFilter::Client, "Client"),
+                            ] {
+                                ui.selectable_value(&mut st.contexts, v, n);
+                            }
+                        });
+                };
+
+                let mut cleared = false;
+                let mut show_filter_and_actions = |ui: &mut egui::Ui, st: &mut OutputState| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let more = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Output Settings");
+                        rustudio_engine::ti::paint(ui.painter(), more.rect.shrink(2.0), "settings", pal.text);
+                        egui::Popup::menu(&more)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                if ui.checkbox(&mut st.show_timestamp, "Show Timestamp").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_context, "Show Context").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.show_source, "Show Source").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                if ui.checkbox(&mut st.collapse_duplicates, "Collapse Duplicates").changed() {
+                                    st.log_generation = st.log_generation.wrapping_add(1);
+                                }
+                                // Studio Settings > Output > Clear Output On Start (the same setting).
+                                let mut clear = crate::studio_settings::flag("Studio", "Clear Output On Start", true);
+                                if ui.checkbox(&mut clear, "Clear On Play").changed() {
+                                    crate::studio_settings::set(
+                                        "Studio",
+                                        "Clear Output On Start",
+                                        crate::studio_settings::Val::Bool(clear),
+                                    );
+                                }
+                                if let Some(path) = rustudio_core::diagnostics::path() {
+                                    if ui.button("Copy Diagnostic Log Path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                    }
+                                }
+                            });
+                        let clear = ui
+                            .add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0)))
+                            .on_hover_text("Clear Output");
+                        rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", pal.text);
+                        if clear.clicked() {
+                            cleared = true;
                         }
-                    }
-                });
-                let clear = ui.add(egui::Button::new(String::default()).min_size(Vec2::new(24.0, 20.0))).on_hover_text("Clear Output");
-                rustudio_engine::ti::paint(ui.painter(), clear.rect.shrink(2.0), "trash", pal.text);
-                if clear.clicked() {
+                        let filter_w = (ui.available_width() - 4.0).clamp(60.0, 220.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut st.filter)
+                                .hint_text("Filter...")
+                                .desired_width(filter_w),
+                        );
+                    });
+                };
+
+                if narrow {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("out_toolbar_combos")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                show_combos(ui, st);
+                            });
+                        });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        show_filter_and_actions(ui, st);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        show_combos(ui, st);
+                        show_filter_and_actions(ui, st);
+                    });
+                }
+                if cleared {
                     self.game.log.clear();
                     st.log_cleared();
                 }
-                ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Filter...").desired_width(240.0));
             });
-        });
-        });
         ui.add_space(2.0);
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
         if let Some((script_ref, line)) = self.output_view.pending_jump.take() {

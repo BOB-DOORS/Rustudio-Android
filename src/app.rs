@@ -373,8 +373,12 @@ pub struct Editor {
     pub plugin_mode: bool,
     /// Press memory for the floating "Exit Plugin Mode" pill button.
     pub plugin_mode_exit_pressed: bool,
-    /// Screen rect of the floating "Exit Plugin Mode" pill button (for touch blocking).
+    /// Screen rect of the floating "Exit Plugin Mode" pill bar (for touch blocking).
     pub plugin_mode_exit_rect: Option<egui::Rect>,
+    /// Optional per-session override for showing/hiding RuANIMATOR inside Fullscreen Plugin Mode.
+    pub plugin_mode_ruanim_open: Option<bool>,
+    /// Screen rect of the RuANIMATOR bottom panel while in Fullscreen Plugin Mode.
+    pub plugin_mode_ruanim_rect: Option<egui::Rect>,
     /// The open project folder (files are the truth; src/project_sync.rs).
     pub project: Option<crate::project_sync::ProjectState>,
     /// A folder with several project files: (folder, the files) to choose from.
@@ -643,6 +647,8 @@ impl RustudioApp {
             plugin_mode: false,
             plugin_mode_exit_pressed: false,
             plugin_mode_exit_rect: None,
+            plugin_mode_ruanim_open: None,
+            plugin_mode_ruanim_rect: None,
             project: None,
             project_choice: None,
             project_export: None,
@@ -6416,6 +6422,9 @@ impl RustudioApp {
         for (_, r) in self.ed.plugin_widget_rects() {
             self.ed.mobile_window_rects.push(r);
         }
+        if let Some(ru_r) = self.ed.plugin_mode_ruanim_rect {
+            self.ed.mobile_window_rects.push(ru_r);
+        }
         if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
             self.ed.mobile_window_rects.push(exit_r);
         }
@@ -6428,6 +6437,44 @@ impl RustudioApp {
         let modal_open = self.is_modal_open(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
+
+        // Detect whether RuANIMATOR is open (docked, popped out, or floating) or has an active rig.
+        let anim_tab_open = self.dock.find_tab(&Tab::AnimEditor).is_some()
+            || self.panels.popped.iter().any(|w| w.dock.find_tab(&Tab::AnimEditor).is_some())
+            || self
+                .mobile_windows
+                .windows()
+                .iter()
+                .any(|w| w.tab == Tab::AnimEditor && !w.minimized);
+        let anim_rig_active = self.ed.ui.anim.has_active_rig();
+        let show_ruanim_panel = self.ed.plugin_mode_ruanim_open.unwrap_or(anim_tab_open);
+        let show_ruanim_toggle =
+            anim_tab_open || anim_rig_active || self.ed.plugin_mode_ruanim_open.is_some();
+
+        // Render RuANIMATOR in a compact, resizable bottom panel inside Fullscreen Plugin Mode
+        // BEFORE CentralPanel so the 3D viewport cleanly claims the remaining vertical height.
+        let mut ruanim_rect: Option<egui::Rect> = None;
+        if show_ruanim_panel {
+            let total_h = ctx.content_rect().height().max(240.0);
+            let default_h = (total_h * 0.26).clamp(140.0, 280.0);
+            let max_h = (total_h * 0.65).max(default_h);
+            let panel_resp = egui::Panel::bottom("plugin_mode_ruanimator")
+                .resizable(true)
+                .default_size(default_h)
+                .min_size(116.0)
+                .max_size(max_h)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::current().panel)
+                        .stroke(egui::Stroke::new(1.0, theme::current().divider))
+                        .inner_margin(egui::Margin::symmetric(4, 2)),
+                )
+                .show(ui, |ui| {
+                    self.ed.anim_editor_panel_ui(ui);
+                });
+            ruanim_rect = Some(panel_resp.response.rect);
+        }
+        self.ed.plugin_mode_ruanim_rect = ruanim_rect;
 
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
@@ -6444,12 +6491,21 @@ impl RustudioApp {
         self.ed.plugin_drag_tick(ctx);
         self.ed.plugin_widget_shots(ctx);
 
-        // Floating foreground Exit pill (safely inset inside display cutouts).
-        let exit_clicked = self.ed.plugin_mode_exit_pill(ctx);
+        // Floating foreground Exit pill (+ optional 1-tap RuANIMATOR toggle when active).
+        let ruanim_pill_state = show_ruanim_toggle.then_some(show_ruanim_panel);
+        let (exit_clicked, ruanim_toggled) = self.ed.plugin_mode_exit_pill(ctx, ruanim_pill_state);
+        if ruanim_toggled {
+            self.ed.plugin_mode_ruanim_open = Some(!show_ruanim_panel);
+            ctx.request_repaint();
+        }
 
         // Refresh mobile_window_rects and Android touch UI zones with this
-        // frame's plugin dock widgets and Exit pill so taps never leak to 3D.
+        // frame's RuANIMATOR panel, plugin dock widgets, and Exit pill so taps never leak to 3D.
         self.ed.mobile_window_rects.clear();
+        if let Some(ru_r) = self.ed.plugin_mode_ruanim_rect {
+            self.ed.mobile_window_rects.push(ru_r);
+            self.ed.game.touch.zones.ui.push(ru_r);
+        }
         for (_, r) in self.ed.plugin_widget_rects() {
             self.ed.mobile_window_rects.push(r);
             self.ed.game.touch.zones.ui.push(r);
@@ -6482,6 +6538,8 @@ impl RustudioApp {
             self.ed.plugin_mode = false;
             self.ed.plugin_mode_exit_rect = None;
             self.ed.plugin_mode_exit_pressed = false;
+            self.ed.plugin_mode_ruanim_open = None;
+            self.ed.plugin_mode_ruanim_rect = None;
             ctx.request_repaint();
         }
 
@@ -6729,10 +6787,11 @@ impl Editor {
         false
     }
 
-    /// Compact semi-transparent floating "Exit Plugin Mode" pill rendered on
-    /// `egui::Order::Foreground` in the top-right corner, safely inset from
-    /// Android display cutouts / notches so plugin widgets never bury it.
-    pub fn plugin_mode_exit_pill(&mut self, ctx: &egui::Context) -> bool {
+    /// Compact semi-transparent floating "Exit Plugin Mode" pill (plus an optional
+    /// 1-tap "RuANIMATOR" show/hide toggle pill when an animation rig/editor is active)
+    /// rendered on `egui::Order::Foreground` in the top-right corner, safely inset
+    /// from Android display cutouts / notches so plugin widgets never bury it.
+    pub fn plugin_mode_exit_pill(&mut self, ctx: &egui::Context, ruanim_open: Option<bool>) -> (bool, bool) {
         use egui::{Color32, FontId, Sense, Stroke, Vec2};
         let [_, raw_t, raw_r, _] = rustudio_engine::runtime::domains::gui_input::device_safe_insets();
         let win = ctx.viewport_rect();
@@ -6743,62 +6802,121 @@ impl Editor {
         let margin_right = 10.0_f32.max(safe_right + 4.0);
 
         let mut hit = false;
+        let mut toggle_ruanim = false;
         let area_resp = egui::Area::new(egui::Id::new("plugin_mode_exit_pill"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-margin_right, margin_top))
             .interactable(true)
             .show(ctx, |ui| {
-                let label = "Exit Plugin Mode";
-                let font = FontId::proportional(12.5);
-                let text_w = ui.fonts_mut(|f| {
-                    f.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().x
-                });
-                let pill_size = Vec2::new((text_w + 38.0).max(128.0), 30.0);
-                let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
-                let resp = resp.on_hover_text("Return to Rustudio GUI (Esc)");
-                let radius = pill_size.y * 0.5;
-                let down_on = resp.is_pointer_button_down_on();
-                let bg = if down_on {
-                    Color32::from_rgba_unmultiplied(45, 50, 62, 230)
-                } else if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(34, 38, 48, 218)
-                } else {
-                    Color32::from_rgba_unmultiplied(20, 22, 28, 192)
-                };
-                let p = ui.painter();
-                p.rect_filled(r, radius, bg);
-                p.rect_stroke(
-                    r,
-                    radius,
-                    Stroke::new(1.0, Color32::from_white_alpha(64)),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_r = egui::Rect::from_center_size(
-                    egui::pos2(r.min.x + 17.0, r.center().y),
-                    Vec2::splat(14.0),
-                );
-                rustudio_engine::ti::paint(p, icon_r, "arrows-minimize", Color32::from_rgb(235, 240, 250));
-                p.text(
-                    egui::pos2(r.min.x + 29.0, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    font,
-                    Color32::from_rgb(240, 244, 252),
-                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some(is_open) = ruanim_open {
+                        let ru_label = "RuANIMATOR";
+                        let font = FontId::proportional(12.0);
+                        let text_w = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(ru_label.into(), font.clone(), Color32::WHITE).size().x
+                        });
+                        let pill_size = Vec2::new((text_w + 34.0).max(106.0), 30.0);
+                        let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
+                        let resp = resp.on_hover_text(if is_open {
+                            "Hide RuANIMATOR panel"
+                        } else {
+                            "Show RuANIMATOR panel"
+                        });
+                        let radius = pill_size.y * 0.5;
+                        let bg = if is_open {
+                            if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(46, 118, 224, 232)
+                            } else {
+                                Color32::from_rgba_unmultiplied(36, 102, 204, 214)
+                            }
+                        } else if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(34, 38, 48, 218)
+                        } else {
+                            Color32::from_rgba_unmultiplied(20, 22, 28, 192)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(r, radius, bg);
+                        p.rect_stroke(
+                            r,
+                            radius,
+                            Stroke::new(1.0, Color32::from_white_alpha(if is_open { 120 } else { 64 })),
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_r = egui::Rect::from_center_size(
+                            egui::pos2(r.min.x + 15.0, r.center().y),
+                            Vec2::splat(13.0),
+                        );
+                        rustudio_engine::ti::paint(
+                            p,
+                            icon_r,
+                            if is_open { "movie" } else { "movie-off" },
+                            Color32::from_rgb(240, 244, 252),
+                        );
+                        p.text(
+                            egui::pos2(r.min.x + 26.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            ru_label,
+                            font,
+                            Color32::from_rgb(240, 244, 252),
+                        );
+                        if resp.clicked() {
+                            toggle_ruanim = true;
+                        }
+                    }
 
-                // Match play_top_right_button's touch-tolerant press/release so
-                // slow frames or resting fingers on Android always exit cleanly.
-                let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
-                let let_go = released && self.plugin_mode_exit_pressed && at.is_some_and(|pt| r.contains(pt));
-                self.plugin_mode_exit_pressed = down_on
-                    || (self.plugin_mode_exit_pressed && !released && ui.input(|i| i.pointer.any_down()));
-                if resp.clicked() || let_go {
-                    self.plugin_mode_exit_pressed = false;
-                    hit = true;
-                }
+                    let label = "Exit Plugin Mode";
+                    let font = FontId::proportional(12.5);
+                    let text_w = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().x
+                    });
+                    let pill_size = Vec2::new((text_w + 38.0).max(128.0), 30.0);
+                    let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
+                    let resp = resp.on_hover_text("Return to Rustudio GUI (Esc)");
+                    let radius = pill_size.y * 0.5;
+                    let down_on = resp.is_pointer_button_down_on();
+                    let bg = if down_on {
+                        Color32::from_rgba_unmultiplied(45, 50, 62, 230)
+                    } else if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(34, 38, 48, 218)
+                    } else {
+                        Color32::from_rgba_unmultiplied(20, 22, 28, 192)
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(r, radius, bg);
+                    p.rect_stroke(
+                        r,
+                        radius,
+                        Stroke::new(1.0, Color32::from_white_alpha(64)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_r = egui::Rect::from_center_size(
+                        egui::pos2(r.min.x + 17.0, r.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    rustudio_engine::ti::paint(p, icon_r, "arrows-minimize", Color32::from_rgb(235, 240, 250));
+                    p.text(
+                        egui::pos2(r.min.x + 29.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        font,
+                        Color32::from_rgb(240, 244, 252),
+                    );
+
+                    // Match play_top_right_button's touch-tolerant press/release so
+                    // slow frames or resting fingers on Android always exit cleanly.
+                    let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
+                    let let_go = released && self.plugin_mode_exit_pressed && at.is_some_and(|pt| r.contains(pt));
+                    self.plugin_mode_exit_pressed = down_on
+                        || (self.plugin_mode_exit_pressed && !released && ui.input(|i| i.pointer.any_down()));
+                    if resp.clicked() || let_go {
+                        self.plugin_mode_exit_pressed = false;
+                        hit = true;
+                    }
+                });
             });
         self.plugin_mode_exit_rect = Some(area_resp.response.rect);
-        hit
+        (hit, toggle_ruanim)
     }
 
     pub fn finish_run(&mut self, ctx: &egui::Context, reason: &str) {

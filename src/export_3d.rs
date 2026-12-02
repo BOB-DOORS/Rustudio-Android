@@ -1258,7 +1258,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let parsed_skins: Vec<Vec<ImportedBone>> = skins
+    let parsed_skins: Vec<ParsedGltfSkin> = skins
         .iter()
         .map(|s| parse_gltf_skin_bones(&json, &buffers, s, &nodes, &node_parents, &world_xforms))
         .collect();
@@ -1282,6 +1282,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 mi,
                 Mat4::IDENTITY,
                 None,
+                None,
                 &mut out,
             )?;
         }
@@ -1296,8 +1297,13 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 .get("skin")
                 .and_then(|v| v.as_u64())
                 .and_then(|si| parsed_skins.get(si as usize))
-                .filter(|b| !b.is_empty())
-                .map(|b| b.as_slice());
+                .filter(|s| !s.bones.is_empty())
+                .map(|s| s.bones.as_slice());
+            let rigid_attach = if skin_bones.is_none() {
+                find_rigid_joint_attachment(ni, &node_parents, &world_xforms, &parsed_skins)
+            } else {
+                None
+            };
             let world = world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY);
             let name = node
                 .get("name")
@@ -1349,6 +1355,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                             ni,
                             inst_world,
                             skin_bones,
+                            rigid_attach.as_ref(),
                             &mut out,
                         )?;
                     }
@@ -1366,6 +1373,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 ni,
                 world,
                 skin_bones,
+                rigid_attach.as_ref(),
                 &mut out,
             )?;
         }
@@ -1440,6 +1448,93 @@ fn mat4_to_rot_pos(m: Mat4) -> (Mat3, Vec3) {
     (rot, if pos.is_finite() { pos } else { Vec3::ZERO })
 }
 
+struct ParsedGltfSkin {
+    bones: Vec<ImportedBone>,
+    bind_mats: Vec<Mat4>,
+    joint_to_bone: HashMap<usize, usize>,
+    orig_joint_count: usize,
+}
+
+impl ParsedGltfSkin {
+    fn empty() -> Self {
+        Self {
+            bones: Vec::new(),
+            bind_mats: Vec::new(),
+            joint_to_bone: HashMap::new(),
+            orig_joint_count: 0,
+        }
+    }
+}
+
+struct RigidJointAttachment {
+    bones: Vec<ImportedBone>,
+    target_bone: u16,
+    bind_from_world: Mat4,
+}
+
+fn find_rigid_joint_attachment(
+    node_idx: usize,
+    node_parents: &HashMap<usize, usize>,
+    world_xforms: &HashMap<usize, Mat4>,
+    parsed_skins: &[ParsedGltfSkin],
+) -> Option<RigidJointAttachment> {
+    if parsed_skins.is_empty() {
+        return None;
+    }
+    let mut cur = Some(node_idx);
+    let mut guard = 0usize;
+    while let Some(ni) = cur {
+        guard += 1;
+        if guard > 256 {
+            break;
+        }
+        for skin in parsed_skins {
+            if let Some(&bi) = skin.joint_to_bone.get(&ni) {
+                if bi < skin.orig_joint_count && bi < skin.bones.len() {
+                    let mut chain_indices = Vec::new();
+                    let mut bcur = Some(bi);
+                    let mut bguard = 0usize;
+                    while let Some(b) = bcur {
+                        bguard += 1;
+                        if bguard > 256 || chain_indices.contains(&b) {
+                            break;
+                        }
+                        chain_indices.push(b);
+                        bcur = skin.bones[b].parent.filter(|&p| p < skin.bones.len());
+                    }
+                    chain_indices.reverse();
+                    let mut chain_bones = Vec::with_capacity(chain_indices.len());
+                    for (new_idx, &orig_idx) in chain_indices.iter().enumerate() {
+                        let mut bone = skin.bones[orig_idx].clone();
+                        bone.parent = if new_idx == 0 { None } else { Some(new_idx - 1) };
+                        chain_bones.push(bone);
+                    }
+                    let target_bone = (chain_bones.len() - 1) as u16;
+                    let bind_from_world = match (
+                        skin.bind_mats.get(bi).copied(),
+                        world_xforms.get(&ni).copied(),
+                    ) {
+                        (Some(bind_m), Some(joint_w))
+                            if joint_w.determinant().abs() > 1e-12
+                                && bind_m.determinant().abs() > 1e-12 =>
+                        {
+                            bind_m * joint_w.inverse()
+                        }
+                        _ => Mat4::IDENTITY,
+                    };
+                    return Some(RigidJointAttachment {
+                        bones: chain_bones,
+                        target_bone,
+                        bind_from_world,
+                    });
+                }
+            }
+        }
+        cur = node_parents.get(&ni).copied();
+    }
+    None
+}
+
 fn parse_gltf_skin_bones(
     json: &serde_json::Value,
     buffers: &[Vec<u8>],
@@ -1447,16 +1542,16 @@ fn parse_gltf_skin_bones(
     nodes: &[serde_json::Value],
     node_parents: &HashMap<usize, usize>,
     world_xforms: &HashMap<usize, Mat4>,
-) -> Vec<ImportedBone> {
+) -> ParsedGltfSkin {
     let Some(joints_arr) = skin.get("joints").and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return ParsedGltfSkin::empty();
     };
     let joints: Vec<usize> = joints_arr
         .iter()
         .filter_map(|v| v.as_u64().map(|x| x as usize))
         .collect();
     if joints.is_empty() {
-        return Vec::new();
+        return ParsedGltfSkin::empty();
     }
     let skeleton_root = skin
         .get("skeleton")
@@ -1576,7 +1671,12 @@ fn parse_gltf_skin_bones(
             local_pos,
         });
     }
-    bones
+    ParsedGltfSkin {
+        bones,
+        bind_mats,
+        joint_to_bone,
+        orig_joint_count,
+    }
 }
 
 struct DecodedDracoPrimitive {
@@ -1775,6 +1875,7 @@ fn extract_gltf_mesh(
     _idx: usize,
     world: Mat4,
     skin_bones: Option<&[ImportedBone]>,
+    rigid_attach: Option<&RigidJointAttachment>,
     out: &mut Vec<ImportedMesh>,
 ) -> Result<(), String> {
     let Some(prims) = mesh.get("primitives").and_then(|v| v.as_array()) else {
@@ -1923,7 +2024,15 @@ fn extract_gltf_mesh(
         let is_skinned = skin_bones.is_some() && raw_joints.is_some() && raw_weights.is_some();
         // Per glTF 2.0 spec, skinned meshes ignore the mesh node's transform and
         // preserve bind-space vertex positions so inverseBindMatrices align.
-        let eff_world = if is_skinned { Mat4::IDENTITY } else { world };
+        // Rigid meshes parented under a skin joint are transformed into the
+        // joint's bind space so they follow that bone rigidly during animation.
+        let eff_world = if is_skinned {
+            Mat4::IDENTITY
+        } else if let Some(ra) = rigid_attach {
+            ra.bind_from_world * world
+        } else {
+            world
+        };
         let normal_mat = Mat3::from_mat4(eff_world).inverse().transpose();
         let flip_winding = eff_world.determinant() < 0.0;
 
@@ -2058,6 +2167,12 @@ fn extract_gltf_mesh(
                 bones: bones.to_vec(),
                 corner_bones,
                 corner_weights,
+            })
+        } else if let Some(ra) = rigid_attach {
+            Some(ImportedSkin {
+                bones: ra.bones.clone(),
+                corner_bones: vec![[ra.target_bone, 0, 0, 0]; positions.len()],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; positions.len()],
             })
         } else {
             None
@@ -3269,5 +3384,106 @@ mod gltf_import_tests {
 
         // URL-safe base64 decoding (`-` and `_`).
         assert_eq!(decode_base64("-_8").unwrap(), vec![0xFB, 0xFF]);
+    }
+
+    #[test]
+    fn rigid_mesh_parented_under_joint_synthesizes_skin() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "RootJoint", "children": [1] },
+                { "name": "HandJoint", "translation": [0.0, 2.0, 0.0], "children": [2] },
+                { "name": "BatHolder", "translation": [0.5, 0.0, 0.0], "children": [3] },
+                { "name": "BatMesh", "mesh": 0 }
+            ],
+            "skins": [{
+                "joints": [0, 1],
+                "skeleton": 0
+            }],
+            "meshes": [{
+                "primitives": [{ "attributes": { "POSITION": 0 } }]
+            }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"
+            }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        let glb = pack_glb(&json, &bin);
+        let meshes = parse_gltf(Path::new("rigid_prop.glb"), &glb).expect("parse rigid prop glb");
+        assert_eq!(meshes.len(), 1);
+        let bat = &meshes[0];
+        assert_eq!(bat.name, "BatMesh");
+        let skin = bat.skin.as_ref().expect("rigid child of joint must synthesize skin");
+        assert_eq!(skin.bones.len(), 2);
+        assert_eq!(skin.bones[0].name, "RootJoint");
+        assert_eq!(skin.bones[0].parent, None);
+        assert_eq!(skin.bones[1].name, "HandJoint");
+        assert_eq!(skin.bones[1].parent, Some(0));
+        assert_eq!(skin.corner_bones.len(), 3);
+        assert!(skin.corner_bones.iter().all(|b| *b == [1, 0, 0, 0]));
+        assert!(skin.corner_weights.iter().all(|w| *w == [1.0, 0.0, 0.0, 0.0]));
+        assert!((bat.positions[0] - Vec3::new(0.5, 2.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn granny_7_glb_bat_and_accessories_bind_to_parent_bones() {
+        let path = Path::new(
+            "/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read granny_7.glb");
+        let meshes = parse_gltf(path, &bytes).expect("parse granny_7.glb");
+
+        for bat_name in ["BatBloody_Blood_0", "BatBloody_ASHSEN_2_0"] {
+            let m = meshes
+                .iter()
+                .find(|m| m.name == bat_name)
+                .unwrap_or_else(|| panic!("missing mesh {bat_name}"));
+            let skin = m
+                .skin
+                .as_ref()
+                .unwrap_or_else(|| panic!("{bat_name} should have synthesized skin"));
+            let target_idx = skin.corner_bones[0][0] as usize;
+            assert_eq!(skin.bones[target_idx].name, "Bip01 R Hand_046");
+            assert!(skin
+                .corner_bones
+                .iter()
+                .all(|b| *b == [target_idx as u16, 0, 0, 0]));
+            assert!(skin
+                .corner_weights
+                .iter()
+                .all(|w| *w == [1.0, 0.0, 0.0, 0.0]));
+            // Verify vertices are in bind space near Granny's right hand (not stranded at 0.0002x world scale).
+            let centroid = m.positions.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
+                / (m.positions.len() as f32);
+            let hand_pos = skin.bones[target_idx].pos;
+            let dist = (centroid - hand_pos).length();
+            assert!(
+                dist < 150.0,
+                "{bat_name} centroid {centroid:?} too far ({dist}) from Bip01 R Hand_046 {hand_pos:?}"
+            );
+        }
+
+        for head_prop in ["Hair_HairMap1_0", "Eyes_Eye_0"] {
+            let m = meshes
+                .iter()
+                .find(|m| m.name == head_prop)
+                .unwrap_or_else(|| panic!("missing mesh {head_prop}"));
+            let skin = m
+                .skin
+                .as_ref()
+                .unwrap_or_else(|| panic!("{head_prop} should have synthesized skin"));
+            let target_idx = skin.corner_bones[0][0] as usize;
+            assert_eq!(skin.bones[target_idx].name, "Bip01 Head_020");
+        }
     }
 }

@@ -43,7 +43,7 @@ pub const COLLAPSED_MIN_WIDTH: f32 = 150.0;
 /// Maximum width of a collapsed title strip.
 pub const COLLAPSED_MAX_WIDTH: f32 = 240.0;
 /// Default minimum expanded window dimensions (`[width, height]`).
-pub const DEFAULT_MIN_SIZE: [f32; 2] = [220.0, 140.0];
+pub const DEFAULT_MIN_SIZE: [f32; 2] = [176.0, 116.0];
 /// Touch-friendly bottom-right corner resize hit target size.
 pub const RESIZE_CORNER_HIT: f32 = 36.0;
 /// Edge resize strip thickness in touch mode.
@@ -344,9 +344,10 @@ pub struct TitleBarLayout {
 impl TitleBarLayout {
     /// Computes deterministic touch- or desktop-sized title-bar hit rectangles.
     pub fn compute(title_rect: Rect, touch_mode: bool) -> Self {
-        let close_w = if touch_mode { 32.0 } else { 26.0 };
-        let dock_w = if touch_mode { 46.0 } else { 40.0 };
-        let min_w = if touch_mode { 32.0 } else { 26.0 };
+        let narrow = title_rect.width() < 200.0;
+        let close_w = if touch_mode { if narrow { 26.0 } else { 32.0 } } else { if narrow { 22.0 } else { 26.0 } };
+        let dock_w = if touch_mode { if narrow { 38.0 } else { 46.0 } } else { if narrow { 34.0 } else { 40.0 } };
+        let min_w = if touch_mode { if narrow { 26.0 } else { 32.0 } } else { if narrow { 22.0 } else { 26.0 } };
         let pad_x = 4.0;
         let pad_y = 3.0;
         let gap = 3.0;
@@ -1274,7 +1275,7 @@ impl MobileWindowManager {
 
                     // Expanded body content & non-occluding resize grips.
                     if show_body {
-                        let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
+                        let edge_in = if self.touch_mode { 6.0 } else { 4.0 };
                         let edge_out = (edge_hit - edge_in).max(6.0);
                         let corner_out = if self.touch_mode { 14.0 } else { 8.0 };
                         let body_rect = Rect::from_min_max(
@@ -1285,9 +1286,14 @@ impl MobileWindowManager {
                             ),
                         );
                         if body_rect.is_positive() {
-                            let mut child_ui =
-                                ui.new_child(UiBuilder::new().max_rect(body_rect));
-                            child_ui.set_clip_rect(body_rect);
+                            let mut child_ui = ui.new_child(
+                                UiBuilder::new()
+                                    .max_rect(body_rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                            child_ui.set_min_size(Vec2::ZERO);
+                            child_ui.set_max_size(body_rect.size());
                             if expand_ease < 0.999 {
                                 child_ui.multiply_opacity(expand_ease);
                             }

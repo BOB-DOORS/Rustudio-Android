@@ -131,7 +131,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("watch", "Watch", Bottom, &[TabWith("breakpoints"), TabWith("call_stack")], 0.22),
     row("call_stack", "Call Stack", Bottom, &[TabWith("breakpoints"), TabWith("watch")], 0.22),
     row("material_manager", "Material Manager", Bottom, &[], 0.22),
-    row("clip_editor", "Animation Editor", Bottom, &[], 0.3),
+    row("clip_editor", "Animation Editor", Bottom, &[], 0.25),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),

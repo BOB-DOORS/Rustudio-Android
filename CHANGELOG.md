@@ -81,6 +81,17 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
 - **Fullscreen Post-Update GitHub Changelog Screen (`changelog_screen.rs`, `rustudio_settings.rs`, `app.rs`)**:
   - Added a theme-aware fullscreen **"What's New"** screen that automatically fetches the current version's release notes from GitHub Releases only for users who updated (silently staying hidden on fresh installs or if no matching GitHub Release exists), featuring Markdown rendering (`#`/`##`/`###` headings, **`**bold**`**, `*italic*`, `` `code` ``, links, nested bullets), touch-friendly vertical scroll, and a **Finish** button.
 
+- **First-Time Asset Setup CDN Retry & HTTP Range Resume (`studio_content.rs`, `bootstrapper.rs`)**:
+  - Disabled stale keep-alive connection reuse (`Connection: close` + `max_idle_connections_per_host(0)`), lowered Android concurrent zip downloads to 2, extended mobile read timeouts (`20s` connect / `60s` per-chunk read), and added 5-attempt exponential-backoff retry + `Range: bytes=N-` resume (`206` append, `200`/`416` clean restart) with live retry/MB progress so `BuiltInPlugins.zip: Peer disconnected` recovers automatically.
+- **glTF/GLB Bone-Child Prop Attachment & `rbxtemp://` Asset Persistence (`export_3d.rs`, `crates/rustudio-core/src/assets.rs`)**:
+  - **Attached Rigid Props Under Skinned Bones**: Unskinned meshes parented under a glTF skin joint (such as `BatBloody` under `Bip01 R Hand_046`, plus `Hair`, `Eyes`, `Hat`, etc. in `granny_7.glb`) now synthesize a matching root-to-joint skin chain in bind space so props stay locked to the character's hand during every animation.
+  - **Persistent Imported Assets & No More Output Flood**: Persisted `rbxtemp://rustudio/import/...` textures and meshes to disk cache (`cache/import_generated`) so reopening saved places restores imported textures seamlessly, and deduplicated missing-import warnings so shared places never flood Output.
+- **Responsive Panel Resizing, Slimmer RuANIMATOR & Fullscreen Plugin Mode Support (`output_panel.rs`, `explorer.rs`, `properties.rs`, `asset_manager/ui.rs`, `mobile_windows.rs`, `panels.rs`, `anim_editor.rs`, `app.rs`)**:
+  - Made Output, Explorer, Properties, Asset Manager, and Floating Mobile Windows adapt dynamically to narrow widths (wrapping toolbars, proportional label/value splits, auto-collapsing sidebars, dynamic grid tile widths) so controls never get hidden or clipped when resized.
+  - Reduced RuANIMATOR's default bottom-dock footprint to `25%` with tighter vertical chrome (`22–23px` rows, `105–135px` tree column) and wired RuANIMATOR into **Fullscreen Plugin Mode** as a resizable bottom panel with a 1-tap show/hide toggle pill next to **Exit Plugin Mode**.
+- **Christmas App Icon (`assets/icons/rustudio-{16..1024}.png`)**:
+  - Updated all bundled in-app and Android launcher icons to the Santa-hat Ferris Christmas icon with clean transparent edges.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

@@ -194,6 +194,13 @@ impl AnimEditorState {
     }
 }
 
+impl AnimEditorState {
+    /// Returns `true` when an animation rig is currently bound in RuANIMATOR.
+    pub fn has_active_rig(&self) -> bool {
+        self.rig_ref.is_some()
+    }
+}
+
 impl Default for AnimEditorState {
     fn default() -> Self {
         Self {
@@ -1717,16 +1724,16 @@ fn reverse_clip_in_doc(doc: &mut Document, clip_r: Ref) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Computes the responsive or user-resized left joint-tree column width for RuANIMATOR.
-/// Keeps mobile/narrow viewports compact (130..=158px by default) while allowing smooth resizing.
+/// Keeps mobile/narrow viewports compact (105..=135px by default) while allowing smooth resizing.
 fn compute_tree_col_width(total_w: f32, custom: Option<f32>, is_mobile: bool) -> f32 {
-    let max_w = (total_w * 0.48).max(130.0);
+    let max_w = (total_w * 0.48).max(105.0);
     if let Some(w) = custom {
-        return w.clamp(115.0, max_w);
+        return w.clamp(105.0, max_w);
     }
     if is_mobile || total_w < 760.0 {
-        (total_w * 0.28).clamp(130.0, 158.0)
+        (total_w * 0.25).clamp(105.0, 135.0)
     } else {
-        (total_w * 0.24).clamp(155.0, 200.0)
+        (total_w * 0.22).clamp(135.0, 185.0)
     }
 }
 
@@ -3495,12 +3502,12 @@ impl Editor {
             ui.ctx().request_repaint();
         }
 
-        let panel_w = ui.available_width().max(240.0);
+        let panel_w = ui.available_width().max(180.0);
         let is_mobile = cfg!(target_os = "android") || panel_w < 760.0;
         let is_narrow = panel_w < 580.0;
-        // Compact <= 26px row height with comfortable >= 28px touch tap width on mobile.
-        let btn_h = if is_mobile { 24.0 } else { 22.0 };
-        let sq = Vec2::new(if is_mobile { 28.0 } else { 22.0 }, btn_h);
+        // Compact ~24px toolbar rows (22px mobile / 20px desktop controls + 1px top/bottom margin).
+        let btn_h = if is_mobile { 22.0 } else { 20.0 };
+        let sq = Vec2::new(if is_mobile { 26.0 } else { 22.0 }, btn_h);
         let rigs = find_all_rigs(&self.game.doc);
         let rig_r = self.ui.anim.rig_ref;
         let clips = find_clips(&self.game.doc, rig_r);
@@ -4279,10 +4286,10 @@ impl Editor {
         let max_pan_px = (full_track_w - (lane_view_w - pad_x * 2.0)).max(0.0);
         self.ui.anim.timeline_pan = self.ui.anim.timeline_pan.clamp(0.0, 1.0);
 
-        let ruler_h = 22.0;
-        let event_h = 21.0;
-        let summary_h = 24.0;
-        let row_h = if cfg!(target_os = "android") { 25.0 } else { 24.0 };
+        let ruler_h = 19.0;
+        let event_h = 18.0;
+        let summary_h = 20.0;
+        let row_h = if cfg!(target_os = "android") { 23.0 } else { 22.0 };
         let hit_radius = if cfg!(target_os = "android") { 14.0 } else { 9.5 };
         let dragging_kf_ref = self.ui.anim.dragging_kf.map(|(r, _, _)| r);
 
@@ -7497,17 +7504,17 @@ mod tests {
 
     #[test]
     fn compact_tree_column_and_horizontal_pan_math() {
-        // Phone landscape width (~640px) keeps left joint tree compact (130..=158px)
+        // Phone landscape width (~640px) keeps left joint tree compact (105..=135px)
         let w_phone = compute_tree_col_width(640.0, None, true);
         assert!(
-            (130.0..=160.0).contains(&w_phone),
-            "expected compact phone tree width in 130..=160px, got {w_phone}"
+            (105.0..=135.0).contains(&w_phone),
+            "expected compact phone tree width in 105..=135px, got {w_phone}"
         );
-        // Very narrow viewport still stays >= 130px
+        // Very narrow viewport still stays >= 105px
         let w_narrow = compute_tree_col_width(360.0, None, true);
-        assert!((130.0..=158.0).contains(&w_narrow), "got {w_narrow}");
+        assert!((105.0..=135.0).contains(&w_narrow), "got {w_narrow}");
         // User-resized width clamps safely within bounds
-        assert_eq!(compute_tree_col_width(640.0, Some(50.0), true), 115.0);
+        assert_eq!(compute_tree_col_width(640.0, Some(50.0), true), 105.0);
         assert_eq!(compute_tree_col_width(640.0, Some(145.0), true), 145.0);
         assert!(compute_tree_col_width(640.0, Some(999.0), true) <= 640.0 * 0.48 + 0.1);
 

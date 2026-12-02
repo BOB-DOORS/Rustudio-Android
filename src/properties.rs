@@ -29,7 +29,17 @@ use crate::props_layout::{Category, Frame, Row};
 pub(crate) const ROW_H: f32 = 21.0;
 pub(crate) const CAT_H: f32 = 25.0;
 pub(crate) const INDENT: f32 = 25.0;
-pub(crate) const DIVIDER: f32 = 0.48;
+pub(crate) const DIVIDER: f32 = 0.42;
+
+/// Computes the responsive name/label column width proportional to `avail_w`,
+/// keeping property values visible even when the Properties panel is narrowed.
+pub(crate) fn label_col_width(avail_w: f32) -> f32 {
+    if !avail_w.is_finite() || avail_w <= 0.0 {
+        return 72.0;
+    }
+    let max_for_value = (avail_w - 64.0).max(avail_w * 0.45);
+    (avail_w * DIVIDER).clamp(72.0, 170.0).min(max_for_value).round()
+}
 #[allow(dead_code)]
 pub const TEXT: Color32 = Color32::from_rgb(188, 190, 200);
 #[allow(dead_code)]
@@ -651,12 +661,19 @@ impl Editor {
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
         ui.horizontal(|ui| {
-            let clear_w = if self.props.filter.is_empty() { 0.0 } else { 24.0 };
+            let clear_w = if self.props.filter.is_empty() { 0.0 } else { 28.0 };
+            let avail = ui.available_width();
+            let filter_w = (avail - clear_w - 2.0).clamp(48.0, avail.max(48.0));
+            let hint = if avail < 210.0 {
+                "Filter Properties".to_string()
+            } else {
+                format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P"))
+            };
             ui.add(
                 egui::TextEdit::singleline(&mut self.props.filter)
                     .id(egui::Id::new(PROPS_FILTER_ID))
-                    .hint_text(format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P")))
-                    .desired_width((ui.available_width() - clear_w).max(60.0)),
+                    .hint_text(hint)
+                    .desired_width(filter_w),
             );
             if !self.props.filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
                 self.props.filter.clear();
@@ -920,18 +937,20 @@ impl Editor {
         let pal = current_pal();
         let painter = p.ui.painter();
         painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, pal.border_subtle));
-        let div = r.min.x + (r.width() * DIVIDER).round();
+        let div = r.min.x + label_col_width(r.width());
         painter.line_segment([Pos2::new(div, r.min.y), Pos2::new(div, r.max.y)], Stroke::new(1.0, pal.border_subtle));
-        let value = Rect::from_min_max(Pos2::new(div + 5.0, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y - 1.0));
+        let val_min_x = (div + 5.0).min(r.max.x - 4.0);
+        let value = Rect::from_min_max(Pos2::new(val_min_x, r.min.y), Pos2::new(r.max.x - 4.0, r.max.y - 1.0));
         (r, value, resp)
     }
 
     fn name_text(p: &mut Painter, r: Rect, depth: f32, name: &str, color: Color32, arrow: Option<bool>) {
         // Clipped at the divider, as Studio's name column is.
-        let div = r.min.x + (r.width() * DIVIDER).round();
-        let clip = if depth < 0.0 { r } else { Rect::from_min_max(r.min, Pos2::new(div - 2.0, r.max.y)) };
+        let div = r.min.x + label_col_width(r.width());
+        let clip = if depth < 0.0 { r } else { Rect::from_min_max(r.min, Pos2::new((div - 2.0).max(r.min.x), r.max.y)) };
         let painter = p.ui.painter_at(clip);
-        let x = r.min.x + INDENT + depth * 18.0;
+        let base_indent = if r.width() < 200.0 { 18.0 } else { INDENT };
+        let x = r.min.x + base_indent + depth * 14.0;
         if let Some(open) = arrow {
             let tri = Rect::from_center_size(Pos2::new(x - 15.0, r.center().y), Vec2::splat(11.0));
             rustudio_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, color);
@@ -1222,7 +1241,7 @@ impl Editor {
         self.props.row_rects.insert(name.to_string(), r);
         let is_active_row = self.props.active_row.as_deref() == Some(name);
         if is_active_row {
-            let div = r.min.x + (r.width() * DIVIDER).round();
+            let div = r.min.x + label_col_width(r.width());
             p.ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(div, r.max.y - 1.0)), 0.0, current_pal().selection);
         }
         let arrow = if audio_content_row {

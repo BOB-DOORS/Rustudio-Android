@@ -714,6 +714,29 @@ async fn receive_lane(
             use std::io::Write;
             let _ = file.write_all(&rtcio::frame(&frame));
         }
+        let frame = match crate::replicator::unwrap_frame(&frame) {
+            Ok(unwrapped) => unwrapped,
+            Err(reason) => {
+                let prefix: String = frame
+                    .iter()
+                    .take(16)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let total_recovered = {
+                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                    st.recovered_errors += 1;
+                    st.last_activity = Some(Instant::now());
+                    progress.recovered_errors.store(st.recovered_errors, Ordering::Relaxed);
+                    st.recovered_errors
+                };
+                log::warn!(
+                    "Team Create failed to unwrap compressed 0xa9 packet (place={place}, bytes={}, prefix=[{prefix}], total_recovered={total_recovered}): {reason}",
+                    frame.len(),
+                );
+                continue;
+            }
+        };
         if frame[0] == packet_id::SET_GLOBALS {
             initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = frame.get(1) == Some(&1);
             match crate::replicator::assigned_peer_scope(&frame[1..]) {
@@ -737,7 +760,7 @@ async fn receive_lane(
         }
         initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = true;
         if frame[0] == packet_id::NEW_SCHEMA {
-            schema_frame = frame.clone();
+            schema_frame = frame.to_vec();
         }
         let errors = decoder.errors.len();
         let ops = decoder.decode_frame(frame[0], &frame[1..]);
@@ -831,6 +854,7 @@ async fn receive_lane(
             }
         }
         reserve_seen_ids(&next_id, &ops);
+        let had_ops = !ops.is_empty();
         let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
         let instances = new_instances > 0;
         let services = ops.iter().any(|op| matches!(op, RepOp::Services(_)));
@@ -875,7 +899,10 @@ async fn receive_lane(
             state.last_activity = Some(now);
             state.schema |= decoder.schema.is_some();
             state.marker |= frame[0] == packet_id::MARKER;
-            if instances || services || (decoder.initial_data_complete && !state.initial_data_complete) {
+            if had_ops
+                || frame[0] == packet_id::MARKER
+                || (decoder.initial_data_complete && !state.initial_data_complete)
+            {
                 state.last_batch = Some(now);
             }
             state.instances |= instances;
@@ -1639,6 +1666,49 @@ mod tests {
         };
         assert!(!state.can_finish(start));
         assert!(state.can_finish(start + QUIET_PERIOD));
+    }
+
+    #[test]
+    fn compressed_tag_13_and_marker_unwrap_and_trigger_can_finish() {
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            instances: true,
+            last_batch: Some(start),
+            last_activity: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        let mut decoder = Decoder::new();
+
+        // Wrap 0x84 MARKER inside 0xa9 with u32 LE uncompressed length + literal LZ4 block
+        let inner_marker = [packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+        let mut compressed_marker = vec![packet_id::COMPRESSED];
+        compressed_marker.extend_from_slice(&(inner_marker.len() as u32).to_le_bytes());
+        compressed_marker.push((inner_marker.len() as u8) << 4);
+        compressed_marker.extend_from_slice(&inner_marker);
+        let unwrapped_marker = crate::replicator::unwrap_frame(&compressed_marker).unwrap();
+        assert_eq!(unwrapped_marker[0], packet_id::MARKER);
+        state.marker |= unwrapped_marker[0] == packet_id::MARKER;
+        assert!(state.marker);
+
+        // Wrap 0x83 Tag(13) inside 0xa9
+        let inner_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let mut compressed_tag13 = vec![packet_id::COMPRESSED];
+        compressed_tag13.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        compressed_tag13.push((inner_tag13.len() as u8) << 4);
+        compressed_tag13.extend_from_slice(&inner_tag13);
+        let unwrapped_tag13 = crate::replicator::unwrap_frame(&compressed_tag13).unwrap();
+        assert_eq!(unwrapped_tag13[0], packet_id::DATA);
+        decoder.decode_frame(unwrapped_tag13[0], &unwrapped_tag13[1..]);
+        assert!(decoder.errors.is_empty());
+        assert!(decoder.initial_data_complete);
+
+        let completed_at = start + QUIET_PERIOD;
+        state.initial_data_complete = decoder.initial_data_complete;
+        state.last_batch = Some(completed_at);
+        assert!(!state.can_finish(completed_at));
+        assert!(state.can_finish(completed_at + QUIET_PERIOD));
     }
 }
 

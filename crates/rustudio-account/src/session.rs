@@ -443,16 +443,15 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
         .max_redirects(0)
         .timeout_global(timeout)
         .timeout_resolve(Some(Duration::from_secs(15)))
-        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(crate::http::CONNECT_TIMEOUT))
         .timeout_send_request(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_per_read(Some(Duration::from_secs(60)))
         .timeout_per_write(Some(Duration::from_secs(60)))
-        // Asset downloads run a dozen at a time on a shared copy of the
-        // session (`downloader`); with ureq's default of 3 idle
-        // connections per host the rest reconnected (TLS and all) per asset.
-        .max_idle_connections_per_host(8)
-        .max_idle_connections(24)
+        // Desktop pools connections for concurrent asset downloads; Android
+        // disables idle pooling (0) to avoid stale half-closed CGNAT sockets.
+        .max_idle_connections_per_host(crate::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+        .max_idle_connections(crate::http::MAX_IDLE_CONNECTIONS)
         .user_agent(concat!(
             "Mozilla/5.0 (X11; Linux x86_64) rustudio/",
             env!("CARGO_PKG_VERSION")

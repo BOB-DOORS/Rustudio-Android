@@ -92,6 +92,12 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
 - **Christmas App Icon (`assets/icons/rustudio-{16..1024}.png`)**:
   - Updated all bundled in-app and Android launcher icons to the Santa-hat Ferris Christmas icon with clean transparent edges.
 
+- **Team Create `0xa9` Compressed Replication Packet Support (`rustudio-net/src/replicator.rs`, `live.rs`)**:
+  - Added clean-room `0xa9` (`COMPRESSED`) LZ4/zstd replication packet unwrapping (`unwrap_compressed_packet` / `unwrap_frame`) across all length-prefixed header layouts before `SET_GLOBALS`, `NEW_SCHEMA`, `MARKER`, `TERRAIN`, and `DATA` dispatch so live Team Create sessions no longer stall at ~100 instances waiting on compressed batches or compressed `Tag(13)` / `MARKER` completion frames.
+- **App-Wide Mobile Network & Keep-Alive Hardening (`rustudio-account/src/http.rs`, `session.rs`, `api.rs`, `src/update.rs`, `src/changelog_screen.rs`)**:
+  - Disabled idle HTTP keep-alive socket pooling on Android (`max_idle_connections_per_host(0)`, `max_idle_connections(0)`) and raised Android connect timeouts to `15s` to eliminate stale-socket `Peer disconnected` errors on mobile networks.
+  - Added bounded exponential-backoff retry helpers for transient transport/5xx/429 errors on idempotent requests, and upgraded in-app APK update downloads (`src/update.rs`) with 5-attempt retry + HTTP `Range: bytes=N-` resume.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

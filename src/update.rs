@@ -662,38 +662,132 @@ impl Updater {
 fn agent() -> ureq::Agent {
     rustudio_account::http::agent(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(600)))
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .http_status_as_error(false)
+            .timeout_global(None)
+            .timeout_connect(Some(rustudio_account::http::CONNECT_TIMEOUT))
+            .timeout_recv_response(Some(Duration::from_secs(45)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .max_idle_connections_per_host(rustudio_account::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+            .max_idle_connections(rustudio_account::http::MAX_IDLE_CONNECTIONS)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build(),
     )
 }
 
 fn get(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let mut resp = rustudio_account::http::retry_idempotent(
+        None,
+        |_| agent().get(url).call(),
+        |r| Some(r.status().as_u16()),
+    )
+    .map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("{url}: HTTP {status}"));
+    }
     resp.body_mut().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("{url}: {e}"))
 }
 
-/// `get`, counting bytes into `progress` as they arrive.
+/// Resumable download with up to 5 attempts, exponential backoff, and HTTP
+/// `Range: bytes=N-` resume so mid-stream mobile disconnects recover cleanly.
 fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::sync::atomic::Ordering::Relaxed;
-    let mut resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
-    progress.total.store(total, Relaxed);
+
+    const MAX_ATTEMPTS: usize = 5;
+    let mut out: Vec<u8> = Vec::new();
+    let mut expected_total: u64 = 0;
+    progress.total.store(0, Relaxed);
     progress.done.store(0, Relaxed);
-    let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
-    let mut out = Vec::with_capacity(total as usize);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("{url}: {e}"))?;
-        if n == 0 {
-            break;
+
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let resume_from = out.len() as u64;
+        let mut req = agent().get(url);
+        if resume_from > 0 {
+            req = req.header("Range", &format!("bytes={resume_from}-"));
         }
-        out.extend_from_slice(&buf[..n]);
-        progress.done.store(out.len() as u64, Relaxed);
+        let mut resp = match req.call() {
+            Ok(r) => r,
+            Err(e) => {
+                let retryable = rustudio_account::http::is_transient_ureq_error(&e);
+                last_err = format!("{url}: {e}");
+                if !retryable || attempt == MAX_ATTEMPTS {
+                    return Err(last_err);
+                }
+                std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 416 && resume_from > 0 {
+            out.clear();
+            expected_total = 0;
+            progress.done.store(0, Relaxed);
+            continue;
+        }
+        if rustudio_account::http::is_transient_status(status) && attempt < MAX_ATTEMPTS {
+            last_err = format!("{url}: HTTP {status}");
+            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
+            continue;
+        }
+        if status != 200 && status != 206 {
+            return Err(format!("{url}: HTTP {status}"));
+        }
+
+        let content_len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        if status == 200 {
+            out.clear();
+            expected_total = content_len;
+            if expected_total > 0 {
+                out.reserve(expected_total.min(64 * 1024 * 1024) as usize);
+            }
+            progress.total.store(expected_total, Relaxed);
+            progress.done.store(0, Relaxed);
+        } else if expected_total == 0 && content_len > 0 {
+            expected_total = resume_from + content_len;
+            progress.total.store(expected_total, Relaxed);
+        }
+
+        let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut dropped = false;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    progress.done.store(out.len() as u64, Relaxed);
+                }
+                Err(e) => {
+                    last_err = format!("{url}: {e}");
+                    if !rustudio_account::http::is_transient_io_error(&e) || attempt == MAX_ATTEMPTS {
+                        return Err(last_err);
+                    }
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+
+        if !dropped && (expected_total == 0 || out.len() as u64 >= expected_total) {
+            return Ok(out);
+        }
+        if attempt == MAX_ATTEMPTS {
+            return Err(if last_err.is_empty() {
+                format!("{url}: incomplete download ({}/{expected_total} bytes)", out.len())
+            } else {
+                last_err
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1).min(3)));
     }
-    Ok(out)
+    Err(last_err)
 }
 
 /// A release version that orders like semver for the tags rustudio uses:

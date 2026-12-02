@@ -396,8 +396,11 @@ fn finish_button(ui: &mut egui::Ui, width: f32, pal: &theme::ThemePalette) -> eg
 fn http_agent() -> ureq::Agent {
     rustudio_account::http::agent(
         ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .timeout_connect(Some(rustudio_account::http::CONNECT_TIMEOUT))
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_idle_connections_per_host(rustudio_account::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+            .max_idle_connections(rustudio_account::http::MAX_IDLE_CONNECTIONS)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build(),
     )
@@ -405,11 +408,20 @@ fn http_agent() -> ureq::Agent {
 
 fn fetch_release_for_version(current_version: &str) -> Option<ChangelogRelease> {
     let url = std::env::var("RUSTUDIO_CHANGELOG_URL").unwrap_or_else(|_| RELEASES_FEED.into());
-    let mut resp = http_agent()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()?;
+    let mut resp = rustudio_account::http::retry_idempotent(
+        None,
+        |_| {
+            http_agent()
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .call()
+        },
+        |r| Some(r.status().as_u16()),
+    )
+    .ok()?;
+    if !(200..300).contains(&resp.status().as_u16()) {
+        return None;
+    }
     let bytes = resp
         .body_mut()
         .with_config()

@@ -114,7 +114,7 @@ impl QuicTarget {
                 .address
                 .parse()
                 .map_err(|_| NetError::JoinScript("bad UDMUX address".into()))?;
-            let addr = std::net::SocketAddr::new(ip, if e.port != 0 { e.port } else { port });
+            let addr = std::net::SocketAddr::new(ip, port);
             if !relays.contains(&addr) {
                 relays.push(addr);
             }
@@ -370,14 +370,15 @@ mod tests {
         let js = JoinScript::parse(
             r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
                 "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
-                "UdmuxEndpoints":[{"Address":"128.116.63.33","Port":64852},{"Address":"128.116.63.34","Port":64853}],
+                "UdmuxEndpoints":[{"Address":"128.116.63.33","Port":53640},{"Address":"128.116.63.34","Port":53641}],
                 "NetStackConfig":"{\"pubKey\":\"\",\"port\":64852,\"caps\":\"\",\"certHashes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]}"}"#,
         )
         .unwrap();
         let all = QuicTarget::all_from_join(&js).unwrap();
         assert_eq!(all.len(), 2);
+        // QUIC relays MUST always use NetStackPort (64852), never the RakNet UdmuxEndpoints Port (53640/53641).
         assert_eq!(all[0].relay.to_string(), "128.116.63.33:64852");
-        assert_eq!(all[1].relay.to_string(), "128.116.63.34:64853");
+        assert_eq!(all[1].relay.to_string(), "128.116.63.34:64852");
     }
 
     #[test]

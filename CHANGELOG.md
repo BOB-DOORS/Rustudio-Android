@@ -116,6 +116,12 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
   - Fixed `create_experience` to retry universe metadata PATCHes and also rename the newly created `rootPlaceId` so new experiences and start places no longer remain `"Baseplate"` or `"<user>'s Place: <number>"`.
   - Protected newly created subplaces in `AssetManager` (`pending_edits`) against immediate lagging read-replica refreshes, preferred custom experience names over stale placeholder root-place names in `CloudApi::resolve()` and Start Page `Recent` cards, and synced experience/place renames live across open tabs, `PlaceCache` (`recent.json`), and Start Page lists.
 
+- **Team Create QUIC Relay Port Fix (`crates/rustudio-net/src/transport.rs`)**:
+  - Fixed `QuicTarget::all_from_join` to always connect UDMUX QUIC relays on `NetStackPort` instead of the RakNet `UdmuxEndpoints[].Port`, resolving the `"Connecting to the server"` hang across all Team Create places.
+- **glTF/GLB Skinned Rig World-Space Rest Pose & Small-Triangle Fix (`src/export_3d.rs`)**:
+  - Evaluated skinned glTF/GLB vertices in true glTF world rest space (`world_xform[joint] * inverseBindMatrix`) with exact rigid-body `Bone.CFrame` relative transforms (`parent_rot^T * (pos - parent_pos)`), eliminating 50x scale explosions, rest-pose bone drift, and backface-culled invisible meshes on scaled armatures (such as `granny_7.glb` and Blender/Mixamo/Sketchfab rigs).
+  - Lowered the degenerate-triangle area threshold from `1e-14` to `1e-24` so small-scale model geometry is never culled during import.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

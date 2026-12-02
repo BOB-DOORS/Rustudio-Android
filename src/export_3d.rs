@@ -1545,14 +1545,13 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 continue;
             };
             let Some(mesh) = meshes.get(mesh_idx) else { continue };
-            let skin_bones = node
+            let parsed_skin = node
                 .get("skin")
                 .and_then(|v| v.as_u64())
                 .and_then(|si| parsed_skins.get(si as usize))
-                .filter(|s| !s.bones.is_empty())
-                .map(|s| s.bones.as_slice());
-            let rigid_attach = if skin_bones.is_none() {
-                find_rigid_joint_attachment(ni, &node_parents, &world_xforms, &parsed_skins)
+                .filter(|s| !s.bones.is_empty());
+            let rigid_attach = if parsed_skin.is_none() {
+                find_rigid_joint_attachment(ni, &node_parents, &parsed_skins)
             } else {
                 None
             };
@@ -1606,7 +1605,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                             &inst_name,
                             ni,
                             inst_world,
-                            skin_bones,
+                            parsed_skin,
                             rigid_attach.as_ref(),
                             &mut out,
                         )?;
@@ -1624,7 +1623,7 @@ pub fn parse_gltf(path: &Path, bytes: &[u8]) -> Result<Vec<ImportedMesh>, String
                 &name,
                 ni,
                 world,
-                skin_bones,
+                parsed_skin,
                 rigid_attach.as_ref(),
                 &mut out,
             )?;
@@ -1702,7 +1701,9 @@ fn mat4_to_rot_pos(m: Mat4) -> (Mat3, Vec3) {
 
 struct ParsedGltfSkin {
     bones: Vec<ImportedBone>,
-    bind_mats: Vec<Mat4>,
+    /// Per-joint rest-pose skinning matrices (`world_xform[joint] * ibm[joint]`)
+    /// that map raw mesh vertices into glTF world space at rest pose.
+    rest_skin_mats: Vec<Mat4>,
     joint_to_bone: HashMap<usize, usize>,
     orig_joint_count: usize,
 }
@@ -1711,7 +1712,7 @@ impl ParsedGltfSkin {
     fn empty() -> Self {
         Self {
             bones: Vec::new(),
-            bind_mats: Vec::new(),
+            rest_skin_mats: Vec::new(),
             joint_to_bone: HashMap::new(),
             orig_joint_count: 0,
         }
@@ -1721,13 +1722,11 @@ impl ParsedGltfSkin {
 struct RigidJointAttachment {
     bones: Vec<ImportedBone>,
     target_bone: u16,
-    bind_from_world: Mat4,
 }
 
 fn find_rigid_joint_attachment(
     node_idx: usize,
     node_parents: &HashMap<usize, usize>,
-    world_xforms: &HashMap<usize, Mat4>,
     parsed_skins: &[ParsedGltfSkin],
 ) -> Option<RigidJointAttachment> {
     if parsed_skins.is_empty() {
@@ -1759,25 +1758,16 @@ fn find_rigid_joint_attachment(
                     for (new_idx, &orig_idx) in chain_indices.iter().enumerate() {
                         let mut bone = skin.bones[orig_idx].clone();
                         bone.parent = if new_idx == 0 { None } else { Some(new_idx - 1) };
+                        if new_idx == 0 {
+                            bone.local_rot = bone.rot;
+                            bone.local_pos = bone.pos;
+                        }
                         chain_bones.push(bone);
                     }
                     let target_bone = (chain_bones.len() - 1) as u16;
-                    let bind_from_world = match (
-                        skin.bind_mats.get(bi).copied(),
-                        world_xforms.get(&ni).copied(),
-                    ) {
-                        (Some(bind_m), Some(joint_w))
-                            if joint_w.determinant().abs() > 1e-12
-                                && bind_m.determinant().abs() > 1e-12 =>
-                        {
-                            bind_m * joint_w.inverse()
-                        }
-                        _ => Mat4::IDENTITY,
-                    };
                     return Some(RigidJointAttachment {
                         bones: chain_bones,
                         target_bone,
-                        bind_from_world,
                     });
                 }
             }
@@ -1864,19 +1854,28 @@ fn parse_gltf_skin_bones(
         }
     }
 
-    let mut bind_mats: Vec<Mat4> = Vec::with_capacity(bone_nodes.len());
+    // Evaluate all bones in glTF world rest space so weighted joints, unweighted
+    // skeleton ancestors, and rigid bone-child props share one consistent space.
+    // Per glTF 2.0 spec, skinned vertices transform into world rest space via
+    // `world_xform[joint] * inverseBindMatrix[joint]`.
+    let mut world_rots: Vec<Mat3> = Vec::with_capacity(bone_nodes.len());
+    let mut world_poss: Vec<Vec3> = Vec::with_capacity(bone_nodes.len());
+    let mut rest_skin_mats: Vec<Mat4> = Vec::with_capacity(orig_joint_count);
     for (bi, &ni) in bone_nodes.iter().enumerate() {
-        let bind_m = if bi < orig_joint_count {
-            ibms.as_ref()
-                .and_then(|arr| arr.get(bi).copied())
-                .filter(|m| m.determinant().abs() > 1e-12)
-                .map(|m| m.inverse())
-                .or_else(|| world_xforms.get(&ni).copied())
-                .unwrap_or(Mat4::IDENTITY)
-        } else {
-            world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY)
-        };
-        bind_mats.push(bind_m);
+        let world_m = world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY);
+        let (rot, pos) = mat4_to_rot_pos(world_m);
+        world_rots.push(rot);
+        world_poss.push(pos);
+        if bi < orig_joint_count {
+            let rest_m = match ibms.as_ref().and_then(|arr| arr.get(bi).copied()) {
+                Some(ibm) if ibm.is_finite() => {
+                    let m = world_m * ibm;
+                    if m.is_finite() { m } else { Mat4::IDENTITY }
+                }
+                _ => Mat4::IDENTITY,
+            };
+            rest_skin_mats.push(rest_m);
+        }
     }
 
     let mut bones = Vec::with_capacity(bone_nodes.len());
@@ -1907,13 +1906,18 @@ fn parse_gltf_skin_bones(
             cur = p_node;
         }
 
-        let bind_m = bind_mats[bi];
-        let (rot, pos) = mat4_to_rot_pos(bind_m);
-        let local_m = match parent_bone {
-            Some(pi) if bind_mats[pi].determinant().abs() > 1e-12 => bind_mats[pi].inverse() * bind_m,
-            _ => bind_m,
+        let rot = world_rots[bi];
+        let pos = world_poss[bi];
+        // Compute exact rigid-body relative transforms so Roblox `Bone.CFrame`
+        // hierarchy composition reproduces `(rot, pos)` at rest pose with zero
+        // scale drift (even when glTF armature nodes carry non-unit scales).
+        let (local_rot, local_pos) = match parent_bone {
+            Some(pi) => {
+                let p_rot_t = world_rots[pi].transpose();
+                (p_rot_t * rot, p_rot_t * (pos - world_poss[pi]))
+            }
+            None => (rot, pos),
         };
-        let (local_rot, local_pos) = mat4_to_rot_pos(local_m);
         bones.push(ImportedBone {
             name,
             parent: parent_bone,
@@ -1925,7 +1929,7 @@ fn parse_gltf_skin_bones(
     }
     ParsedGltfSkin {
         bones,
-        bind_mats,
+        rest_skin_mats,
         joint_to_bone,
         orig_joint_count,
     }
@@ -2126,7 +2130,7 @@ fn extract_gltf_mesh(
     base_name: &str,
     _idx: usize,
     world: Mat4,
-    skin_bones: Option<&[ImportedBone]>,
+    parsed_skin: Option<&ParsedGltfSkin>,
     rigid_attach: Option<&RigidJointAttachment>,
     out: &mut Vec<ImportedMesh>,
 ) -> Result<(), String> {
@@ -2273,26 +2277,99 @@ fn extract_gltf_mesh(
                 (raw_pos, raw_norm, raw_uv, raw_col, raw_joints, raw_weights, indices)
             };
 
-        let is_skinned = skin_bones.is_some() && raw_joints.is_some() && raw_weights.is_some();
-        // Per glTF 2.0 spec, skinned meshes ignore the mesh node's transform and
-        // preserve bind-space vertex positions so inverseBindMatrices align.
-        // Rigid meshes parented under a skin joint are transformed into the
-        // joint's bind space so they follow that bone rigidly during animation.
-        let eff_world = if is_skinned {
-            Mat4::IDENTITY
-        } else if let Some(ra) = rigid_attach {
-            ra.bind_from_world * world
+        let skin_bones = parsed_skin.map(|s| s.bones.as_slice());
+        let is_skinned = parsed_skin.is_some() && raw_joints.is_some() && raw_weights.is_some();
+        // Precompute world-space vertex positions (and optional normals) once per
+        // vertex: for skinned meshes evaluate glTF 2.0 rest-pose skinning
+        // `sum_k w_k * (world_xform[j_k] * ibm[j_k]) * v`; for static and
+        // rigid-joint-attached meshes apply the node's world transform.
+        let mut world_pos: Vec<Vec3> = Vec::with_capacity(raw_pos.len());
+        let mut world_norm: Option<Vec<Vec3>> = raw_norm.as_ref().map(|n| Vec::with_capacity(n.len()));
+        let flip_winding = if is_skinned {
+            let rest_mats = &parsed_skin.unwrap().rest_skin_mats;
+            let joints_slice = raw_joints.as_ref().unwrap();
+            let weights_slice = raw_weights.as_ref().unwrap();
+            let mut neg_det_votes = 0usize;
+            let mut pos_det_votes = 0usize;
+            for vi in 0..raw_pos.len() {
+                let rp = raw_pos[vi];
+                if !rp.is_finite() {
+                    world_pos.push(Vec3::NAN);
+                    if let Some(wn) = world_norm.as_mut() {
+                        wn.push(Vec3::ZERO);
+                    }
+                    continue;
+                }
+                let j = joints_slice.get(vi).copied().unwrap_or([0; 4]);
+                let w = weights_slice.get(vi).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                let w_sum: f32 = w.iter().copied().filter(|x| x.is_finite() && *x > 0.0).sum();
+                let m_skin = if w_sum > 1e-6 {
+                    let mut acc = Mat4::ZERO;
+                    for k in 0..4 {
+                        if w[k].is_finite() && w[k] > 0.0 {
+                            let jm = rest_mats.get(j[k] as usize).copied().unwrap_or(Mat4::IDENTITY);
+                            acc += jm * (w[k] / w_sum);
+                        }
+                    }
+                    if acc.is_finite() { acc } else { Mat4::IDENTITY }
+                } else {
+                    rest_mats.first().copied().unwrap_or(Mat4::IDENTITY)
+                };
+                let m3 = Mat3::from_mat4(m_skin);
+                let det3 = m3.determinant();
+                if det3.is_finite() {
+                    if det3 < 0.0 { neg_det_votes += 1; } else { pos_det_votes += 1; }
+                }
+                world_pos.push(m_skin.transform_point3(rp));
+                if let Some(wn) = world_norm.as_mut() {
+                    let n_out = raw_norm
+                        .as_ref()
+                        .and_then(|ns| ns.get(vi).copied())
+                        .filter(|n| n.is_finite())
+                        .map(|n| {
+                            let nm = if det3.is_finite() && det3.abs() > 1e-18 {
+                                m3.inverse().transpose()
+                            } else {
+                                m3
+                            };
+                            nm * n
+                        })
+                        .filter(|n| n.is_finite() && n.length_squared() > 1e-18)
+                        .map(|n| n.normalize())
+                        .unwrap_or(Vec3::ZERO);
+                    wn.push(n_out);
+                }
+            }
+            neg_det_votes > pos_det_votes
         } else {
-            world
+            let m3 = Mat3::from_mat4(world);
+            let det3 = m3.determinant();
+            let normal_mat = if det3.is_finite() && det3.abs() > 1e-18 {
+                m3.inverse().transpose()
+            } else {
+                Mat3::IDENTITY
+            };
+            for vi in 0..raw_pos.len() {
+                let rp = raw_pos[vi];
+                if rp.is_finite() {
+                    world_pos.push(world.transform_point3(rp));
+                } else {
+                    world_pos.push(Vec3::NAN);
+                }
+                if let Some(wn) = world_norm.as_mut() {
+                    let n_out = raw_norm
+                        .as_ref()
+                        .and_then(|ns| ns.get(vi).copied())
+                        .filter(|n| n.is_finite())
+                        .map(|n| normal_mat * n)
+                        .filter(|n| n.is_finite() && n.length_squared() > 1e-18)
+                        .map(|n| n.normalize())
+                        .unwrap_or(Vec3::ZERO);
+                    wn.push(n_out);
+                }
+            }
+            det3.is_finite() && det3 < 0.0
         };
-        let m3 = Mat3::from_mat4(eff_world);
-        let det3 = m3.determinant();
-        let normal_mat = if det3.is_finite() && det3.abs() > 1e-12 {
-            m3.inverse().transpose()
-        } else {
-            Mat3::IDENTITY
-        };
-        let flip_winding = det3.is_finite() && det3 < 0.0;
 
         // Expand TRIANGLES (4), TRIANGLE_STRIP (5), or TRIANGLE_FAN (6) into triangle index triples.
         let mut tri_indices: Vec<[usize; 3]> = Vec::new();
@@ -2357,26 +2434,20 @@ fn extract_gltf_mesh(
         // across all valid non-degenerate triangles (for indexed meshes this
         // produces smooth shading; for non-indexed meshes each vertex belongs
         // to one triangle so it yields exact unit flat normals).
-        let smooth_normals: Option<Vec<Vec3>> = if raw_norm.is_none() {
-            let mut acc = vec![Vec3::ZERO; raw_pos.len()];
+        let smooth_normals: Option<Vec<Vec3>> = if world_norm.is_none() {
+            let mut acc = vec![Vec3::ZERO; world_pos.len()];
             for &[a0, a1, a2] in &tri_indices {
                 let [i0, i1, i2] = if flip_winding { [a0, a2, a1] } else { [a0, a1, a2] };
-                if i0 >= raw_pos.len() || i1 >= raw_pos.len() || i2 >= raw_pos.len() {
+                if i0 >= world_pos.len() || i1 >= world_pos.len() || i2 >= world_pos.len() {
                     continue;
                 }
-                let (rp0, rp1, rp2) = (raw_pos[i0], raw_pos[i1], raw_pos[i2]);
-                if !rp0.is_finite() || !rp1.is_finite() || !rp2.is_finite() {
-                    continue;
-                }
-                let p0 = eff_world.transform_point3(rp0);
-                let p1 = eff_world.transform_point3(rp1);
-                let p2 = eff_world.transform_point3(rp2);
+                let (p0, p1, p2) = (world_pos[i0], world_pos[i1], world_pos[i2]);
                 if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
                     continue;
                 }
                 let cross = (p1 - p0).cross(p2 - p0);
                 let area2_sq = cross.length_squared();
-                if area2_sq.is_finite() && area2_sq > 1e-14 {
+                if area2_sq.is_finite() && area2_sq > 1e-24 {
                     acc[i0] += cross;
                     acc[i1] += cross;
                     acc[i2] += cross;
@@ -2384,7 +2455,7 @@ fn extract_gltf_mesh(
             }
             for n in &mut acc {
                 let len_sq = n.length_squared();
-                if len_sq.is_finite() && len_sq > 1e-14 {
+                if len_sq.is_finite() && len_sq > 1e-24 {
                     *n /= len_sq.sqrt();
                 } else {
                     *n = Vec3::ZERO;
@@ -2397,34 +2468,25 @@ fn extract_gltf_mesh(
 
         for [a0, a1, a2] in tri_indices {
             let [i0, i1, i2] = if flip_winding { [a0, a2, a1] } else { [a0, a1, a2] };
-            if i0 >= raw_pos.len() || i1 >= raw_pos.len() || i2 >= raw_pos.len() {
+            if i0 >= world_pos.len() || i1 >= world_pos.len() || i2 >= world_pos.len() {
                 continue;
             }
-            let (rp0, rp1, rp2) = (raw_pos[i0], raw_pos[i1], raw_pos[i2]);
-            if !rp0.is_finite() || !rp1.is_finite() || !rp2.is_finite() {
-                continue;
-            }
-            let p0 = eff_world.transform_point3(rp0);
-            let p1 = eff_world.transform_point3(rp1);
-            let p2 = eff_world.transform_point3(rp2);
+            let (p0, p1, p2) = (world_pos[i0], world_pos[i1], world_pos[i2]);
             if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
                 continue;
             }
             let cross = (p1 - p0).cross(p2 - p0);
             let area2_sq = cross.length_squared();
-            if !area2_sq.is_finite() || area2_sq <= 1e-14 {
+            if !area2_sq.is_finite() || area2_sq <= 1e-24 {
                 continue;
             }
             let flat_n = cross / area2_sq.sqrt();
             positions.extend_from_slice(&[p0, p1, p2]);
             for &vi in &[i0, i1, i2] {
-                let n = raw_norm
+                let n = world_norm
                     .as_ref()
                     .and_then(|ns| ns.get(vi).copied())
-                    .filter(|n| n.is_finite())
-                    .map(|n| normal_mat * n)
                     .filter(|n| n.is_finite() && n.length_squared() > 1e-12)
-                    .map(|n| n.normalize())
                     .or_else(|| {
                         smooth_normals
                             .as_ref()
@@ -3822,15 +3884,32 @@ mod gltf_import_tests {
                 .corner_weights
                 .iter()
                 .all(|w| *w == [1.0, 0.0, 0.0, 0.0]));
-            // Verify vertices are in bind space near Granny's right hand (not stranded at 0.0002x world scale).
+            // Verify vertices and bones are in realistic glTF world space near Granny's right hand.
             let centroid = m.positions.iter().copied().fold(Vec3::ZERO, |a, b| a + b)
                 / (m.positions.len() as f32);
             let hand_pos = skin.bones[target_idx].pos;
             let dist = (centroid - hand_pos).length();
             assert!(
-                dist < 150.0,
+                dist < 3.0,
                 "{bat_name} centroid {centroid:?} too far ({dist}) from Bip01 R Hand_046 {hand_pos:?}"
             );
+            // Verify rigid-body Bone.CFrame composition matches every bone's world bind pose.
+            let mut composed_rot = vec![Mat3::IDENTITY; skin.bones.len()];
+            let mut composed_pos = vec![Vec3::ZERO; skin.bones.len()];
+            for (bi, b) in skin.bones.iter().enumerate() {
+                if let Some(pi) = b.parent {
+                    composed_rot[bi] = composed_rot[pi] * b.local_rot;
+                    composed_pos[bi] = composed_pos[pi] + composed_rot[pi] * b.local_pos;
+                } else {
+                    composed_rot[bi] = b.rot;
+                    composed_pos[bi] = b.pos;
+                }
+                assert!(
+                    (composed_pos[bi] - b.pos).length() < 1e-3,
+                    "{bat_name} bone {} composed pos {:?} != bind pos {:?}",
+                    b.name, composed_pos[bi], b.pos
+                );
+            }
         }
 
         for head_prop in ["Hair_HairMap1_0", "Eyes_Eye_0"] {

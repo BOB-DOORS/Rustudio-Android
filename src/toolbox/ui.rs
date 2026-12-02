@@ -718,11 +718,13 @@ impl Editor {
                 ui.horizontal(|ui| {
                     for t in tiles.iter() {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(104.0, 104.0), Sense::click());
+                        let pal = current_pal();
                         let c = Color32::from_rgb((t.color >> 16) as u8, (t.color >> 8) as u8, t.color as u8);
                         ui.painter().rect_filled(r, 6.0, if resp.hovered() { c.gamma_multiply(1.25) } else { c });
-                        let g = clipped(ui, t.label, bold(13.0), Color32::WHITE, r.width() - 16.0, 2);
-                        ui.painter().galley(r.min + Vec2::new(8.0, 8.0), g, Color32::WHITE);
-                        icon(ui.painter(), Rect::from_center_size(r.center() + Vec2::new(10.0, 14.0), Vec2::splat(38.0)), if title.starts_with("SFX") { "volume" } else { "music" }, Color32::from_white_alpha(170));
+                        let fg = pal.text_on_accent;
+                        let g = clipped(ui, t.label, bold(13.0), fg, r.width() - 16.0, 2);
+                        ui.painter().galley(r.min + Vec2::new(8.0, 8.0), g, fg);
+                        icon(ui.painter(), Rect::from_center_size(r.center() + Vec2::new(10.0, 14.0), Vec2::splat(38.0)), if title.starts_with("SFX") { "volume" } else { "music" }, fg.gamma_multiply(0.67));
                         if resp.clicked() {
                             cmds.push(Cmd::Nav(Nav::Results { cat: "audio".into(), query: String::new(), tile: Some(t.key.into()) }));
                         }
@@ -1488,8 +1490,9 @@ impl Editor {
                 let playing = self.toolbox.player.playing == Some(id) && !self.toolbox.player.paused;
                 let pr = Rect::from_center_size(r.center(), Vec2::splat(56.0));
                 let pb = ui.interact(pr, ui.id().with(("tbbigplay", id)), Sense::click());
-                ui.painter().circle_filled(pr.center(), 28.0, if pb.hovered() { current_pal().accent } else { current_pal().overlay_scrim });
-                icon(ui.painter(), pr.shrink(14.0), if self.toolbox.player.loading == Some(id) { "dots" } else if playing { "player-pause-filled" } else { "player-play-filled" }, Color32::WHITE);
+                let pal = current_pal();
+                ui.painter().circle_filled(pr.center(), 28.0, if pb.hovered() { pal.accent } else { pal.overlay_scrim });
+                icon(ui.painter(), pr.shrink(14.0), if self.toolbox.player.loading == Some(id) { "dots" } else if playing { "player-pause-filled" } else { "player-play-filled" }, pal.text_on_accent);
                 if pb.clicked() {
                     cmds.push(if playing { Cmd::Pause(id) } else { Cmd::Play(id) });
                 }
@@ -1507,9 +1510,10 @@ impl Editor {
                 }
             }
             Kind::Video => {
-                ui.painter().circle_filled(r.center(), 26.0, current_pal().overlay_scrim);
-                icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(26.0)), "player-play-filled", Color32::WHITE);
-                ui.painter().text(r.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Video", FontId::proportional(11.0), current_pal().text);
+                let pal = current_pal();
+                ui.painter().circle_filled(r.center(), 26.0, pal.overlay_scrim);
+                icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(26.0)), "player-play-filled", pal.text_on_accent);
+                ui.painter().text(r.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Video", FontId::proportional(11.0), pal.text);
             }
             _ => {}
         }
@@ -1899,7 +1903,7 @@ impl Editor {
         let r = Rect::from_min_size(pos + Vec2::new(8.0, 8.0), Vec2::splat(56.0));
         painter.rect_filled(r, 4.0, current_pal().card.gamma_multiply(0.9));
         if let Thumb::Ready(t) = t {
-            painter.image(t.id(), r.shrink(3.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(220));
+            painter.image(t.id(), r.shrink(3.0), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE.gamma_multiply(0.86));
         }
         if !ctx.input(|i| i.pointer.any_down()) {
             // Released outside a drop target.
@@ -2018,7 +2022,8 @@ fn signed_out(ui: &mut egui::Ui, cmds: &mut Vec<Cmd>) {
         ui.label(egui::RichText::new("Sign in to use the Toolbox").font(bold(14.0)).color(current_pal().text));
         ui.add(egui::Label::new(egui::RichText::new("Browse the Creator Store, your inventory and your creations after you sign in to Roblox.").size(12.5).color(current_pal().text_muted)).wrap());
         ui.add_space(8.0);
-        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(Color32::WHITE)).fill(current_pal().accent)).clicked() {
+        let pal = current_pal();
+        if ui.add(egui::Button::new(egui::RichText::new("Sign In").color(pal.text_on_accent)).fill(pal.accent)).clicked() {
             cmds.push(Cmd::SignIn);
         }
     });

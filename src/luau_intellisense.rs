@@ -32,19 +32,37 @@ pub enum AcKind {
 
 impl AcKind {
     pub fn badge(self) -> (&'static str, Color32) {
-        match self {
-            AcKind::Child => ("ch", Color32::from_rgb(92, 198, 255)),
-            AcKind::Service => ("sv", Color32::from_rgb(78, 168, 255)),
-            AcKind::Property => ("pr", Color32::from_rgb(106, 178, 255)),
-            AcKind::Method => ("fn", Color32::from_rgb(198, 134, 245)),
-            AcKind::Event => ("ev", Color32::from_rgb(245, 188, 78)),
-            AcKind::Enum => ("en", Color32::from_rgb(235, 148, 82)),
-            AcKind::Class => ("cl", Color32::from_rgb(86, 206, 178)),
-            AcKind::Keyword => ("kw", Color32::from_rgb(248, 109, 124)),
-            AcKind::Stdlib => ("lib", Color32::from_rgb(132, 214, 247)),
-            AcKind::Global => ("gl", Color32::from_rgb(132, 214, 247)),
-            AcKind::Local => ("var", Color32::from_rgb(220, 224, 232)),
-            AcKind::Plugin => ("plg", Color32::from_rgb(160, 220, 140)),
+        let pal = crate::studio_ui::theme::current();
+        if pal.is_light {
+            match self {
+                AcKind::Child => ("ch", Color32::from_rgb(16, 126, 194)),
+                AcKind::Service => ("sv", Color32::from_rgb(24, 102, 204)),
+                AcKind::Property => ("pr", Color32::from_rgb(32, 112, 196)),
+                AcKind::Method => ("fn", Color32::from_rgb(134, 64, 196)),
+                AcKind::Event => ("ev", Color32::from_rgb(176, 114, 10)),
+                AcKind::Enum => ("en", Color32::from_rgb(184, 92, 22)),
+                AcKind::Class => ("cl", Color32::from_rgb(16, 138, 114)),
+                AcKind::Keyword => ("kw", Color32::from_rgb(194, 42, 74)),
+                AcKind::Stdlib => ("lib", Color32::from_rgb(18, 124, 168)),
+                AcKind::Global => ("gl", Color32::from_rgb(18, 124, 168)),
+                AcKind::Local => ("var", pal.text_muted),
+                AcKind::Plugin => ("plg", Color32::from_rgb(56, 138, 48)),
+            }
+        } else {
+            match self {
+                AcKind::Child => ("ch", Color32::from_rgb(92, 198, 255)),
+                AcKind::Service => ("sv", Color32::from_rgb(78, 168, 255)),
+                AcKind::Property => ("pr", Color32::from_rgb(106, 178, 255)),
+                AcKind::Method => ("fn", Color32::from_rgb(198, 134, 245)),
+                AcKind::Event => ("ev", Color32::from_rgb(245, 188, 78)),
+                AcKind::Enum => ("en", Color32::from_rgb(235, 148, 82)),
+                AcKind::Class => ("cl", Color32::from_rgb(86, 206, 178)),
+                AcKind::Keyword => ("kw", Color32::from_rgb(248, 109, 124)),
+                AcKind::Stdlib => ("lib", Color32::from_rgb(132, 214, 247)),
+                AcKind::Global => ("gl", Color32::from_rgb(132, 214, 247)),
+                AcKind::Local => ("var", pal.text),
+                AcKind::Plugin => ("plg", Color32::from_rgb(160, 220, 140)),
+            }
         }
     }
 }

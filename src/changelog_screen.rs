@@ -955,11 +955,7 @@ fn append_span_to_job(
     base_color: Color32,
     pal: &theme::ThemePalette,
 ) {
-    let strong_color = if pal.is_light {
-        Color32::from_rgb(0x0F, 0x17, 0x2A)
-    } else {
-        Color32::WHITE
-    };
+    let strong_color = pal.text;
 
     match span {
         MdSpan::Text(s) => {

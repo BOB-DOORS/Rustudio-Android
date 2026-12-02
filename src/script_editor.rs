@@ -909,9 +909,19 @@ fn highlight_with_matches(
                 let m = &matches[mj];
                 if a >= m.start && z <= m.end && m.start != m.end {
                     match_bg = Some(if active_match == Some(mj) {
-                        Color32::from_rgba_unmultiplied(235, 165, 50, 120)
+                        Color32::from_rgba_unmultiplied(
+                            pal.warning.r(),
+                            pal.warning.g(),
+                            pal.warning.b(),
+                            if pal.is_light { 135 } else { 115 },
+                        )
                     } else {
-                        Color32::from_rgba_unmultiplied(220, 190, 70, 55)
+                        Color32::from_rgba_unmultiplied(
+                            pal.warning.r(),
+                            pal.warning.g(),
+                            pal.warning.b(),
+                            if pal.is_light { 70 } else { 55 },
+                        )
                     });
                     break;
                 }
@@ -2681,7 +2691,12 @@ impl Editor {
                                         ui.painter().rect_filled(
                                             badge_rect,
                                             3.0,
-                                            badge_color.linear_multiply(0.22),
+                                            Color32::from_rgba_unmultiplied(
+                                                badge_color.r(),
+                                                badge_color.g(),
+                                                badge_color.b(),
+                                                if pal.is_light { 36 } else { 56 },
+                                            ),
                                         );
                                         ui.painter().text(
                                             badge_rect.center(),

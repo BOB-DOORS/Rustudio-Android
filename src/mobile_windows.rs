@@ -158,13 +158,21 @@ pub struct FloatingWindowState {
     pub min_size: [f32; 2],
     /// Whether the window is currently collapsed to a compact title strip.
     pub collapsed: bool,
-    /// Whether the window is minimized to the bottom minimized bar.
+    /// Whether the window is minimized to its side-edge collapse rail.
     pub minimized: bool,
+    /// Remembered edge rail side (`Left`, `Right`, or `Bottom`) when minimized.
+    pub rail_side: Option<crate::panels::RailSide>,
     /// Monotonically increasing focus order (higher renders on top).
     pub z_order: u64,
 }
 
 impl FloatingWindowState {
+    /// Returns which edge rail (`Left`, `Right`, or `Bottom`) this window belongs to when minimized.
+    pub fn effective_rail_side(&self) -> crate::panels::RailSide {
+        self.rail_side
+            .unwrap_or_else(|| crate::panels::default_rail_side(self.tab.key()))
+    }
+
     /// Current visible dimensions, accounting for `collapsed` state.
     pub fn visible_size(&self, title_h: f32) -> Vec2 {
         if self.collapsed {
@@ -315,6 +323,8 @@ pub struct SavedFloatingWindow {
     pub collapsed: bool,
     #[serde(default)]
     pub minimized: bool,
+    #[serde(default)]
+    pub rail_side: Option<crate::panels::RailSide>,
     #[serde(default)]
     pub z_order: u64,
 }
@@ -725,6 +735,7 @@ impl MobileWindowManager {
             min_size: DEFAULT_MIN_SIZE,
             collapsed: false,
             minimized: false,
+            rail_side: Some(crate::panels::default_rail_side(tab.key())),
             z_order: z,
         };
         win.clamp_to_bounds(bounds, title_h);
@@ -867,6 +878,15 @@ impl MobileWindowManager {
             .collect()
     }
 
+    /// Lists currently minimized floating windows with their assigned edge rail side.
+    pub fn minimized_windows_with_side(&self) -> Vec<(String, String, Tab, crate::panels::RailSide)> {
+        self.windows
+            .iter()
+            .filter(|w| w.minimized)
+            .map(|w| (w.id.clone(), w.title.clone(), w.tab, w.effective_rail_side()))
+            .collect()
+    }
+
     /// Serializes all persistable floating windows for `layout.json`.
     ///
     /// Ephemeral tabs not represented in [`SavedTab`] (scripts and plugin widgets)
@@ -885,6 +905,7 @@ impl MobileWindowManager {
                     min_size: w.min_size,
                     collapsed: w.collapsed,
                     minimized: w.minimized,
+                    rail_side: w.rail_side,
                     z_order: w.z_order,
                 })
             })
@@ -933,6 +954,7 @@ impl MobileWindowManager {
                 min_size: [min_w, min_h],
                 collapsed: entry.collapsed,
                 minimized: entry.minimized,
+                rail_side: entry.rail_side,
                 z_order: entry.z_order,
             });
             mgr.preferred_height.insert(entry.id.clone(), size_h);
@@ -1106,10 +1128,34 @@ impl MobileWindowManager {
                         chevron_color,
                     );
 
-                    // Clipped window title text.
+                    // Tabler vector icon + clipped window title text.
                     let title_clip = painter.with_clip_rect(layout.title_text_rect);
+                    let has_tabler = ui.fonts_mut(|f| {
+                        f.families()
+                            .iter()
+                            .any(|fam| *fam == egui::FontFamily::Name("tabler".into()))
+                    });
+                    let text_x = if has_tabler {
+                        let icon_sz = if self.touch_mode { 14.0 } else { 13.0 };
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(
+                                layout.title_text_rect.min.x + icon_sz * 0.5,
+                                layout.title_text_rect.center().y,
+                            ),
+                            Vec2::splat(icon_sz),
+                        );
+                        rustudio_engine::ti::paint(
+                            &title_clip,
+                            icon_rect,
+                            self.windows[idx].tab.icon_name(),
+                            chevron_color,
+                        );
+                        layout.title_text_rect.min.x + icon_sz + 5.0
+                    } else {
+                        layout.title_text_rect.min.x
+                    };
                     title_clip.text(
-                        Pos2::new(layout.title_text_rect.min.x, layout.title_text_rect.center().y),
+                        Pos2::new(text_x, layout.title_text_rect.center().y),
                         Align2::LEFT_CENTER,
                         &self.windows[idx].title,
                         FontId::proportional(if self.touch_mode { 13.5 } else { 12.5 }),
@@ -1444,6 +1490,9 @@ impl MobileWindowManager {
         for min_idx in to_minimize {
             if let Some(w) = self.windows.get_mut(min_idx) {
                 self.title_press.remove(&w.id);
+                if w.rail_side.is_none() {
+                    w.rail_side = Some(crate::panels::default_rail_side(w.tab.key()));
+                }
                 w.minimized = true;
             }
         }
@@ -1529,6 +1578,7 @@ mod tests {
             min_size: DEFAULT_MIN_SIZE,
             collapsed: false,
             minimized: false,
+            rail_side: Some(crate::panels::RailSide::Right),
             z_order: 1,
         };
 
@@ -1797,5 +1847,29 @@ mod tests {
         mgr.close("properties");
         assert!(mgr.hit_rects().is_empty());
         assert!(mgr.drag_handle_rects().is_empty());
+    }
+
+    #[test]
+    fn minimized_floating_windows_report_assigned_rail_sides() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), bounds);
+        mgr.open_or_focus(Tab::Output, "Output".into(), bounds);
+
+        for w in mgr.windows_mut() {
+            w.minimized = true;
+        }
+        let mins = mgr.minimized_windows_with_side();
+        assert_eq!(mins.len(), 3);
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Explorer && *s == crate::panels::RailSide::Left));
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Properties && *s == crate::panels::RailSide::Right));
+        assert!(mins.iter().any(|(_, _, t, s)| *t == Tab::Output && *s == crate::panels::RailSide::Bottom));
+
+        // Round-trip through SavedFloatingWindow preserves rail_side.
+        let saved = mgr.to_saved();
+        let restored = MobileWindowManager::from_saved(&saved);
+        let restored_mins = restored.minimized_windows_with_side();
+        assert_eq!(restored_mins, mins);
     }
 }

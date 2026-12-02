@@ -1019,10 +1019,11 @@ impl Editor {
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);
         // Preview: a marker at the drop point (and the face for decals).
+        let pal = crate::studio_ui::theme::current();
         let painter = ui.painter_at(rect);
-        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::SELECT));
+        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, pal.accent));
         if let Some(a) = self.toolbox.asset(payload.0) {
-            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), rustudio_engine::theme::TEXT);
+            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), pal.text);
         }
         let released = ui.ctx().input(|i| i.pointer.any_released());
         if released || resp.dnd_release_payload::<ToolboxDrag>().is_some() {

@@ -40,13 +40,15 @@ pub enum Tab {
 /// Explorer's row height and indent.
 const ROW_H: f32 = 20.0;
 const INDENT: f32 = 14.0;
-const GREEN: Color32 = Color32::from_rgb(72, 199, 116);
-const ADD: Color32 = Color32::from_rgb(98, 196, 122);
-const MOD: Color32 = Color32::from_rgb(110, 168, 255);
-const DEL: Color32 = Color32::from_rgb(236, 104, 98);
-const ADD_BG: Color32 = Color32::from_rgb(30, 50, 38);
-const DEL_BG: Color32 = Color32::from_rgb(58, 32, 34);
-const LIVE: Color32 = Color32::from_rgb(196, 140, 30);
+
+fn contrast_on(bg: Color32, pal: &crate::studio_ui::theme::ThemePalette) -> Color32 {
+    let luma = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if luma > 165.0 {
+        if pal.is_light { pal.text } else { pal.canvas }
+    } else {
+        pal.text_on_accent
+    }
+}
 
 fn ago(t: std::time::Instant) -> String {
     let s = t.elapsed().as_secs();
@@ -59,11 +61,12 @@ fn ago(t: std::time::Instant) -> String {
 }
 
 fn status_color(s: Status) -> Color32 {
+    let pal = crate::studio_ui::theme::current();
     match s {
-        Status::Off => crate::studio_ui::theme::current().text_dim,
-        Status::Synced => GREEN,
-        Status::Pending => crate::studio_ui::theme::current().warning,
-        Status::Error => crate::studio_ui::theme::current().danger,
+        Status::Off => pal.text_dim,
+        Status::Synced => pal.success,
+        Status::Pending => pal.warning,
+        Status::Error => pal.danger,
     }
 }
 
@@ -73,17 +76,20 @@ fn plural(n: usize) -> &'static str {
 
 /// The letter and colour of a change.
 fn letter(kind: &str) -> (&'static str, Color32) {
+    let pal = crate::studio_ui::theme::current();
     match kind {
-        "create" => ("A", ADD),
-        "set" => ("M", MOD),
-        "replace" => ("R", crate::studio_ui::theme::current().warning),
-        _ => ("D", DEL),
+        "create" => ("A", pal.success),
+        "set" => ("M", pal.info),
+        "replace" => ("R", pal.warning),
+        _ => ("D", pal.danger),
     }
 }
 
 /// A small filled button (the one action that matters).
 fn accent_button(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(fill))
+    let pal = crate::studio_ui::theme::current();
+    let fg = contrast_on(fill, &pal);
+    ui.add(egui::Button::new(RichText::new(text).color(fg)).fill(fill))
 }
 
 /// The instance's own name from a dotted path.
@@ -269,11 +275,14 @@ impl Editor {
                     Some(p) => format!("Attach {}", project_label(&p)),
                     None => "Attach…".into(),
                 };
-                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(crate::studio_ui::theme::current().accent));
+                let pal = crate::studio_ui::theme::current();
+                let fg = contrast_on(pal.accent, &pal);
+                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(fg)).fill(pal.accent));
                 r.on_disabled_hover_text(blocked.map(|b| format!("Can't attach now: {b}")).unwrap_or_default()).clicked()
             }
             Action::Apply => {
-                let r = accent_button(ui, "Apply", if live { LIVE } else { crate::studio_ui::theme::current().accent });
+                let pal = crate::studio_ui::theme::current();
+                let r = accent_button(ui, "Apply", if live { pal.warning } else { pal.accent });
                 let r = if live { r.on_hover_text("Applies to the live Team Create place: every collaborator gets it") } else { r };
                 r.clicked()
             }
@@ -672,10 +681,11 @@ impl Editor {
             let name_end = painter.text(Pos2::new(x0 + 48.0, rect.center().y), egui::Align2::LEFT_CENTER, &name, FontId::proportional(13.0), if l.kind == "delete unknown" || l.kind == "delete" { crate::studio_ui::theme::current().text_dim } else { crate::studio_ui::theme::current().text }).max.x;
             let mut right = rect.max.x - 6.0;
             if let (true, Some(old), Some(new)) = (script, &l.old, &l.new) {
+                let pal = crate::studio_ui::theme::current();
                 let (plus, minus) = diff::stat(&diff::diff(old, new, 0));
-                let r = painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, format!("−{minus}"), FontId::proportional(11.5), DEL);
+                let r = painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, format!("−{minus}"), FontId::proportional(11.5), pal.danger);
                 right = r.min.x - 4.0;
-                painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, format!("+{plus}"), FontId::proportional(11.5), ADD);
+                painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, format!("+{plus}"), FontId::proportional(11.5), pal.success);
             } else if l.instances > 1 {
                 painter.text(Pos2::new(name_end + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{} inside", l.instances - 1), FontId::proportional(11.5), crate::studio_ui::theme::current().text_dim);
             }
@@ -703,11 +713,13 @@ impl Editor {
                         break;
                     }
                     budget -= 1;
+                    let pal = crate::studio_ui::theme::current();
+                    let diff_alpha = if pal.is_light { 0.14 } else { 0.18 };
                     let (t, fg, bg) = match r {
-                        Row::Same(t) => (format!("  {t}"), crate::studio_ui::theme::current().text_dim, Color32::TRANSPARENT),
-                        Row::Add(t) => (format!("+ {t}"), ADD, ADD_BG),
-                        Row::Del(t) => (format!("- {t}"), DEL, DEL_BG),
-                        Row::Fold(k) => (format!("  ⋯ {k} unchanged"), crate::studio_ui::theme::current().text_dim, Color32::TRANSPARENT),
+                        Row::Same(t) => (format!("  {t}"), pal.text_dim, Color32::TRANSPARENT),
+                        Row::Add(t) => (format!("+ {t}"), pal.success, pal.success.gamma_multiply(diff_alpha)),
+                        Row::Del(t) => (format!("- {t}"), pal.danger, pal.danger.gamma_multiply(diff_alpha)),
+                        Row::Fold(k) => (format!("  ⋯ {k} unchanged"), pal.text_dim, Color32::TRANSPARENT),
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
                     let painter = ui.painter_at(r);
@@ -862,7 +874,8 @@ impl Editor {
                 crate::icons::paint_class_icon(&painter, Rect::from_center_size(Pos2::new(x0 + 22.0, rect.center().y), Vec2::splat(16.0)), &m.class);
                 let name_end = painter.text(Pos2::new(x0 + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, leaf(rest), FontId::proportional(13.0), if m.has { crate::studio_ui::theme::current().text } else { crate::studio_ui::theme::current().text_dim }).max.x;
                 let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
-                painter.circle_filled(dot, 3.5, if m.has { GREEN } else { crate::studio_ui::theme::current().warning });
+                let pal = crate::studio_ui::theme::current();
+                painter.circle_filled(dot, 3.5, if m.has { pal.success } else { pal.warning });
                 let disk = painter.layout_no_wrap(m.disk.clone(), FontId::proportional(12.0), crate::studio_ui::theme::current().text_dim);
                 let room = dot.x - 10.0 - (name_end + 12.0);
                 if room > 30.0 {
@@ -1035,21 +1048,22 @@ impl Editor {
                 continue;
             }
             let col = match (e.level, e.ok) {
-                (LogLevel::Error, _) | (_, Some(false)) => crate::output_panel::ERROR,
-                (LogLevel::Warn, _) => crate::output_panel::WARN,
+                (LogLevel::Error, _) | (_, Some(false)) => crate::studio_ui::theme::current().output_error,
+                (LogLevel::Warn, _) => crate::studio_ui::theme::current().output_warn,
                 (LogLevel::Verbose, _) => crate::studio_ui::theme::current().text_dim,
-                _ if e.file.is_some() => crate::output_panel::PRINT,
-                _ => crate::output_panel::INFO,
+                _ if e.file.is_some() => crate::studio_ui::theme::current().output_print,
+                _ => crate::studio_ui::theme::current().output_info,
             };
+            let pal = crate::studio_ui::theme::current();
             let mut job = egui::text::LayoutJob::default();
             let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
-            job.append(&format!("{}  ", e.at), 0.0, fmt(crate::studio_ui::theme::current().text_dim));
+            job.append(&format!("{}  ", e.at), 0.0, fmt(pal.text_dim));
             job.append(&e.text, 0.0, fmt(col));
             if let Some(f) = &e.file {
-                job.append(&format!("  {f}"), 0.0, fmt(crate::studio_ui::theme::current().text_dim));
+                job.append(&format!("  {f}"), 0.0, fmt(pal.text_dim));
             }
             if let Some(s) = &e.status {
-                job.append(&format!("  [{s}]"), 0.0, fmt(if e.ok == Some(false) { crate::output_panel::ERROR } else { crate::studio_ui::theme::current().text_dim }));
+                job.append(&format!("  [{s}]"), 0.0, fmt(if e.ok == Some(false) { pal.output_error } else { pal.text_dim }));
             }
             ui.horizontal(|ui| {
                 ui.add_space(4.0);

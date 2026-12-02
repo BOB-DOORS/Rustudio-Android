@@ -9,7 +9,7 @@ use egui::{Color32, RichText};
 use rustudio_net::live::{DiagLog, JoinStage};
 
 use crate::app::Editor;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 /// No data for this long during a step: say it may be stuck.
 const STALL: Duration = Duration::from_secs(20);
@@ -301,31 +301,32 @@ enum Mark {
 }
 
 fn step_row(ui: &mut egui::Ui, label: &str, mark: Mark, detail: Option<(String, Color32)>) {
+    let pal = theme::current();
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::hover());
     let ir = egui::Rect::from_center_size(egui::pos2(r.min.x + 9.0, r.center().y), egui::vec2(16.0, 16.0));
     let p = ui.painter();
     let (text, time) = match &mark {
         Mark::Done(d) => {
-            rustudio_engine::ti::paint(p, ir, "circle-check-filled", theme::SELECT);
-            (theme::TEXT_DIM, secs(*d))
+            rustudio_engine::ti::paint(p, ir, "circle-check-filled", pal.accent);
+            (pal.text_dim, secs(*d))
         }
         Mark::Now(d) => {
-            egui::Spinner::new().size(14.0).color(theme::TEXT).paint_at(ui, ir);
-            (theme::TEXT, secs(*d))
+            egui::Spinner::new().size(14.0).color(pal.text).paint_at(ui, ir);
+            (pal.text, secs(*d))
         }
         Mark::Failed(d) => {
-            rustudio_engine::ti::paint(p, ir, "circle-x-filled", theme::ERROR);
-            (theme::TEXT, secs(*d))
+            rustudio_engine::ti::paint(p, ir, "circle-x-filled", pal.danger);
+            (pal.text, secs(*d))
         }
         Mark::Later => {
-            p.circle_stroke(ir.center(), 6.0, egui::Stroke::new(1.5, theme::DIVIDER));
-            (theme::TEXT_DIM.gamma_multiply(0.7), String::new())
+            p.circle_stroke(ir.center(), 6.0, egui::Stroke::new(1.5, pal.divider));
+            (pal.text_dim.gamma_multiply(0.7), String::new())
         }
     };
     let font = egui::FontId::proportional(13.0);
     p.text(egui::pos2(r.min.x + 28.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), text);
-    p.text(egui::pos2(r.max.x, r.center().y), egui::Align2::RIGHT_CENTER, time, egui::FontId::monospace(12.0), theme::TEXT_DIM);
+    p.text(egui::pos2(r.max.x, r.center().y), egui::Align2::RIGHT_CENTER, time, egui::FontId::monospace(12.0), pal.text_dim);
     if let Some((d, c)) = detail {
         ui.horizontal(|ui| {
             ui.add_space(28.0);
@@ -386,8 +387,8 @@ impl Editor {
         egui::Modal::new(egui::Id::new("join_modal"))
             .frame(
                 egui::Frame::new()
-                    .fill(theme::PANEL_DARK)
-                    .stroke(egui::Stroke::new(1.0, theme::DIVIDER))
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
                     .corner_radius(8.0)
                     .inner_margin(22.0),
             )
@@ -403,16 +404,16 @@ impl Editor {
                         }
                         None => {
                             let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                            ui.painter().rect_filled(r, 10.0, theme::PANEL_ALT);
-                            rustudio_engine::ti::paint(ui.painter(), r.shrink(28.0), "world", theme::TEXT_DIM);
+                            ui.painter().rect_filled(r, 10.0, pal.panel_alt);
+                            rustudio_engine::ti::paint(ui.painter(), r.shrink(28.0), "world", pal.text_dim);
                         }
                     }
                     ui.add_space(14.0);
                     let title = if j.name.is_empty() { format!("Place {}", j.place) } else { j.name.clone() };
-                    ui.label(RichText::new(title).size(17.0).strong().color(theme::TEXT));
+                    ui.label(RichText::new(title).size(17.0).strong().color(pal.text));
                     if !j.experience.is_empty() && j.experience != j.name {
                         ui.add_space(3.0);
-                        ui.label(RichText::new(&j.experience).size(12.5).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(&j.experience).size(12.5).color(pal.text_dim));
                     }
                     ui.add_space(14.0);
                     let head = match (&j.error, j.joining()) {
@@ -421,13 +422,13 @@ impl Editor {
                         (None, true) => "Joining Team Create…",
                         (None, false) => "Opening place…",
                     };
-                    ui.label(RichText::new(head).size(14.0).color(if j.error.is_some() { theme::ERROR } else { theme::TEXT }));
+                    ui.label(RichText::new(head).size(14.0).color(if j.error.is_some() { pal.danger } else { pal.text }));
                 });
                 ui.add_space(16.0);
 
                 // The steps.
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(pal.canvas)
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
@@ -480,7 +481,7 @@ impl Editor {
                                 )),
                                 _ => None,
                             };
-                            step_row(ui, s.label(), mark, detail.map(|d| (d, theme::TEXT_DIM)));
+                            step_row(ui, s.label(), mark, detail.map(|d| (d, pal.text_dim)));
                         }
                         if !failed && j.stage.is_some() && j.quiet() > stall_threshold {
                             ui.add_space(4.0);
@@ -491,7 +492,7 @@ impl Editor {
                                         secs(j.quiet())
                                     ))
                                     .size(12.0)
-                                    .color(theme::WARN),
+                                    .color(pal.warning),
                                 )
                                 .wrap(),
                             );
@@ -503,7 +504,7 @@ impl Editor {
                                         "Roblox is still starting a cold Team Create server (this can take 25–60s). You can keep waiting or open a local copy."
                                     )
                                     .size(12.0)
-                                    .color(theme::TEXT_DIM),
+                                    .color(pal.text_dim),
                                 )
                                 .wrap(),
                             );
@@ -515,7 +516,7 @@ impl Editor {
                                         "Still receiving place data from Roblox; large places can take a minute, or you can open a local copy."
                                     )
                                     .size(12.0)
-                                    .color(theme::TEXT_DIM),
+                                    .color(pal.text_dim),
                                 )
                                 .wrap(),
                             );
@@ -523,7 +524,7 @@ impl Editor {
                     });
                 if let Some(e) = &j.error {
                     ui.add_space(10.0);
-                    ui.add(egui::Label::new(RichText::new(e).size(12.5).color(theme::ERROR)).wrap());
+                    ui.add(egui::Label::new(RichText::new(e).size(12.5).color(pal.danger)).wrap());
                     let lower = e.to_ascii_lowercase();
                     if lower.contains("401")
                         || lower.contains("403")
@@ -540,7 +541,7 @@ impl Editor {
                                     "Your Roblox session may have expired or this account lacks Team Create edit access. Try signing in again, or use Open Local Copy."
                                 )
                                 .size(12.0)
-                                .color(theme::WARN),
+                                .color(pal.warning),
                             )
                             .wrap(),
                         );
@@ -670,7 +671,7 @@ impl Editor {
                     ui.label(
                         RichText::new(format!("Elapsed {}", secs(j.elapsed())))
                             .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .color(pal.text_dim),
                     );
                 });
                 ui.add_space(8.0);

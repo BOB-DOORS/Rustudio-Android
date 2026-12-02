@@ -1011,7 +1011,7 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
             for (i, k) in d.keypoints.iter().enumerate() {
                 let pt = map(k.time, k.value);
                 let sel = i == d.selected;
-                let node_fill = if sel { pal.accent } else if pal.is_light { pal.panel } else { Color32::WHITE };
+                let node_fill = if sel { pal.accent } else if pal.is_light { pal.panel } else { pal.text };
                 let node_stroke = if pal.is_light { pal.border_strong } else { pal.canvas };
                 p.circle_filled(pt, if sel { 6.5 } else { 5.0 }, node_fill);
                 p.circle_stroke(pt, if sel { 6.5 } else { 5.0 }, Stroke::new(1.5, node_stroke));

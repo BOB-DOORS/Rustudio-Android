@@ -549,6 +549,7 @@ fn set_active_internal(id: &str, persist: bool) -> bool {
     s.active_id = canonical_id.clone();
     s.palette = palette;
     drop(s);
+    sync_engine_palette(&palette);
     if persist {
         rustudio_core::rustudio_settings::set_active_theme(&canonical_id);
     }
@@ -573,55 +574,96 @@ pub fn init_from_settings() {
 
 // ------------------------------------------------------------------ egui & egui_dock Styling
 
-/// Applies the active `ThemePalette` to an `egui::Context`.
-pub fn apply_to_egui(ctx: &egui::Context) {
-    let p = current();
-    ctx.set_theme(if p.is_light { egui::Theme::Light } else { egui::Theme::Dark });
-    let mut style = (*ctx.global_style()).clone();
-    let v = &mut style.visuals;
-    *v = if p.is_light { egui::Visuals::light() } else { egui::Visuals::dark() };
-    v.panel_fill = p.panel;
-    v.window_fill = p.panel;
-    v.extreme_bg_color = p.input_bg;
-    v.faint_bg_color = p.chrome;
+fn sync_engine_palette(p: &ThemePalette) {
+    rustudio_engine::theme::set_current(rustudio_engine::theme::EnginePalette {
+        is_light: p.is_light,
+        bg: p.canvas,
+        panel: p.panel,
+        panel_alt: p.panel_alt,
+        panel_dark: p.chrome,
+        popup_bg: p.popup_bg,
+        faint_bg: p.chrome,
+        code_bg: p.script_bg,
+        overlay_scrim: p.overlay_scrim,
+        active_tab: p.tab_active,
+        divider: p.divider,
+        border: p.border,
+        border_strong: p.border_strong,
+        text: p.text,
+        text_dim: p.text_dim,
+        text_on_selection: p.selection_text,
+        accent: p.accent,
+        select: p.accent,
+        select_bg: p.selection,
+        hover_bg: p.hover,
+        warn: p.warning,
+        error: p.danger,
+    });
+}
+
+/// Builds a complete `egui::Visuals` driven 100% by `p` so every generic egui widget
+/// (checkboxes, radio buttons, combo boxes, scrollbars, separators, tooltips, menus, text edits)
+/// adapts to Dark, Light, Christmas, and Custom XML themes.
+pub fn visuals_for(p: &ThemePalette) -> egui::Visuals {
+    let mut v = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.dark_mode = !p.is_light;
     v.override_text_color = Some(p.text);
-    v.selection.bg_fill = p.selection;
-    v.selection.stroke = Stroke::new(1.0, p.accent);
     v.hyperlink_color = p.accent;
+    v.faint_bg_color = p.chrome;
+    v.extreme_bg_color = p.input_bg;
+    v.code_bg_color = p.script_bg;
+    v.warn_fg_color = p.warning;
+    v.error_fg_color = p.danger;
+    v.panel_fill = p.panel;
+    v.window_fill = p.popup_bg;
+    v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(6);
-    v.window_stroke = Stroke::new(1.0, p.border);
+    let shadow_color = p
+        .overlay_scrim
+        .gamma_multiply(if p.is_light { 0.45 } else { 0.72 });
     v.popup_shadow = egui::Shadow {
         offset: [0, 6],
         blur: 18,
         spread: 0,
-        color: if p.is_light {
-            Color32::from_black_alpha(45)
-        } else {
-            Color32::from_black_alpha(130)
-        },
+        color: shadow_color,
     };
+    v.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: shadow_color,
+    };
+    v.selection.bg_fill = p.selection;
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+
     v.widgets.noninteractive.bg_fill = p.panel;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    v.widgets.noninteractive.weak_bg_fill = p.panel;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.divider);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
 
+    v.widgets.inactive.bg_fill = p.checkbox_bg;
     v.widgets.inactive.weak_bg_fill = p.pill_bg;
-    v.widgets.inactive.bg_fill = p.pill_bg;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
 
-    v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.pill_hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border_strong);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
 
-    v.widgets.active.weak_bg_fill = p.selection;
     v.widgets.active.bg_fill = p.selection;
+    v.widgets.active.weak_bg_fill = p.selection;
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
     v.widgets.active.fg_stroke = Stroke::new(1.0, p.selection_text);
 
-    v.widgets.open.weak_bg_fill = p.tab_active;
     v.widgets.open.bg_fill = p.tab_active;
+    v.widgets.open.weak_bg_fill = p.tab_active;
     v.widgets.open.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.open.fg_stroke = Stroke::new(1.0, p.text);
 
@@ -634,6 +676,21 @@ pub fn apply_to_egui(ctx: &egui::Context) {
     ] {
         w.corner_radius = CornerRadius::same(5);
     }
+    v
+}
+
+/// Builds `egui::Visuals` for the currently active `ThemePalette`.
+pub fn visuals() -> egui::Visuals {
+    visuals_for(&current())
+}
+
+/// Applies the active `ThemePalette` to an `egui::Context`.
+pub fn apply_to_egui(ctx: &egui::Context) {
+    let p = current();
+    sync_engine_palette(&p);
+    ctx.set_theme(if p.is_light { egui::Theme::Light } else { egui::Theme::Dark });
+    let mut style = (*ctx.global_style()).clone();
+    style.visuals = visuals_for(&p);
     style.spacing.item_spacing = egui::vec2(6.0, 4.0);
     // Studio's menus and panels appear at once (no fades).
     style.animation_time = 0.0;
@@ -1443,5 +1500,106 @@ mod tests {
         assert!(!is_christmas_season_for_date(2, 14));
         assert!(!is_christmas_season_for_date(7, 4));
         assert!(!is_christmas_season_for_date(11, 30));
+    }
+
+    fn assert_visuals_match_palette(v: &egui::Visuals, p: &ThemePalette) {
+        assert_eq!(v.dark_mode, !p.is_light);
+        assert_eq!(v.override_text_color, Some(p.text));
+        assert_eq!(v.hyperlink_color, p.accent);
+        assert_eq!(v.faint_bg_color, p.chrome);
+        assert_eq!(v.extreme_bg_color, p.input_bg);
+        assert_eq!(v.code_bg_color, p.script_bg);
+        assert_eq!(v.warn_fg_color, p.warning);
+        assert_eq!(v.error_fg_color, p.danger);
+        assert_eq!(v.window_fill, p.popup_bg);
+        assert_eq!(v.window_stroke, Stroke::new(1.0, p.border));
+        assert_eq!(v.panel_fill, p.panel);
+        assert_eq!(v.selection.bg_fill, p.selection);
+        assert_eq!(v.selection.stroke, Stroke::new(1.0, p.accent));
+
+        assert_eq!(v.widgets.noninteractive.bg_fill, p.panel);
+        assert_eq!(v.widgets.noninteractive.weak_bg_fill, p.panel);
+        assert_eq!(v.widgets.noninteractive.bg_stroke, Stroke::new(1.0, p.divider));
+        assert_eq!(v.widgets.noninteractive.fg_stroke, Stroke::new(1.0, p.text));
+
+        assert_eq!(v.widgets.inactive.bg_fill, p.checkbox_bg);
+        assert_eq!(v.widgets.inactive.weak_bg_fill, p.pill_bg);
+        assert_eq!(v.widgets.inactive.bg_stroke, Stroke::new(1.0, p.border));
+        assert_eq!(v.widgets.inactive.fg_stroke, Stroke::new(1.0, p.text));
+
+        assert_eq!(v.widgets.hovered.bg_fill, p.hover);
+        assert_eq!(v.widgets.hovered.weak_bg_fill, p.pill_hover);
+        assert_eq!(v.widgets.hovered.bg_stroke, Stroke::new(1.0, p.border_strong));
+        assert_eq!(v.widgets.hovered.fg_stroke, Stroke::new(1.0, p.text));
+
+        assert_eq!(v.widgets.active.bg_fill, p.selection);
+        assert_eq!(v.widgets.active.weak_bg_fill, p.selection);
+        assert_eq!(v.widgets.active.bg_stroke, Stroke::new(1.0, p.accent));
+        assert_eq!(v.widgets.active.fg_stroke, Stroke::new(1.0, p.selection_text));
+
+        assert_eq!(v.widgets.open.bg_fill, p.tab_active);
+        assert_eq!(v.widgets.open.weak_bg_fill, p.tab_active);
+        assert_eq!(v.widgets.open.bg_stroke, Stroke::new(1.0, p.border));
+        assert_eq!(v.widgets.open.fg_stroke, Stroke::new(1.0, p.text));
+    }
+
+    #[test]
+    fn visuals_syncs_all_fields_for_dark_light_christmas_and_custom_xml() {
+        let dark = dark_palette();
+        let light = light_palette();
+        let xmas = christmas_palette();
+        let custom_xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+        <RustudioTheme name="Amber Slate" base="dark" author="Test" version="1">
+          <Colors>
+            <Color name="panel" value="#1D1A18" />
+            <Color name="popup_bg" value="#24201D" />
+            <Color name="script_bg" value="#151311" />
+            <Color name="accent" value="#FF8A00" />
+            <Color name="warning" value="#FFD166" />
+            <Color name="danger" value="#EF476F" />
+            <Color name="checkbox_bg" value="#2D2724" />
+            <Color name="pill_bg" value="#322B27" />
+          </Colors>
+        </RustudioTheme>"##;
+        let custom = parse_xml_theme(custom_xml).expect("custom XML theme should parse");
+
+        let v_dark = visuals_for(&dark);
+        let v_light = visuals_for(&light);
+        let v_xmas = visuals_for(&xmas);
+        let v_custom = visuals_for(&custom.palette);
+
+        assert_visuals_match_palette(&v_dark, &dark);
+        assert_visuals_match_palette(&v_light, &light);
+        assert_visuals_match_palette(&v_xmas, &xmas);
+        assert_visuals_match_palette(&v_custom, &custom.palette);
+
+        // Distinct visuals across all four themes
+        assert_ne!(v_dark.panel_fill, v_light.panel_fill);
+        assert_ne!(v_dark.panel_fill, v_xmas.panel_fill);
+        assert_ne!(v_dark.panel_fill, v_custom.panel_fill);
+        assert_ne!(v_xmas.panel_fill, v_custom.panel_fill);
+        assert_ne!(v_dark.hyperlink_color, v_xmas.hyperlink_color);
+        assert_ne!(v_dark.hyperlink_color, v_custom.hyperlink_color);
+        assert_ne!(v_dark.popup_shadow.color, v_light.popup_shadow.color);
+    }
+
+    #[test]
+    fn apply_to_egui_syncs_context_theme_and_visuals() {
+        let ctx = egui::Context::default();
+        let prev = active_id();
+
+        assert!(set_active_internal("light", false));
+        apply_to_egui(&ctx);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert_visuals_match_palette(&ctx.global_style().visuals, &light_palette());
+        assert!(rustudio_engine::theme::current().is_light);
+
+        assert!(set_active_internal("christmas", false));
+        apply_to_egui(&ctx);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_visuals_match_palette(&ctx.global_style().visuals, &christmas_palette());
+        assert!(!rustudio_engine::theme::current().is_light);
+
+        let _ = set_active_internal(&prev, false);
     }
 }

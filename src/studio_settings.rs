@@ -620,7 +620,7 @@ pub fn script_colors() -> ScriptColors {
     let s = store().read().unwrap();
     let c = |prop: &str| match index("Studio", prop).map(|i| &s.vals[i]) {
         Some(Val::Color(c)) => color32(*c),
-        _ => Color32::GRAY,
+        _ => crate::studio_ui::theme::current().text_muted,
     };
     ScriptColors {
         text: c("Text Color"),
@@ -1191,9 +1191,9 @@ impl Dialog {
             let t = crate::studio_ui::theme::current();
             let r = Rect::from_min_size(top, Vec2::new(w, ROW_H - 1.0));
             let veil = if t.is_light {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+                Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 145)
             } else {
-                Color32::from_black_alpha(110)
+                Color32::from_rgba_unmultiplied(t.canvas.r(), t.canvas.g(), t.canvas.b(), 110)
             };
             ui.painter().rect_filled(r, 0.0, veil);
             ui.interact(r, egui::Id::new(("studio_settings_noeffect", i)), Sense::hover())
@@ -1657,13 +1657,13 @@ impl Dialog {
                             );
                             if let Some(b_text) = badge {
                                 let bf = FontId::new(9.5, egui::FontFamily::Name("bold".into()));
-                                let bw = ui.fonts_mut(|f| f.layout_no_wrap(b_text.into(), bf.clone(), Color32::WHITE).size().x) + 10.0;
+                                let bw = ui.fonts_mut(|f| f.layout_no_wrap(b_text.into(), bf.clone(), t.text_on_accent).size().x) + 10.0;
                                 let br = Rect::from_min_size(
                                     Pos2::new(title_rect.max.x + 7.0, title_pos.y - 8.5),
                                     Vec2::new(bw, 17.0),
                                 );
                                 p.rect_filled(br, 4.0, pal.accent_secondary);
-                                p.text(br.center(), egui::Align2::CENTER_CENTER, b_text, bf, Color32::from_rgb(20, 26, 22));
+                                p.text(br.center(), egui::Align2::CENTER_CENTER, b_text, bf, pal.canvas);
                             }
                             if selected {
                                 let cr = Rect::from_center_size(Pos2::new(r.max.x - 18.0, r.min.y + 18.0), Vec2::splat(18.0));
@@ -2286,7 +2286,7 @@ impl Dialog {
         } else {
             Color32::from_rgb(88, 101, 242)
         };
-        let connect_tc = if state.busy { t.text_dim } else { Color32::WHITE };
+        let connect_tc = if state.busy { t.text_dim } else { t.text_on_accent };
         p.rect_filled(connect_rect, 5.0, connect_fill);
         p.text(connect_rect.center(), egui::Align2::CENTER_CENTER, connect_label, font.clone(), connect_tc);
         if !state.busy && connect_resp.clicked() {

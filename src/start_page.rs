@@ -1001,7 +1001,7 @@ impl Editor {
                     }
                     let mut x = r.min.x + 12.0;
                     let icon_color = if active {
-                        Color32::WHITE
+                        theme::current().text_on_accent
                     } else if resp.hovered() {
                         theme::current().text
                     } else {
@@ -1022,7 +1022,7 @@ impl Editor {
                     }
                     let font = egui::FontId::proportional(if indent { 13.0 } else { 13.5 });
                     let text_col = if active {
-                        Color32::WHITE
+                        theme::current().text_on_accent
                     } else if resp.hovered() {
                         theme::current().text
                     } else {
@@ -1541,8 +1541,9 @@ impl Editor {
         if hov {
             let eye = Rect::from_min_size(Pos2::new(bx, tr.min.y + 6.0), Vec2::splat(24.0));
             let er = ui.interact(eye, ui.id().with(("tpl_eye", &key)), Sense::click());
+            let pal = theme::current();
             round_button_bg(ui.painter(), eye, er.hovered());
-            paint_eye(ui.painter(), eye.center(), !er.hovered(), if er.hovered() { Color32::WHITE } else { theme::current().text });
+            paint_eye(ui.painter(), eye.center(), !er.hovered(), if er.hovered() { pal.text_on_accent } else { pal.text });
             if er.on_hover_text("Hide this template (Reset brings it back)").clicked() {
                 todo.push(Do::TemplateHide(key.clone(), true));
             }
@@ -1553,9 +1554,11 @@ impl Editor {
         if matches!(e, Entry::Custom(_)) && (hov || menu_open) {
             let dots = Rect::from_min_size(Pos2::new(bx, tr.min.y + 6.0), Vec2::splat(24.0));
             let mr = ui.interact(dots, more_id, Sense::click());
+            let pal = theme::current();
             round_button_bg(ui.painter(), dots, mr.hovered());
+            let dot_col = if mr.hovered() { pal.text_on_accent } else { pal.text };
             for dx in [-5.0, 0.0, 5.0] {
-                ui.painter().circle_filled(dots.center() + Vec2::new(dx, 0.0), 1.7, theme::current().text);
+                ui.painter().circle_filled(dots.center() + Vec2::new(dx, 0.0), 1.7, dot_col);
             }
             menu_btn = Some(mr);
         }
@@ -1963,7 +1966,7 @@ fn sidebar_action_button(
 
 fn accent_pill_button(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32, h: f32) -> egui::Response {
     let font = egui::FontId::proportional(13.5);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::current().text_on_accent).size().x;
     let w = (text_w + 28.0).max(min_w);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
@@ -1992,7 +1995,7 @@ fn accent_pill_button(ui: &mut egui::Ui, label: &str, enabled: bool, min_w: f32,
 
 fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::current().text_on_accent).size().x;
     let (r, resp) = ui.allocate_exact_size(Vec2::new(text_w + 26.0, 30.0), Sense::click());
     let p = ui.painter();
     if active {
@@ -2172,9 +2175,16 @@ fn dashed_rect(p: &egui::Painter, r: Rect, col: Color32) {
     }
 }
 
-/// The dark round backing of a button drawn over a thumbnail.
+/// Theme-aware round backing of a button drawn over a thumbnail.
 fn round_button_bg(p: &egui::Painter, r: Rect, hov: bool) {
-    p.circle_filled(r.center(), r.width() / 2.0, if hov { theme::current().accent } else { Color32::from_black_alpha(170) });
+    let pal = theme::current();
+    let radius = r.width() / 2.0;
+    if hov {
+        p.circle_filled(r.center(), radius, pal.accent);
+    } else {
+        p.circle_filled(r.center(), radius, pal.popup_bg.gamma_multiply(0.92));
+        p.circle_stroke(r.center(), radius, Stroke::new(1.0, pal.border));
+    }
 }
 
 /// An eye (open), or one struck through (hidden).

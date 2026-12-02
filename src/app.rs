@@ -2913,8 +2913,8 @@ impl Editor {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Done").strong().color(egui::Color32::WHITE))
-                                .fill(egui::Color32::from_rgb(0, 110, 230))
+                            egui::Button::new(RichText::new("Done").strong().color(theme::current().text_on_accent))
+                                .fill(theme::current().accent)
                                 .min_size(egui::vec2(76.0, 28.0)),
                         )
                         .clicked()
@@ -3061,16 +3061,17 @@ impl Editor {
                         }
 
                         if self.beta_features_changed {
+                            let pal = theme::current();
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(56, 46, 22))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(160, 125, 45)))
+                                .fill(pal.warning.gamma_multiply(0.18))
+                                .stroke(egui::Stroke::new(1.0, pal.warning.gamma_multiply(0.65)))
                                 .corner_radius(5.0)
                                 .inner_margin(egui::Margin::symmetric(10, 7))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal_wrapped(|ui| {
                                         ui.colored_label(
-                                            egui::Color32::from_rgb(235, 190, 80),
+                                            pal.warning,
                                             "Restart rustudio for all beta feature changes to take effect.",
                                         );
                                         if ui
@@ -3088,8 +3089,8 @@ impl Editor {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Save").strong().color(egui::Color32::WHITE))
-                                .fill(egui::Color32::from_rgb(0, 110, 230))
+                            egui::Button::new(RichText::new("Save").strong().color(theme::current().text_on_accent))
+                                .fill(theme::current().accent)
                                 .min_size(egui::vec2(76.0, 28.0)),
                         )
                         .clicked()
@@ -4342,8 +4343,8 @@ impl Editor {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Save As…").strong().color(egui::Color32::WHITE))
-                                        .fill(egui::Color32::from_rgb(0, 110, 230))
+                                    egui::Button::new(RichText::new("Save As…").strong().color(theme::current().text_on_accent))
+                                        .fill(theme::current().accent)
                                         .min_size(egui::vec2(76.0, 28.0)),
                                 )
                                 .clicked()
@@ -4378,8 +4379,8 @@ impl Editor {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Save first").strong().color(egui::Color32::WHITE))
-                                .fill(egui::Color32::from_rgb(0, 110, 230))
+                            egui::Button::new(RichText::new("Save first").strong().color(theme::current().text_on_accent))
+                                .fill(theme::current().accent)
                                 .min_size(egui::vec2(76.0, 28.0)),
                         )
                         .clicked()
@@ -4418,12 +4419,55 @@ struct Viewer<'a> {
     windows: &'a [(String, String)],
 }
 
+fn tab_title_with_icon(icon_name: &str, text: &str, color_override: Option<egui::Color32>) -> egui::WidgetText {
+    let mut job = egui::text::LayoutJob::default();
+    let color = color_override.unwrap_or(egui::Color32::PLACEHOLDER);
+    if let Some((ch, family)) = rustudio_engine::ti::glyph(icon_name) {
+        let mut buf = [0u8; 4];
+        job.append(
+            ch.encode_utf8(&mut buf),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::new(13.0, family),
+                color,
+                valign: egui::Align::Center,
+                ..Default::default()
+            },
+        );
+        job.append(
+            " ",
+            2.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.5),
+                color,
+                valign: egui::Align::Center,
+                ..Default::default()
+            },
+        );
+    }
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(12.5),
+            color,
+            valign: egui::Align::Center,
+            ..Default::default()
+        },
+    );
+    egui::WidgetText::LayoutJob(std::sync::Arc::new(job))
+}
+
 impl TabViewer for Viewer<'_> {
     type Tab = Tab;
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        let icon = tab.icon_name();
         match tab {
-            Tab::Script(r) => format!("📜 {}", self.ed.script_title(*r)).into(),
+            Tab::Script(r) => {
+                let title = self.ed.script_title(*r);
+                tab_title_with_icon(icon, &title, None)
+            }
             // Studio's document tab: the Start Place's name.
             Tab::Viewport => {
                 let start = self.ed.open_places.iter().find(|p| p.is_start_place);
@@ -4434,8 +4478,8 @@ impl TabViewer for Viewer<'_> {
                     start.map(|p| p.title.clone()).unwrap_or_else(|| self.ed.game.doc.title.clone())
                 };
                 match self.ed.game.play_status().filter(|_| is_active) {
-                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::current().accent).into(),
-                    None => name.into(),
+                    Some(s) => tab_title_with_icon(icon, &format!("{name} — {s}"), Some(theme::current().accent)),
+                    None => tab_title_with_icon(icon, &name, None),
                 }
             }
             Tab::Subplace(pid) => {
@@ -4448,13 +4492,19 @@ impl TabViewer for Viewer<'_> {
                     .map(|p| p.title.clone())
                     .unwrap_or_else(|| format!("Place {pid}"));
                 match self.ed.game.play_status().filter(|_| is_active) {
-                    Some(s) => RichText::new(format!("{name} — {s}")).color(theme::current().accent).into(),
-                    None => name.into(),
+                    Some(s) => tab_title_with_icon(icon, &format!("{name} — {s}"), Some(theme::current().accent)),
+                    None => tab_title_with_icon(icon, &name, None),
                 }
             }
-            Tab::Properties => crate::properties::panel_title(self.ed).into(),
-            Tab::Plugin(n) => self.ed.plugin_widget_title(*n).into(),
-            other => other.title().into(),
+            Tab::Properties => {
+                let title = crate::properties::panel_title(self.ed);
+                tab_title_with_icon(icon, &title, None)
+            }
+            Tab::Plugin(n) => {
+                let title = self.ed.plugin_widget_title(*n);
+                tab_title_with_icon(icon, &title, None)
+            }
+            other => tab_title_with_icon(icon, other.title(), None),
         }
     }
 
@@ -5302,9 +5352,9 @@ impl RustudioApp {
                                         egui::Button::new(
                                             egui::RichText::new("Connect Discord")
                                                 .strong()
-                                                .color(egui::Color32::WHITE),
+                                                .color(theme::current().text_on_accent),
                                         )
-                                        .fill(egui::Color32::from_rgb(88, 101, 242))
+                                        .fill(theme::current().accent)
                                         .min_size(egui::vec2(132.0, 30.0)),
                                     )
                                     .clicked()
@@ -5618,8 +5668,8 @@ impl RustudioApp {
                         if let Some(first) = files.first() {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Open").strong().color(egui::Color32::WHITE))
-                                        .fill(egui::Color32::from_rgb(0, 110, 230))
+                                    egui::Button::new(RichText::new("Open").strong().color(theme::current().text_on_accent))
+                                        .fill(theme::current().accent)
                                         .min_size(egui::vec2(76.0, 28.0)),
                                 )
                                 .clicked()
@@ -5905,9 +5955,8 @@ impl RustudioApp {
                 .show(ui, |ui| ed.status_bar(ui));
             let sr = status_resp.response.rect;
             ui.painter().hline(sr.x_range(), sr.min.y, egui::Stroke::new(1.0, theme::current().divider));
-            // Keep any currently-open tab out of the recovery tray, and always surface
-            // missing default panels so the bottom tray stays visible whenever the layout
-            // is non-default (minimized or closed panels can be recovered in 1 tap).
+            // Keep any currently-open tab out of minimized_tabs, and surface missing
+            // default panels on their corresponding side-edge collapse rails.
             let is_tab_open = |t: &Tab| {
                 self.dock.find_tab(t).is_some()
                     || self.panels.popped.iter().any(|w| w.dock.find_tab(t).is_some())
@@ -5926,102 +5975,239 @@ impl RustudioApp {
                 }
             }
             let min_floating = if self.mobile_windows.has_minimized() {
-                self.mobile_windows.minimized_windows()
+                self.mobile_windows.minimized_windows_with_side()
             } else {
                 Vec::new()
             };
-            let total_min = tray_tabs.len() + min_floating.len();
-            let mut tray_handle_rect: Option<egui::Rect> = None;
-            if total_min > 0 {
-                if self.ed.ui.minimized_tray_collapsed {
-                    // Super compact collapsed pill — tap or drag up to expand!
-                    egui::Panel::bottom("minimized_windows_bar_mini")
-                        .frame(
-                            egui::Frame::new()
-                                .fill(theme::current().bar)
-                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                                .inner_margin(egui::Margin::symmetric(8, 2)),
-                        )
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let pill = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("▴ Panels ({total_min})")).small().color(theme::current().text_dim),
-                                    )
-                                    .fill(theme::current().pill_bg)
-                                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                                    .corner_radius(egui::CornerRadius::same(6))
-                                    .sense(egui::Sense::click_and_drag()),
-                                );
-                                tray_handle_rect = Some(pill.rect.expand(6.0));
-                                if pill.clicked() || (pill.dragged() && pill.drag_delta().y < -3.0) {
-                                    self.ed.ui.minimized_tray_collapsed = false;
-                                }
-                            });
-                        });
-                } else {
-                    let dock_pill = |label: String| {
-                        egui::Button::new(RichText::new(label).size(12.0).color(theme::current().text))
-                            .fill(theme::current().pill_bg)
-                            .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                            .corner_radius(egui::CornerRadius::same(6))
-                            .min_size(egui::vec2(0.0, 24.0))
+
+            // Side-Edge Collapsible Icon Rails (hidden in Plugin Mode and Play mode).
+            if !self.ed.plugin_mode && self.ed.game.play.is_none() {
+                enum RailEntry {
+                    Docked { tab: Tab, label: String, icon: &'static str },
+                    Floating { id: String, label: String, icon: &'static str },
+                }
+                let mut left_items: Vec<RailEntry> = Vec::new();
+                let mut right_items: Vec<RailEntry> = Vec::new();
+                let mut bottom_items: Vec<RailEntry> = Vec::new();
+
+                for tab in &tray_tabs {
+                    let label = match *tab {
+                        Tab::Plugin(n) => self.ed.plugin_widget_title(n),
+                        _ => tab.title().to_string(),
                     };
-                    egui::Panel::bottom("minimized_windows_bar")
+                    let entry = RailEntry::Docked { tab: *tab, label, icon: tab.icon_name() };
+                    match self.panels.rail_side_for(tab) {
+                        crate::panels::RailSide::Left => left_items.push(entry),
+                        crate::panels::RailSide::Right => right_items.push(entry),
+                        crate::panels::RailSide::Bottom => bottom_items.push(entry),
+                    }
+                }
+                for (id, title, tab, side) in &min_floating {
+                    let entry = RailEntry::Floating {
+                        id: id.clone(),
+                        label: title.clone(),
+                        icon: tab.icon_name(),
+                    };
+                    match side {
+                        crate::panels::RailSide::Left => left_items.push(entry),
+                        crate::panels::RailSide::Right => right_items.push(entry),
+                        crate::panels::RailSide::Bottom => bottom_items.push(entry),
+                    }
+                }
+
+                let pal = theme::current();
+                let mut restore_floating_ids: Vec<String> = Vec::new();
+
+                // Bottom-Left Corner Tab Strip (compact ~24px height).
+                if !bottom_items.is_empty() {
+                    let rail_resp = egui::Panel::bottom("bottom_collapse_rail")
+                        .exact_size(24.0)
+                        .resizable(false)
                         .frame(
                             egui::Frame::new()
-                                .fill(theme::current().bar)
-                                .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                                .inner_margin(egui::Margin::symmetric(8, 4)),
+                                .fill(pal.bar)
+                                .inner_margin(egui::Margin::symmetric(6, 2)),
                         )
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let handle = ui.add(
-                                    egui::Button::new(RichText::new("▾").small().color(theme::current().text_dim))
-                                        .fill(theme::current().pill_bg)
-                                        .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                                        .corner_radius(egui::CornerRadius::same(6))
-                                        .min_size(egui::vec2(26.0, 24.0))
-                                        .sense(egui::Sense::click_and_drag()),
-                                ).on_hover_text("Tap or drag down to shrink tray");
-                                tray_handle_rect = Some(handle.rect.expand(6.0));
-                                if handle.clicked() || (handle.dragged() && handle.drag_delta().y > 3.0) {
-                                    self.ed.ui.minimized_tray_collapsed = true;
-                                }
-                                egui::ScrollArea::horizontal()
-                                    .id_salt("minimized_windows_scroll")
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            for tab in &tray_tabs {
-                                                let label = match *tab {
-                                                    Tab::Plugin(n) => self.ed.plugin_widget_title(n),
-                                                    _ => tab.title().to_string(),
-                                                };
-                                                if ui.add(dock_pill(format!("▴ {label}"))).clicked() {
-                                                    self.ed.ui.restore_requests.push(*tab);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("bottom_collapse_rail_scroll")
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for item in &bottom_items {
+                                            let (label, icon) = match item {
+                                                RailEntry::Docked { label, icon, .. }
+                                                | RailEntry::Floating { label, icon, .. } => (label.as_str(), *icon),
+                                            };
+                                            let font = egui::FontId::proportional(11.5);
+                                            let text_w = ui.fonts_mut(|f| {
+                                                f.layout_no_wrap(label.to_string(), font.clone(), pal.text).size().x
+                                            });
+                                            let chip_sz = egui::vec2(text_w + 26.0, 20.0);
+                                            let (r, resp) = ui.allocate_exact_size(chip_sz, egui::Sense::click());
+                                            let resp = resp.on_hover_text(format!("Restore {label}"));
+                                            let bg = if resp.is_pointer_button_down_on() {
+                                                pal.tab_active
+                                            } else if resp.hovered() {
+                                                pal.pill_hover
+                                            } else {
+                                                pal.pill_bg
+                                            };
+                                            let p = ui.painter();
+                                            p.rect_filled(r, egui::CornerRadius::same(4), bg);
+                                            p.rect_stroke(
+                                                r,
+                                                egui::CornerRadius::same(4),
+                                                egui::Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border_subtle }),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            let icon_r = egui::Rect::from_center_size(
+                                                egui::pos2(r.min.x + 11.0, r.center().y),
+                                                egui::Vec2::splat(13.0),
+                                            );
+                                            rustudio_engine::ti::paint(
+                                                p,
+                                                icon_r,
+                                                icon,
+                                                if resp.hovered() { pal.accent } else { pal.text_muted },
+                                            );
+                                            p.text(
+                                                egui::pos2(r.min.x + 21.0, r.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                label,
+                                                font,
+                                                if resp.hovered() { pal.text } else { pal.text_muted },
+                                            );
+                                            if resp.clicked() {
+                                                match item {
+                                                    RailEntry::Docked { tab, .. } => self.ed.ui.restore_requests.push(*tab),
+                                                    RailEntry::Floating { id, .. } => restore_floating_ids.push(id.clone()),
                                                 }
                                             }
-                                            for (id, title, _tab) in &min_floating {
-                                                if ui.add(dock_pill(format!("▴ {title}"))).clicked() {
-                                                    self.mobile_windows.restore(id);
-                                                }
-                                            }
-                                            if total_min >= 2 && ui.add(dock_pill("▴ Restore All".into())).clicked() {
-                                                self.ed.ui.restore_requests.extend(tray_tabs.iter().copied());
-                                                for (id, _, _) in &min_floating {
-                                                    self.mobile_windows.restore(id);
-                                                }
-                                            }
-                                        });
+                                        }
                                     });
+                                });
+                        });
+                    let rr = rail_resp.response.rect;
+                    ui.painter().hline(rr.x_range(), rr.min.y, egui::Stroke::new(1.0, pal.divider));
+                    self.ed.game.touch.zones.ui.push(rr);
+                }
+
+                // Left Edge Icon Rail (~34px wide).
+                if !left_items.is_empty() {
+                    let rail_resp = egui::Panel::left("left_collapse_rail")
+                        .exact_size(34.0)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(pal.bar)
+                                .inner_margin(egui::Margin::symmetric(3, 6)),
+                        )
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for item in &left_items {
+                                    let (label, icon) = match item {
+                                        RailEntry::Docked { label, icon, .. }
+                                        | RailEntry::Floating { label, icon, .. } => (label.as_str(), *icon),
+                                    };
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                                    let resp = resp.on_hover_text(format!("Restore {label}"));
+                                    let bg = if resp.is_pointer_button_down_on() {
+                                        pal.tab_active
+                                    } else if resp.hovered() {
+                                        pal.pill_hover
+                                    } else {
+                                        pal.pill_bg
+                                    };
+                                    let p = ui.painter();
+                                    p.rect_filled(r, egui::CornerRadius::same(6), bg);
+                                    p.rect_stroke(
+                                        r,
+                                        egui::CornerRadius::same(6),
+                                        egui::Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border_subtle }),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    rustudio_engine::ti::paint(
+                                        p,
+                                        r.shrink(5.0),
+                                        icon,
+                                        if resp.hovered() { pal.accent } else { pal.text },
+                                    );
+                                    if resp.clicked() {
+                                        match item {
+                                            RailEntry::Docked { tab, .. } => self.ed.ui.restore_requests.push(*tab),
+                                            RailEntry::Floating { id, .. } => restore_floating_ids.push(id.clone()),
+                                        }
+                                    }
+                                }
                             });
                         });
+                    let rr = rail_resp.response.rect;
+                    ui.painter().vline(rr.max.x, rr.y_range(), egui::Stroke::new(1.0, pal.divider));
+                    self.ed.game.touch.zones.ui.push(rr);
+                }
+
+                // Right Edge Icon Rail (~34px wide).
+                if !right_items.is_empty() {
+                    let rail_resp = egui::Panel::right("right_collapse_rail")
+                        .exact_size(34.0)
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(pal.bar)
+                                .inner_margin(egui::Margin::symmetric(3, 6)),
+                        )
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for item in &right_items {
+                                    let (label, icon) = match item {
+                                        RailEntry::Docked { label, icon, .. }
+                                        | RailEntry::Floating { label, icon, .. } => (label.as_str(), *icon),
+                                    };
+                                    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                                    let resp = resp.on_hover_text(format!("Restore {label}"));
+                                    let bg = if resp.is_pointer_button_down_on() {
+                                        pal.tab_active
+                                    } else if resp.hovered() {
+                                        pal.pill_hover
+                                    } else {
+                                        pal.pill_bg
+                                    };
+                                    let p = ui.painter();
+                                    p.rect_filled(r, egui::CornerRadius::same(6), bg);
+                                    p.rect_stroke(
+                                        r,
+                                        egui::CornerRadius::same(6),
+                                        egui::Stroke::new(1.0, if resp.hovered() { pal.accent } else { pal.border_subtle }),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    rustudio_engine::ti::paint(
+                                        p,
+                                        r.shrink(5.0),
+                                        icon,
+                                        if resp.hovered() { pal.accent } else { pal.text },
+                                    );
+                                    if resp.clicked() {
+                                        match item {
+                                            RailEntry::Docked { tab, .. } => self.ed.ui.restore_requests.push(*tab),
+                                            RailEntry::Floating { id, .. } => restore_floating_ids.push(id.clone()),
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    let rr = rail_resp.response.rect;
+                    ui.painter().vline(rr.min.x, rr.y_range(), egui::Stroke::new(1.0, pal.divider));
+                    self.ed.game.touch.zones.ui.push(rr);
+                }
+
+                for id in restore_floating_ids {
+                    self.mobile_windows.restore(&id);
                 }
             }
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_tray_handle_rect"), tray_handle_rect));
         }
 
         // Editor::start_run requests this when a playtest begins.
@@ -6074,12 +6260,14 @@ impl RustudioApp {
                         }
                     }
                 }
+                crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
                 DockArea::new(&mut self.dock)
                     .style(theme::dock_style(ui.ctx()))
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_leaf_close_all_buttons(false)
                     .show_inside(ui, &mut Viewer { ed: &mut self.ed, window: None, windows: &windows });
+                crate::panels::clamp_dock_splits(&mut self.dock, dock_rect.size());
             });
         drop(_dock_scope);
         ctx.data_mut(|d| {
@@ -6101,6 +6289,7 @@ impl RustudioApp {
                 self.ed.stop_anim_preview();
             }
             crate::panels::record_homes(&self.dock, &mut self.panels.homes);
+            self.panels.record_minimized_side(&self.dock, &tab);
             if let Some(loc) = self.dock.find_tab(&tab) {
                 self.dock.remove_tab(loc);
             }
@@ -6153,9 +6342,7 @@ impl RustudioApp {
             if let Some(frame_sep_rects) = d.get_temp::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")) {
                 self.ed.mobile_drag_rects.extend_from_slice(&frame_sep_rects);
             }
-            if let Some(Some(tr)) = d.get_temp::<Option<egui::Rect>>(egui::Id::new("rustudio_tray_handle_rect")) {
-                self.ed.mobile_drag_rects.push(tr);
-            }
+
         });
         if let Some(sr) = self.ed.scripts.portrait_slider_rect {
             self.ed.mobile_drag_rects.push(sr);
@@ -6868,13 +7055,14 @@ impl Editor {
     /// finger landing on it stays egui's (`Zones::ui`, src/touch_input.rs).
     /// Returns whether it was tapped.
     pub fn play_stop_button(&mut self, ui: &mut egui::Ui) -> bool {
-        use egui::{Color32, Rect, Stroke};
+        use egui::{Rect, Stroke};
         const SQUARE: f32 = 16.0;
         let mut pressed = self.stop_pressed;
         let hit = self.play_top_right_button(ui, 0, "play_full_stop", "Stop (Shift+F5)", &mut pressed, |painter, r| {
             let square = Rect::from_center_size(r.center(), egui::vec2(SQUARE, SQUARE));
-            painter.rect_filled(square, 2.0, Color32::from_rgb(242, 72, 72));
-            painter.rect_stroke(square, 2.0, Stroke::new(1.0, Color32::from_white_alpha(200)), egui::StrokeKind::Outside);
+            let pal = theme::current();
+            painter.rect_filled(square, 2.0, pal.danger);
+            painter.rect_stroke(square, 2.0, Stroke::new(1.0, pal.text_on_accent.gamma_multiply(0.8)), egui::StrokeKind::Outside);
         });
         self.stop_pressed = pressed;
         hit
@@ -6889,7 +7077,7 @@ impl Editor {
     /// the Screen button — four corners — takes the game back over the
     /// window. Returns whether it was tapped.
     pub fn play_full_button(&mut self, ui: &mut egui::Ui, full: bool) -> bool {
-        use egui::{Color32, Pos2, Rect, Stroke};
+        use egui::{Pos2, Rect, Stroke};
         let mut pressed = self.full_pressed;
         let (id, tip) = if full {
             ("play_full_studio", "Studio around the game (Output, Explorer, plugins; View > Play Fills the Screen)")
@@ -6900,13 +7088,14 @@ impl Editor {
         // the ribbon's Stop, so this one takes the corner)
         let slot = if full { 1 } else { 0 };
         let hit = self.play_top_right_button(ui, slot, id, tip, &mut pressed, |painter, r| {
-            let stroke = Stroke::new(2.0, Color32::from_white_alpha(230));
+            let fg = theme::current().text_on_accent.gamma_multiply(0.9);
+            let stroke = Stroke::new(2.0, fg);
             let c = r.center();
             if full {
                 // A window: its frame and title bar.
                 let w = Rect::from_center_size(c, egui::vec2(18.0, 15.0));
                 painter.rect_stroke(w, 2.0, stroke, egui::StrokeKind::Inside);
-                painter.rect_filled(Rect::from_min_max(w.min, Pos2::new(w.max.x, w.min.y + 4.0)), 1.0, Color32::from_white_alpha(230));
+                painter.rect_filled(Rect::from_min_max(w.min, Pos2::new(w.max.x, w.min.y + 4.0)), 1.0, fg);
             } else {
                 // Four corners of a screen.
                 let h = egui::vec2(9.0, 8.0);
@@ -6937,7 +7126,7 @@ impl Editor {
         pressed: &mut bool,
         glyph: impl FnOnce(&egui::Painter, egui::Rect),
     ) -> bool {
-        use egui::{Color32, Pos2, Rect};
+        use egui::{Pos2, Rect};
         if !self.game.is_playing() {
             return false;
         }
@@ -6969,9 +7158,10 @@ impl Editor {
         let resp = ui.interact(r, ui.id().with(id), egui::Sense::click()).on_hover_text(tip);
         let painter = ui.painter_at(rect);
         const RADIUS: f32 = BUTTON * 0.5;
-        painter.rect_filled(r, RADIUS, Color32::from_black_alpha(128));
+        let pal = theme::current();
+        painter.rect_filled(r, RADIUS, pal.overlay_scrim);
         glyph(&painter, r);
-        // IconButton's StateOverlay: black at 0.3 while pressed, white at 0.1 while hovered.
+        // IconButton's StateOverlay: darker while pressed, highlight while hovered.
         let hit_rect = r.expand(8.0);
         let (released, at, any_down, touch_end_on) = ui.input(|i| {
             let touch_end = i.events.iter().any(|e| {
@@ -6984,9 +7174,9 @@ impl Editor {
         });
         let down_on = resp.is_pointer_button_down_on();
         if down_on {
-            painter.rect_filled(r, RADIUS, Color32::from_black_alpha(77));
+            painter.rect_filled(r, RADIUS, pal.overlay_scrim.gamma_multiply(0.6));
         } else if resp.hovered() {
-            painter.rect_filled(r, RADIUS, Color32::from_white_alpha(26));
+            painter.rect_filled(r, RADIUS, pal.hover.gamma_multiply(0.35));
         }
         // A click, or a press on it let go over it: egui's click needs the
         // release within 0.8 s and 6 points of the press, and a game's long
@@ -7007,7 +7197,7 @@ impl Editor {
     /// rendered on `egui::Order::Foreground` in the top-right corner, safely inset
     /// from Android display cutouts / notches so plugin widgets never bury it.
     pub fn plugin_mode_exit_pill(&mut self, ctx: &egui::Context, ruanim_open: Option<bool>) -> (bool, bool) {
-        use egui::{Color32, FontId, Sense, Stroke, Vec2};
+        use egui::{FontId, Sense, Stroke, Vec2};
         let [_, raw_t, raw_r, _] = rustudio_engine::runtime::domains::gui_input::device_safe_insets();
         let win = ctx.viewport_rect();
         let content = ctx.content_rect();
@@ -7028,8 +7218,10 @@ impl Editor {
                     if let Some(is_open) = ruanim_open {
                         let ru_label = "RuANIMATOR";
                         let font = FontId::proportional(12.0);
+                        let pal = theme::current();
+                        let fg = if is_open { pal.text_on_accent } else { pal.text };
                         let text_w = ui.fonts_mut(|f| {
-                            f.layout_no_wrap(ru_label.into(), font.clone(), Color32::WHITE).size().x
+                            f.layout_no_wrap(ru_label.into(), font.clone(), fg).size().x
                         });
                         let pill_size = Vec2::new((text_w + 34.0).max(106.0), 30.0);
                         let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
@@ -7040,22 +7232,18 @@ impl Editor {
                         });
                         let radius = pill_size.y * 0.5;
                         let bg = if is_open {
-                            if resp.hovered() {
-                                Color32::from_rgba_unmultiplied(46, 118, 224, 232)
-                            } else {
-                                Color32::from_rgba_unmultiplied(36, 102, 204, 214)
-                            }
+                            if resp.hovered() { pal.accent_hover } else { pal.accent }
                         } else if resp.hovered() {
-                            Color32::from_rgba_unmultiplied(34, 38, 48, 218)
+                            pal.pill_hover
                         } else {
-                            Color32::from_rgba_unmultiplied(20, 22, 28, 192)
+                            pal.pill_bg
                         };
                         let p = ui.painter();
                         p.rect_filled(r, radius, bg);
                         p.rect_stroke(
                             r,
                             radius,
-                            Stroke::new(1.0, Color32::from_white_alpha(if is_open { 120 } else { 64 })),
+                            Stroke::new(1.0, if is_open { pal.accent_hover } else { pal.border }),
                             egui::StrokeKind::Inside,
                         );
                         let icon_r = egui::Rect::from_center_size(
@@ -7066,24 +7254,25 @@ impl Editor {
                             p,
                             icon_r,
                             if is_open { "movie" } else { "movie-off" },
-                            Color32::from_rgb(240, 244, 252),
+                            fg,
                         );
                         p.text(
                             egui::pos2(r.min.x + 26.0, r.center().y),
                             egui::Align2::LEFT_CENTER,
                             ru_label,
                             font,
-                            Color32::from_rgb(240, 244, 252),
+                            fg,
                         );
                         if resp.clicked() {
                             toggle_ruanim = true;
                         }
                     }
 
+                    let pal = theme::current();
                     let label = "Exit Plugin Mode";
                     let font = FontId::proportional(12.5);
                     let text_w = ui.fonts_mut(|f| {
-                        f.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size().x
+                        f.layout_no_wrap(label.into(), font.clone(), pal.text).size().x
                     });
                     let pill_size = Vec2::new((text_w + 38.0).max(128.0), 30.0);
                     let (r, resp) = ui.allocate_exact_size(pill_size, Sense::click());
@@ -7091,31 +7280,31 @@ impl Editor {
                     let radius = pill_size.y * 0.5;
                     let down_on = resp.is_pointer_button_down_on();
                     let bg = if down_on {
-                        Color32::from_rgba_unmultiplied(45, 50, 62, 230)
+                        pal.tab_active
                     } else if resp.hovered() {
-                        Color32::from_rgba_unmultiplied(34, 38, 48, 218)
+                        pal.pill_hover
                     } else {
-                        Color32::from_rgba_unmultiplied(20, 22, 28, 192)
+                        pal.pill_bg
                     };
                     let p = ui.painter();
                     p.rect_filled(r, radius, bg);
                     p.rect_stroke(
                         r,
                         radius,
-                        Stroke::new(1.0, Color32::from_white_alpha(64)),
+                        Stroke::new(1.0, pal.border),
                         egui::StrokeKind::Inside,
                     );
                     let icon_r = egui::Rect::from_center_size(
                         egui::pos2(r.min.x + 17.0, r.center().y),
                         Vec2::splat(14.0),
                     );
-                    rustudio_engine::ti::paint(p, icon_r, "arrows-minimize", Color32::from_rgb(235, 240, 250));
+                    rustudio_engine::ti::paint(p, icon_r, "arrows-minimize", pal.text);
                     p.text(
                         egui::pos2(r.min.x + 29.0, r.center().y),
                         egui::Align2::LEFT_CENTER,
                         label,
                         font,
-                        Color32::from_rgb(240, 244, 252),
+                        pal.text,
                     );
 
                     // Match play_top_right_button's touch-tolerant press/release so

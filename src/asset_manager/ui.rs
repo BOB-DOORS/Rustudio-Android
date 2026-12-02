@@ -16,7 +16,6 @@ use crate::toolbox::ui::ToolboxDrag;
 /// The Asset Manager search box's narrowest width.
 const SEARCH_MIN_W: f32 = 110.0;
 
-const FOLDER_GOLD: Color32 = Color32::from_rgb(228, 179, 76);
 /// Fast ease-out cubic animation duration (155ms) for drawer/modal/indicator transitions.
 const AM_ANIM_SECS: f32 = 0.155;
 
@@ -48,17 +47,18 @@ fn icon(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
 }
 
 fn kind_color(k: AssetKind) -> Color32 {
+    let p = pal();
     match k {
-        AssetKind::Model => Color32::from_rgb(100, 176, 255),
-        AssetKind::MeshPart => Color32::from_rgb(120, 210, 190),
-        AssetKind::Image => Color32::from_rgb(245, 178, 72),
-        AssetKind::Audio => Color32::from_rgb(176, 132, 255),
-        AssetKind::Animation => Color32::from_rgb(95, 208, 128),
-        AssetKind::Package => Color32::from_rgb(235, 130, 95),
-        AssetKind::Video => Color32::from_rgb(240, 110, 150),
-        AssetKind::Font => Color32::from_rgb(200, 200, 215),
-        AssetKind::Plugin => Color32::from_rgb(115, 190, 255),
-        AssetKind::Place => Color32::from_rgb(82, 156, 255),
+        AssetKind::Model => p.accent_secondary,
+        AssetKind::MeshPart => p.info,
+        AssetKind::Image => p.warning,
+        AssetKind::Audio => p.anim_event,
+        AssetKind::Animation => p.success,
+        AssetKind::Package => p.danger,
+        AssetKind::Video => p.accent,
+        AssetKind::Font => p.text_muted,
+        AssetKind::Plugin => p.info,
+        AssetKind::Place => p.accent,
     }
 }
 
@@ -449,17 +449,18 @@ impl AssetManager {
                 pal().accent
             };
             ui.painter().rect_filled(act_r, 4.0, act_bg);
+            let on_accent = pal().text_on_accent;
             if show_new_place {
                 if compact {
-                    icon(ui.painter(), Rect::from_center_size(act_r.center(), Vec2::splat(14.0)), "plus", Color32::WHITE);
+                    icon(ui.painter(), Rect::from_center_size(act_r.center(), Vec2::splat(14.0)), "plus", on_accent);
                 } else {
-                    icon(ui.painter(), Rect::from_min_size(act_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "plus", Color32::WHITE);
+                    icon(ui.painter(), Rect::from_min_size(act_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "plus", on_accent);
                     ui.painter().text(
                         Pos2::new(act_r.min.x + 24.0, act_r.center().y),
                         Align2::LEFT_CENTER,
                         "New Place",
                         medium(12.0),
-                        Color32::WHITE,
+                        on_accent,
                     );
                 }
                 if act_resp.on_hover_text("Create a new subplace in this experience").clicked() {
@@ -469,15 +470,15 @@ impl AssetManager {
                 }
             } else {
                 if compact {
-                    icon(ui.painter(), Rect::from_center_size(act_r.center(), Vec2::splat(14.0)), "upload", Color32::WHITE);
+                    icon(ui.painter(), Rect::from_center_size(act_r.center(), Vec2::splat(14.0)), "upload", on_accent);
                 } else {
-                    icon(ui.painter(), Rect::from_min_size(act_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", Color32::WHITE);
+                    icon(ui.painter(), Rect::from_min_size(act_r.min + Vec2::new(7.0, 5.0), Vec2::splat(14.0)), "upload", on_accent);
                     ui.painter().text(
                         Pos2::new(act_r.min.x + 25.0, act_r.center().y),
                         Align2::LEFT_CENTER,
                         "Import",
                         medium(12.0),
-                        Color32::WHITE,
+                        on_accent,
                     );
                 }
                 if act_resp.on_hover_text("Bulk import images, audio, models, or meshes").clicked() {
@@ -1103,7 +1104,7 @@ impl AssetManager {
         let thumb_h = size.x;
         let thumb_r = Rect::from_min_size(r.min + Vec2::splat(4.0), Vec2::new(size.x - 8.0, thumb_h - 8.0));
         ui.painter().rect_filled(thumb_r, 4.0, pal().bar);
-        icon(ui.painter(), Rect::from_center_size(thumb_r.center(), Vec2::splat(thumb_r.width() * 0.48)), "folder-filled", FOLDER_GOLD);
+        icon(ui.painter(), Rect::from_center_size(thumb_r.center(), Vec2::splat(thumb_r.width() * 0.48)), "folder-filled", pal().warning);
 
         let text_r = Rect::from_min_max(Pos2::new(r.min.x + 6.0, r.min.y + thumb_h), r.max - Vec2::new(6.0, 4.0));
         ui.painter().with_clip_rect(text_r).text(
@@ -1188,15 +1189,17 @@ impl AssetManager {
         }
 
         // Bottom-left type badge pill.
+        let p = pal();
         let badge_r = Rect::from_min_size(Pos2::new(thumb_r.min.x + 4.0, thumb_r.max.y - 20.0), Vec2::splat(16.0));
-        ui.painter().rect_filled(badge_r, 3.0, Color32::from_rgba_unmultiplied(20, 22, 27, 210));
+        ui.painter().rect_filled(badge_r, 3.0, p.popup_bg.gamma_multiply(0.92));
+        ui.painter().rect_stroke(badge_r, 3.0, Stroke::new(1.0, p.border_subtle), StrokeKind::Inside);
         icon(ui.painter(), badge_r.shrink(2.0), entry.kind.icon(), kind_color(entry.kind));
 
         // Start Place pill badge.
         if entry.is_start_place {
             let sp_r = Rect::from_min_size(thumb_r.min + Vec2::new(4.0, 4.0), Vec2::new(40.0, 16.0));
-            ui.painter().rect_filled(sp_r, 3.0, pal().accent);
-            ui.painter().text(sp_r.center(), Align2::CENTER_CENTER, "Start", bold(10.0), Color32::WHITE);
+            ui.painter().rect_filled(sp_r, 3.0, p.accent);
+            ui.painter().text(sp_r.center(), Align2::CENTER_CENTER, "Start", bold(10.0), p.text_on_accent);
         }
 
         // Audio hover Play/Stop button.
@@ -1205,12 +1208,12 @@ impl AssetManager {
             let playing = self.playing_audio == Some(entry.id);
             let btn_r = Rect::from_min_size(Pos2::new(thumb_r.max.x - 24.0, thumb_r.max.y - 24.0), Vec2::splat(20.0));
             let bresp = ui.interact(btn_r, ui.id().with(("am_aud", entry.id)), Sense::click());
-            ui.painter().circle_filled(btn_r.center(), 10.0, if playing { pal().accent } else { Color32::from_rgba_unmultiplied(20, 22, 27, 220) });
+            ui.painter().circle_filled(btn_r.center(), 10.0, if playing { p.accent } else { p.overlay_scrim });
             icon(
                 ui.painter(),
                 btn_r.shrink(4.0),
                 if playing { "player-stop-filled" } else { "player-play-filled" },
-                Color32::WHITE,
+                p.text_on_accent,
             );
             if bresp.clicked() {
                 clicked_audio = true;
@@ -1259,10 +1262,10 @@ impl AssetManager {
             } else if selected {
                 pal().accent
             } else {
-                Color32::from_rgba_unmultiplied(36, 118, 224, 230)
+                pal().accent.gamma_multiply(0.9)
             };
             ui.painter().rect_filled(open_r, 11.0, pill_bg);
-            ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), Color32::WHITE);
+            ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), pal().text_on_accent);
             if oresp.clicked() {
                 clicked_open = true;
                 self.actions.push(Action::OpenPlace(entry.id));
@@ -1377,7 +1380,7 @@ impl AssetManager {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 let bg = if resp.hovered() { pal().card_hover } else if row_idx % 2 == 1 { pal().explorer_row_alt } else { pal().panel };
                 ui.painter().rect_filled(r, 0.0, bg);
-                icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(8.0, 6.0), Vec2::splat(16.0)), "folder-filled", FOLDER_GOLD);
+                icon(ui.painter(), Rect::from_min_size(r.min + Vec2::new(8.0, 6.0), Vec2::splat(16.0)), "folder-filled", pal().warning);
                 ui.painter().text(Pos2::new(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &f.name, medium(12.0), pal().text);
                 if w_type > 0.0 {
                     ui.painter().text(Pos2::new(r.min.x + w_name + 8.0, r.center().y), Align2::LEFT_CENTER, "Folder", FontId::proportional(11.5), pal().text_muted);
@@ -1445,10 +1448,10 @@ impl AssetManager {
                     } else if selected {
                         pal().accent
                     } else {
-                        Color32::from_rgba_unmultiplied(36, 118, 224, 230)
+                        pal().accent.gamma_multiply(0.9)
                     };
                     ui.painter().rect_filled(open_r, 10.0, pill_bg);
-                    ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), Color32::WHITE);
+                    ui.painter().text(open_r.center(), Align2::CENTER_CENTER, "Open", bold(10.5), pal().text_on_accent);
                     if oresp.clicked() {
                         clicked_open = true;
                         self.actions.push(Action::OpenPlace(entry.id));
@@ -2329,7 +2332,7 @@ fn sidebar_item(ui: &mut egui::Ui, icon_name: &str, label: &str, active: bool, c
         ui.painter().rect_filled(ind_r, 1.5, p.accent.gamma_multiply(ind_t));
     }
     let fg = if active { p.selection_text } else { p.text };
-    let ic = if icon_name == "folder" { FOLDER_GOLD } else if active { p.selection_text } else { p.text_muted };
+    let ic = if icon_name == "folder" { p.warning } else if active { p.selection_text } else { p.text_muted };
     icon(ui.painter(), Rect::from_min_size(Pos2::new(r.min.x + indent, r.min.y + 5.0), Vec2::splat(14.0)), icon_name, ic);
 
     let count_w = if count.is_some() { 30.0 } else { 4.0 };

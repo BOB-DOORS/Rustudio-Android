@@ -172,7 +172,283 @@ pub fn placement(key: &str) -> Placement {
         .unwrap_or(row("other", "Panel", Spot::Bottom, &[], 0.24))
 }
 
+
+/// Which edge rail a minimized/collapsed panel docks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RailSide {
+    Left,
+    Right,
+    Bottom,
+}
+
+/// Minimum usable width in logical points for left/right docked side panels.
+pub const SIDE_PANEL_MIN_PX: f32 = 175.0;
+/// Minimum fraction of workspace width for left/right docked side panels.
+pub const SIDE_PANEL_MIN_FRAC: f32 = 0.15;
+/// Maximum fraction of workspace width for left/right docked side panels.
+pub const SIDE_PANEL_MAX_FRAC: f32 = 0.42;
+/// Minimum fraction of workspace width reserved for the 3D viewport.
+pub const VIEWPORT_MIN_WIDTH_FRAC: f32 = 0.28;
+/// Minimum fraction of workspace height for bottom docked panels.
+pub const BOTTOM_PANEL_MIN_FRAC: f32 = 0.14;
+/// Maximum fraction of workspace height for bottom docked panels.
+pub const BOTTOM_PANEL_MAX_FRAC: f32 = 0.50;
+
+/// Returns the Tabler vector icon name for a panel key.
+pub fn tab_icon_name(key: &str) -> &'static str {
+    match key {
+        "viewport" => "cube",
+        "subplace" => "world",
+        "explorer" => "list-tree",
+        "toolbox" => "packages",
+        "properties" => "adjustments-horizontal",
+        "asset_manager" => "folders",
+        "terrain_editor" => "mountain",
+        "output" => "terminal-2",
+        "clip_editor" | "anim_editor" => "movie",
+        "script" => "file-code",
+        "file_sync" => "refresh-dot",
+        "avatar_settings" | "character_builder" | "avatar_setup" | "accessory_editor" => "user-cog",
+        "microprofiler" | "perf_diagnostics" => "gauge",
+        "find_in_place" | "find_replace" => "search",
+        "mcp" => "plug",
+        "command_bar" => "terminal",
+        "tag_editor" | "style_editor" | "material_manager" | "material_generator" => "tools",
+        _ => "puzzle",
+    }
+}
+
+/// Returns the default edge rail (`Left`, `Right`, or `Bottom`) for a panel key.
+pub fn default_rail_side(key: &str) -> RailSide {
+    match key {
+        "explorer"
+        | "toolbox"
+        | "align"
+        | "insert_object"
+        | "drafts"
+        | "activity_history"
+        | "localization_tools"
+        | "player_emulator" => RailSide::Left,
+        "properties"
+        | "asset_manager"
+        | "terrain_editor"
+        | "file_sync"
+        | "mcp"
+        | "avatar_settings"
+        | "character_builder"
+        | "avatar_setup"
+        | "accessory_editor"
+        | "tag_editor"
+        | "collision_groups"
+        | "live_collaborators"
+        | "controller_emulator"
+        | "style_editor" => RailSide::Right,
+        "output"
+        | "clip_editor"
+        | "anim_editor"
+        | "find_in_place"
+        | "find_replace"
+        | "command_bar"
+        | "script_analysis"
+        | "run_script"
+        | "breakpoints"
+        | "watch"
+        | "call_stack"
+        | "material_manager"
+        | "scene_analysis"
+        | "microprofiler"
+        | "perf_diagnostics"
+        | "script_activity"
+        | "task_scheduler" => RailSide::Bottom,
+        other => match placement(other).spot {
+            Spot::Left => RailSide::Left,
+            Spot::Right => RailSide::Right,
+            Spot::Bottom | Spot::BottomFull | Spot::Top | Spot::Center => RailSide::Bottom,
+        },
+    }
+}
+
+/// Infers which edge rail a currently-docked `tab` belongs to based on its live
+/// position relative to `Tab::Viewport` in the dock tree (falling back to
+/// [`default_rail_side`] when not docked or when in its default bottom-oriented slot).
+pub fn infer_rail_side(dock: &DockState<Tab>, tab: &Tab) -> RailSide {
+    let default_side = default_rail_side(tab.key());
+    let tree = dock.main_surface();
+    let Some((tab_node, _)) = tree.find_tab(tab) else {
+        return default_side;
+    };
+    let Some((vp_node, _)) = tree.find_tab(&Tab::Viewport) else {
+        return default_side;
+    };
+    if tab_node == vp_node {
+        return default_side;
+    }
+
+    // Collect ancestors from tab_node up to root, tracking which child branch we came from.
+    let mut tab_ancestors: Vec<(NodeIndex, bool)> = Vec::new();
+    let mut cur = tab_node;
+    while let Some(p) = cur.parent() {
+        tab_ancestors.push((p, cur.is_left()));
+        cur = p;
+    }
+
+    // Walk up from vp_node until we hit the lowest common ancestor with tab_node.
+    let mut vp_cur = vp_node;
+    while let Some(p) = vp_cur.parent() {
+        if let Some(&(_, tab_on_left)) = tab_ancestors.iter().find(|(anc, _)| *anc == p) {
+            return match &tree[p] {
+                Node::Vertical(_) => {
+                    if !tab_on_left {
+                        RailSide::Bottom
+                    } else {
+                        default_side
+                    }
+                }
+                Node::Horizontal(_) => {
+                    if tab_on_left {
+                        // Bottom-default tools (e.g. Output under Explorer) stay on the Bottom rail
+                        // unless explicitly dragged to the right side of the viewport.
+                        if default_side == RailSide::Bottom {
+                            RailSide::Bottom
+                        } else {
+                            RailSide::Left
+                        }
+                    } else {
+                        RailSide::Right
+                    }
+                }
+                _ => default_side,
+            };
+        }
+        vp_cur = p;
+    }
+
+    default_side
+}
+
+/// Clamps left, right, and bottom dock splitter fractions on every frame/drag so:
+/// - Left and right side panels stay between `max(175px, 15%)` and `42%` of workspace width,
+///   while guaranteeing the 3D viewport always retains at least `28%` of workspace width.
+/// - Bottom panels stay between `14%` and `50%` of workspace height.
+pub fn clamp_dock_splits(dock: &mut DockState<Tab>, workspace_size: egui::Vec2) {
+    let ws_w = workspace_size.x;
+    let ws_h = workspace_size.y;
+    if !ws_w.is_finite() || !ws_h.is_finite() || ws_w <= 1.0 || ws_h <= 1.0 {
+        return;
+    }
+
+    let tree = dock.main_surface_mut();
+    let len = tree.len();
+    if len == 0 {
+        return;
+    }
+
+    fn subtree_has_viewport(tree: &egui_dock::Tree<Tab>, n: NodeIndex, memo: &mut [Option<bool>]) -> bool {
+        if n.0 >= tree.len() {
+            return false;
+        }
+        if let Some(v) = memo[n.0] {
+            return v;
+        }
+        let has = match &tree[n] {
+            Node::Leaf(l) => l.tabs().iter().any(|t| matches!(t, Tab::Viewport)),
+            Node::Horizontal(_) | Node::Vertical(_) => {
+                subtree_has_viewport(tree, n.left(), memo)
+                    || subtree_has_viewport(tree, n.right(), memo)
+            }
+            Node::Empty => false,
+        };
+        memo[n.0] = Some(has);
+        has
+    }
+
+    let mut memo = vec![None; len];
+    let _ = subtree_has_viewport(tree, NodeIndex::root(), &mut memo);
+
+    fn clamp_node(
+        tree: &mut egui_dock::Tree<Tab>,
+        memo: &[Option<bool>],
+        n: NodeIndex,
+        node_w: f32,
+        node_h: f32,
+        ws_w: f32,
+        ws_h: f32,
+    ) {
+        if n.0 >= tree.len() || node_w <= 1.0 || node_h <= 1.0 {
+            return;
+        }
+        let l = n.left();
+        let r = n.right();
+        let left_has_vp = l.0 < memo.len() && memo[l.0].unwrap_or(false);
+        let right_has_vp = r.0 < memo.len() && memo[r.0].unwrap_or(false);
+
+        match &mut tree[n] {
+            Node::Horizontal(s) => {
+                if !s.fraction.is_finite() {
+                    s.fraction = 0.5;
+                }
+                if right_has_vp && !left_has_vp {
+                    // Left side panel split.
+                    let min_w = SIDE_PANEL_MIN_PX.max(ws_w * SIDE_PANEL_MIN_FRAC);
+                    let max_w_side = ws_w * SIDE_PANEL_MAX_FRAC;
+                    let max_w_vp = (node_w - ws_w * VIEWPORT_MIN_WIDTH_FRAC).max(0.0);
+                    let max_w = max_w_side.min(max_w_vp);
+                    let hi = (max_w / node_w).clamp(0.05, 0.95);
+                    let lo = (min_w / node_w).clamp(0.05, hi);
+                    s.fraction = s.fraction.clamp(lo, hi);
+                } else if left_has_vp && !right_has_vp {
+                    // Right side panel split.
+                    let min_w = SIDE_PANEL_MIN_PX.max(ws_w * SIDE_PANEL_MIN_FRAC);
+                    let max_w_side = ws_w * SIDE_PANEL_MAX_FRAC;
+                    let max_w_vp = (node_w - ws_w * VIEWPORT_MIN_WIDTH_FRAC).max(0.0);
+                    let max_w = max_w_side.min(max_w_vp);
+                    let hi = (max_w / node_w).clamp(0.05, 0.95);
+                    let lo = (min_w / node_w).clamp(0.05, hi);
+                    let right_f = (1.0 - s.fraction).clamp(lo, hi);
+                    s.fraction = 1.0 - right_f;
+                } else {
+                    s.fraction = s.fraction.clamp(SIDE_PANEL_MIN_FRAC, 1.0 - SIDE_PANEL_MIN_FRAC);
+                }
+                let f = s.fraction;
+                clamp_node(tree, memo, l, node_w * f, node_h, ws_w, ws_h);
+                clamp_node(tree, memo, r, node_w * (1.0 - f), node_h, ws_w, ws_h);
+            }
+            Node::Vertical(s) => {
+                if !s.fraction.is_finite() {
+                    s.fraction = 0.5;
+                }
+                if left_has_vp && !right_has_vp {
+                    // Bottom panel split under Viewport.
+                    let min_h = ws_h * BOTTOM_PANEL_MIN_FRAC;
+                    let max_h = ws_h * BOTTOM_PANEL_MAX_FRAC;
+                    let hi = (max_h / node_h).clamp(BOTTOM_PANEL_MIN_FRAC, 0.95).min(BOTTOM_PANEL_MAX_FRAC.max(max_h / node_h));
+                    let lo = (min_h / node_h).clamp(0.05, hi);
+                    let bottom_f = (1.0 - s.fraction).clamp(lo, hi);
+                    s.fraction = 1.0 - bottom_f;
+                } else if right_has_vp && !left_has_vp {
+                    // Top panel split above Viewport.
+                    s.fraction = s.fraction.clamp(BOTTOM_PANEL_MIN_FRAC, BOTTOM_PANEL_MAX_FRAC);
+                } else {
+                    // Internal vertical split inside a side column (e.g. Explorer above Output).
+                    s.fraction = s.fraction.clamp(BOTTOM_PANEL_MIN_FRAC, 1.0 - BOTTOM_PANEL_MIN_FRAC);
+                }
+                let f = s.fraction;
+                clamp_node(tree, memo, l, node_w, node_h * f, ws_w, ws_h);
+                clamp_node(tree, memo, r, node_w, node_h * (1.0 - f), ws_w, ws_h);
+            }
+            Node::Leaf(_) | Node::Empty => {}
+        }
+    }
+
+    clamp_node(tree, &memo, NodeIndex::root(), ws_w, ws_h, ws_w, ws_h);
+}
+
 impl Tab {
+    /// Tabler vector icon name for this tab (used in dock tab bars and edge rails).
+    pub fn icon_name(&self) -> &'static str {
+        tab_icon_name(self.key())
+    }
+
     /// A stable name for the panel (placement row, saved homes, app ids).
     pub fn key(&self) -> &'static str {
         match self {
@@ -671,6 +947,8 @@ pub enum DockMove {
 pub struct Panels {
     pub popped: Vec<Popped>,
     pub homes: HashMap<String, Home>,
+    /// Last known edge rail (`Left`, `Right`, or `Bottom`) for each minimized panel key.
+    pub minimized_sides: HashMap<String, RailSide>,
 }
 
 /// Where a tab is.
@@ -911,6 +1189,20 @@ impl Panels {
         }
     }
 
+    /// Records which edge rail `tab` should appear on when minimized from `dock`.
+    pub fn record_minimized_side(&mut self, dock: &DockState<Tab>, tab: &Tab) {
+        let side = infer_rail_side(dock, tab);
+        self.minimized_sides.insert(tab.key().to_string(), side);
+    }
+
+    /// Returns the edge rail (`Left`, `Right`, or `Bottom`) for a minimized `tab`.
+    pub fn rail_side_for(&self, tab: &Tab) -> RailSide {
+        if let Some(&side) = self.minimized_sides.get(tab.key()) {
+            return side;
+        }
+        default_rail_side(tab.key())
+    }
+
     /// Every tab in a panel window.
     pub fn popped_tabs(&self) -> impl Iterator<Item = Tab> + '_ {
         self.popped.iter().flat_map(|w| w.dock.iter_all_tabs().map(|(_, t)| *t))
@@ -1144,6 +1436,174 @@ mod tests {
         assert_eq!(p.popped[0].pos, Some([110.0, 70.0]));
         // egui_dock opens a tab dragged off the main dock at 80 % of its group.
         assert_eq!(p.popped[0].size, [320.0, 160.0]);
+    }
+
+
+    #[test]
+    fn tab_icons_valid_and_distinct() {
+        let core_tabs = [
+            Tab::Viewport,
+            Tab::Explorer,
+            Tab::Toolbox,
+            Tab::Properties,
+            Tab::AssetManager,
+            Tab::TerrainEditor,
+            Tab::Output,
+            Tab::AnimEditor,
+            Tab::FileSync,
+            Tab::AvatarSettings,
+            Tab::Profiler,
+            Tab::Script(rbx_dom_weak::types::Ref::new()),
+            Tab::Subplace(1),
+            Tab::Plugin(0),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for tab in core_tabs {
+            let icon = tab.icon_name();
+            assert!(
+                rustudio_engine::ti::has(icon),
+                "missing Tabler icon `{icon}` for {tab:?}"
+            );
+            assert!(
+                rustudio_engine::ti::glyph(icon).is_some(),
+                "missing Tabler glyph `{icon}` for {tab:?}"
+            );
+            assert!(
+                seen.insert(icon),
+                "duplicate core Tabler icon `{icon}` for {tab:?}"
+            );
+        }
+        for key in ["find_in_place", "find_replace", "mcp", "character_builder", "command_bar"] {
+            let icon = tab_icon_name(key);
+            assert!(rustudio_engine::ti::has(icon), "missing Tabler icon `{icon}` for `{key}`");
+        }
+        for p in PLACEMENTS {
+            let icon = tab_icon_name(p.key);
+            assert!(rustudio_engine::ti::has(icon), "missing Tabler icon `{icon}` for placement `{}`", p.key);
+        }
+    }
+
+    #[test]
+    fn minimized_rail_side_assignment_defaults_and_inferred() {
+        // Default side mapping matches Studio edge rail conventions.
+        assert_eq!(default_rail_side("explorer"), RailSide::Left);
+        assert_eq!(default_rail_side("toolbox"), RailSide::Left);
+        assert_eq!(default_rail_side("properties"), RailSide::Right);
+        assert_eq!(default_rail_side("asset_manager"), RailSide::Right);
+        assert_eq!(default_rail_side("terrain_editor"), RailSide::Right);
+        assert_eq!(default_rail_side("file_sync"), RailSide::Right);
+        assert_eq!(default_rail_side("mcp"), RailSide::Right);
+        assert_eq!(default_rail_side("avatar_settings"), RailSide::Right);
+        assert_eq!(default_rail_side("character_builder"), RailSide::Right);
+        assert_eq!(default_rail_side("output"), RailSide::Bottom);
+        assert_eq!(default_rail_side("clip_editor"), RailSide::Bottom);
+        assert_eq!(default_rail_side("find_in_place"), RailSide::Bottom);
+
+        // Live dock inference on default layout.
+        let mut dock = default_dock();
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AnimEditor, &homes);
+        assert_eq!(infer_rail_side(&dock, &Tab::Explorer), RailSide::Left);
+        assert_eq!(infer_rail_side(&dock, &Tab::Properties), RailSide::Right);
+        assert_eq!(infer_rail_side(&dock, &Tab::Output), RailSide::Bottom);
+        assert_eq!(infer_rail_side(&dock, &Tab::AnimEditor), RailSide::Bottom);
+
+        // Moving Explorer to the right column updates its recorded rail side to Right.
+        let mut panels = Panels::default();
+        remove(&mut dock, Tab::Explorer);
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        dock.main_surface_mut()[pr_node].append_tab(Tab::Explorer);
+        panels.record_minimized_side(&dock, &Tab::Explorer);
+        assert_eq!(panels.rail_side_for(&Tab::Explorer), RailSide::Right);
+    }
+
+    #[test]
+    fn clamp_dock_splits_enforces_side_viewport_and_bottom_bounds() {
+        // 1. Left + Right + Bottom splits pushed to extreme values.
+        let mut dock = default_dock();
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AnimEditor, &homes);
+
+        let ws = egui::vec2(1000.0, 600.0);
+
+        // Crush left and right panels to 1% each and bottom to 2%.
+        for node in dock.main_surface_mut().iter_mut() {
+            match node {
+                Node::Horizontal(s) => s.fraction = 0.01,
+                Node::Vertical(s) => s.fraction = 0.98,
+                _ => {}
+            }
+        }
+        clamp_dock_splits(&mut dock, ws);
+
+        // Helper to compute the exact width of any node in the horizontal/vertical split tree.
+        fn node_size(tree: &egui_dock::Tree<Tab>, target: NodeIndex, ws: egui::Vec2) -> egui::Vec2 {
+            let mut path = Vec::new();
+            let mut cur = target;
+            while let Some(p) = cur.parent() {
+                path.push((p, cur.is_left()));
+                cur = p;
+            }
+            let mut size = ws;
+            for (p, is_left) in path.into_iter().rev() {
+                match &tree[p] {
+                    Node::Horizontal(s) => size.x *= if is_left { s.fraction } else { 1.0 - s.fraction },
+                    Node::Vertical(s) => size.y *= if is_left { s.fraction } else { 1.0 - s.fraction },
+                    _ => {}
+                }
+            }
+            size
+        }
+
+        // Verify left >= 175px, right <= 42%, viewport >= 28%, and bottom >= 14%.
+        let tree = dock.main_surface();
+        let (ex_node, _) = tree.find_tab(&Tab::Explorer).unwrap();
+        let (pr_node, _) = tree.find_tab(&Tab::Properties).unwrap();
+        let (vp_node, _) = tree.find_tab(&Tab::Viewport).unwrap();
+        let (anim_node, _) = tree.find_tab(&Tab::AnimEditor).unwrap();
+
+        let ex_w = node_size(tree, ex_node, ws).x;
+        let pr_w = node_size(tree, pr_node, ws).x;
+        let vp_w = node_size(tree, vp_node, ws).x;
+        let anim_h = node_size(tree, anim_node, ws).y;
+
+        assert!(ex_w >= SIDE_PANEL_MIN_PX - 0.5 && ex_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "ex_w={ex_w}");
+        assert!(pr_w >= SIDE_PANEL_MIN_PX - 0.5 && pr_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "pr_w={pr_w}");
+        assert!(vp_w >= ws.x * VIEWPORT_MIN_WIDTH_FRAC - 0.5, "vp_w={vp_w}");
+        assert!(
+            anim_h >= ws.y * BOTTOM_PANEL_MIN_FRAC - 0.5 && anim_h <= ws.y * BOTTOM_PANEL_MAX_FRAC + 0.5,
+            "anim_h={anim_h}"
+        );
+
+        // 2. Expand both left and right panels aggressively so they try to crush the viewport.
+        let mut dock2 = default_dock();
+        for (i, node) in dock2.main_surface_mut().iter_mut().enumerate() {
+            let ni = NodeIndex(i);
+            if let Node::Horizontal(s) = node {
+                s.fraction = if ni == NodeIndex::root() { 0.15 } else { 0.90 };
+            }
+        }
+        clamp_dock_splits(&mut dock2, ws);
+        let t2 = dock2.main_surface();
+        let (ex2, _) = t2.find_tab(&Tab::Explorer).unwrap();
+        let (pr2, _) = t2.find_tab(&Tab::Properties).unwrap();
+        let (vp2, _) = t2.find_tab(&Tab::Viewport).unwrap();
+        let left_w = node_size(t2, ex2, ws).x;
+        let right_w = node_size(t2, pr2, ws).x;
+        let vp_w2 = node_size(t2, vp2, ws).x;
+        assert!(left_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "left_w={left_w}");
+        assert!(right_w <= ws.x * SIDE_PANEL_MAX_FRAC + 0.5, "right_w={right_w}");
+        assert!(vp_w2 >= ws.x * VIEWPORT_MIN_WIDTH_FRAC - 0.5, "viewport crushed: vp_w2={vp_w2}");
+
+        // 3. Bottom panel trying to take 90% height is capped at 50%.
+        let mut dock3 = DockState::new(vec![Tab::Viewport]);
+        dock3.main_surface_mut().split_below(NodeIndex::root(), 0.10, vec![Tab::AnimEditor]);
+        clamp_dock_splits(&mut dock3, ws);
+        let bottom_share = match &dock3.main_surface()[NodeIndex::root()] {
+            Node::Vertical(s) => 1.0 - s.fraction,
+            _ => unreachable!(),
+        };
+        assert!((bottom_share - BOTTOM_PANEL_MAX_FRAC).abs() < 1e-4, "bottom_share={bottom_share}");
     }
 
     #[test]

@@ -144,10 +144,10 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
                 }
                 if Some(n) == cur && !ring_drawn {
                     ring_drawn = true;
-                    painter.add(egui::Shape::closed_line(hexagon(c, HEX_R + 0.5), Stroke::new(2.0, Color32::from_rgb(255, 255, 0))));
-                    painter.add(egui::Shape::closed_line(hexagon(c, HEX_R + 2.5), Stroke::new(2.0, Color32::from_rgb(255, 0, 0))));
+                    painter.add(egui::Shape::closed_line(hexagon(c, HEX_R + 0.5), Stroke::new(2.0, pal.warning)));
+                    painter.add(egui::Shape::closed_line(hexagon(c, HEX_R + 2.5), Stroke::new(2.0, pal.danger)));
                 } else if inside {
-                    let ring = if pal.is_light { pal.border_strong } else { Color32::WHITE };
+                    let ring = if pal.is_light { pal.border_strong } else { pal.text };
                     painter.add(egui::Shape::closed_line(hexagon(c, HEX_R + 0.5), Stroke::new(2.0, ring)));
                 }
             }

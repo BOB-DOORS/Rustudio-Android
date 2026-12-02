@@ -74,6 +74,29 @@ fn anim_pal() -> crate::studio_ui::theme::ThemePalette {
     crate::studio_ui::theme::current()
 }
 
+/// Semantic RX/RY/RZ/PX/PY/PZ channel colors adapted for light vs dark/Christmas themes.
+fn anim_axis_colors(is_light: bool) -> [Color32; 6] {
+    if is_light {
+        [
+            Color32::from_rgb(204, 42, 48),  // RX
+            Color32::from_rgb(28, 148, 60),  // RY
+            Color32::from_rgb(32, 98, 210),  // RZ
+            Color32::from_rgb(196, 104, 16), // PX
+            Color32::from_rgb(14, 142, 136), // PY
+            Color32::from_rgb(126, 68, 204), // PZ
+        ]
+    } else {
+        [
+            Color32::from_rgb(240, 95, 95),   // RX
+            Color32::from_rgb(95, 220, 115),  // RY
+            Color32::from_rgb(95, 160, 250),  // RZ
+            Color32::from_rgb(245, 165, 80),  // PX
+            Color32::from_rgb(80, 215, 205),  // PY
+            Color32::from_rgb(185, 130, 250), // PZ
+        ]
+    }
+}
+
 const FPS_OPTIONS: [u32; 3] = [24, 30, 60];
 
 #[derive(Clone)]
@@ -667,13 +690,24 @@ impl PoseEasingStyle {
     }
 
     fn color(self) -> Color32 {
-        match self {
-            Self::Linear => Color32::from_rgb(235, 195, 78),
-            Self::Constant => Color32::from_rgb(240, 102, 108),
-            Self::Cubic => Color32::from_rgb(104, 190, 255),
-            Self::CubicV2 => Color32::from_rgb(162, 128, 255),
-            Self::Elastic => Color32::from_rgb(94, 230, 156),
-            Self::Bounce => Color32::from_rgb(255, 150, 84),
+        if anim_pal().is_light {
+            match self {
+                Self::Linear => Color32::from_rgb(176, 128, 12),
+                Self::Constant => Color32::from_rgb(198, 46, 56),
+                Self::Cubic => Color32::from_rgb(20, 114, 204),
+                Self::CubicV2 => Color32::from_rgb(112, 68, 212),
+                Self::Elastic => Color32::from_rgb(20, 148, 86),
+                Self::Bounce => Color32::from_rgb(204, 92, 22),
+            }
+        } else {
+            match self {
+                Self::Linear => Color32::from_rgb(235, 195, 78),
+                Self::Constant => Color32::from_rgb(240, 102, 108),
+                Self::Cubic => Color32::from_rgb(104, 190, 255),
+                Self::CubicV2 => Color32::from_rgb(162, 128, 255),
+                Self::Elastic => Color32::from_rgb(94, 230, 156),
+                Self::Bounce => Color32::from_rgb(255, 150, 84),
+            }
         }
     }
 
@@ -5923,16 +5957,17 @@ impl Editor {
             });
         };
 
+        let axis_cols = anim_axis_colors(anim_pal().is_light);
         ui.label(RichText::new("Rotation (deg)").small().color(anim_pal().text_dim));
-        axis_row(ui, "RX", Color32::from_rgb(240, 100, 100), &mut rot.x, -180.0..=180.0, 15.0, "°", 1);
-        axis_row(ui, "RY", Color32::from_rgb(100, 220, 120), &mut rot.y, -180.0..=180.0, 15.0, "°", 1);
-        axis_row(ui, "RZ", Color32::from_rgb(100, 160, 250), &mut rot.z, -180.0..=180.0, 15.0, "°", 1);
+        axis_row(ui, "RX", axis_cols[0], &mut rot.x, -180.0..=180.0, 15.0, "°", 1);
+        axis_row(ui, "RY", axis_cols[1], &mut rot.y, -180.0..=180.0, 15.0, "°", 1);
+        axis_row(ui, "RZ", axis_cols[2], &mut rot.z, -180.0..=180.0, 15.0, "°", 1);
 
         ui.add_space(3.0);
         ui.label(RichText::new("Position (studs)").small().color(anim_pal().text_dim));
-        axis_row(ui, "PX", Color32::from_rgb(245, 165, 80), &mut pos.x, -5.0..=5.0, 0.25, "", 2);
-        axis_row(ui, "PY", Color32::from_rgb(80, 215, 205), &mut pos.y, -5.0..=5.0, 0.25, "", 2);
-        axis_row(ui, "PZ", Color32::from_rgb(185, 130, 250), &mut pos.z, -5.0..=5.0, 0.25, "", 2);
+        axis_row(ui, "PX", axis_cols[3], &mut pos.x, -5.0..=5.0, 0.25, "", 2);
+        axis_row(ui, "PY", axis_cols[4], &mut pos.y, -5.0..=5.0, 0.25, "", 2);
+        axis_row(ui, "PZ", axis_cols[5], &mut pos.z, -5.0..=5.0, 0.25, "", 2);
 
         self.game.touch.zones.direct_drag.extend(slider_rects);
 
@@ -6014,13 +6049,14 @@ impl Editor {
             return;
         };
 
+        let axis_cols = anim_axis_colors(anim_pal().is_light);
         let ch_meta: [(&str, Color32, bool); 6] = [
-            ("RX", Color32::from_rgb(240, 95, 95), true),
-            ("RY", Color32::from_rgb(95, 220, 115), true),
-            ("RZ", Color32::from_rgb(95, 160, 250), true),
-            ("PX", Color32::from_rgb(245, 165, 80), false),
-            ("PY", Color32::from_rgb(80, 215, 205), false),
-            ("PZ", Color32::from_rgb(185, 130, 250), false),
+            ("RX", axis_cols[0], true),
+            ("RY", axis_cols[1], true),
+            ("RZ", axis_cols[2], true),
+            ("PX", axis_cols[3], false),
+            ("PY", axis_cols[4], false),
+            ("PZ", axis_cols[5], false),
         ];
 
         // Compact single-line header bar: Joint selector + channel toggles

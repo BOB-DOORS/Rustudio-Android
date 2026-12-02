@@ -94,7 +94,7 @@ impl Editor {
             }
         });
         if self.ui.zoom < min_comfortable {
-            ui.label(RichText::new("⚠ Current UI size may be too small for your screen").small().color(egui::Color32::from_rgb(245, 190, 70)));
+            ui.label(RichText::new("⚠ Current UI size may be too small for your screen").small().color(crate::studio_ui::theme::current().warning));
         }
         ui.separator();
         ui.label(RichText::new("Editor Virtual Joystick & Touch Look").strong());

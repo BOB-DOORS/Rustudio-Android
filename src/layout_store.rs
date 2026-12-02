@@ -137,9 +137,12 @@ pub struct Layout {
     /// Editor virtual joystick & touch camera rotation settings.
     #[serde(default)]
     pub joystick: Option<crate::editor_joystick::JoystickConfig>,
-    /// Minimized and closed panels kept in the bottom recovery tray across sessions.
+    /// Minimized and closed panels kept in the side-edge collapse rails across sessions.
     #[serde(default)]
     pub minimized: Vec<SavedTab>,
+    /// Remembered edge rail side (`Left`, `Right`, or `Bottom`) for minimized panels.
+    #[serde(default)]
+    pub minimized_sides: HashMap<String, crate::panels::RailSide>,
     /// Saved top-left position of the on-screen virtual mouse touchpad.
     #[serde(default)]
     pub virtual_mouse_pos: Option<[f32; 2]>,
@@ -225,6 +228,7 @@ pub fn migrate_layout(mut layout: Layout) -> Option<Layout> {
             layout.homes.clear();
             layout.popped.clear();
             layout.minimized.clear();
+            layout.minimized_sides.clear();
             Some(layout)
         }
         _ => None,
@@ -291,7 +295,11 @@ impl Layout {
     /// The saved panel windows and homes. Tabs also in `main` (or in an
     /// earlier window) are dropped, and windows left empty.
     pub fn panels(&self, main: &DockState<Tab>) -> Panels {
-        let mut out = Panels { popped: Vec::new(), homes: self.homes.clone() };
+        let mut out = Panels {
+            popped: Vec::new(),
+            homes: self.homes.clone(),
+            minimized_sides: self.minimized_sides.clone(),
+        };
         for w in &self.popped {
             let mut dock = w.dock.map_tabs(|t| t.tab());
             dock.retain_tabs(|t| *t != Tab::Viewport && main.find_tab(t).is_none() && out.locate(main, t).is_none());
@@ -561,6 +569,7 @@ impl Saver {
             floating_windows: mobile_windows.to_saved(),
             joystick: Some(ed.joystick_config),
             minimized: ed.ui.minimized_tabs.iter().filter_map(SavedTab::from_tab).collect(),
+            minimized_sides: panels.minimized_sides.clone(),
             virtual_mouse_pos: ed.virtual_mouse.pos.filter(|p| p.x.is_finite() && p.y.is_finite()).map(|p| [p.x.round(), p.y.round()]),
             virtual_mouse_size: ed.virtual_mouse.size.filter(|s| s.x.is_finite() && s.y.is_finite()).map(|s| [s.x.round(), s.y.round()]),
         };
@@ -695,5 +704,28 @@ mod tests {
         assert!(migrated.minimized.is_empty());
         assert_eq!(migrated.zoom, Some(1.35));
         assert_eq!(migrated.show_grid, Some(false));
+    }
+
+    #[test]
+    fn minimized_sides_round_trip_in_layout() {
+        let main = default_dock();
+        let mut sides = HashMap::new();
+        sides.insert("explorer".into(), crate::panels::RailSide::Left);
+        sides.insert("properties".into(), crate::panels::RailSide::Right);
+        sides.insert("output".into(), crate::panels::RailSide::Bottom);
+
+        let layout = Layout {
+            version: VERSION,
+            minimized: vec![SavedTab::Explorer, SavedTab::Properties, SavedTab::Output],
+            minimized_sides: sides.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&layout).unwrap();
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        let panels = back.panels(&main);
+        assert_eq!(panels.minimized_sides, sides);
+        assert_eq!(panels.rail_side_for(&Tab::Explorer), crate::panels::RailSide::Left);
+        assert_eq!(panels.rail_side_for(&Tab::Properties), crate::panels::RailSide::Right);
+        assert_eq!(panels.rail_side_for(&Tab::Output), crate::panels::RailSide::Bottom);
     }
 }

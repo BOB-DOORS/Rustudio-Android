@@ -20,8 +20,12 @@ use std::sync::OnceLock;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 pub const SPIN_W: f32 = 65.0;
+/// Legacy constants retained only for compatibility; live rendering uses `crate::studio_ui::theme::current()`.
+#[allow(dead_code)]
 pub const SPIN_BG: Color32 = Color32::from_rgb(40, 41, 49);
+#[allow(dead_code)]
 pub const HANDLE: Color32 = Color32::from_rgb(53, 55, 65);
+#[allow(dead_code)]
 pub const HANDLE_EDGE: Color32 = Color32::from_rgb(32, 34, 39);
 pub const HANDLE_W: f32 = 9.0;
 pub const HANDLE_H: f32 = 14.0;

@@ -41,7 +41,7 @@ use crate::app::{Editor, Level, Tool};
 use crate::plugin_host::api::menus::{self, MenuView, OpenMenu};
 use crate::plugin_host::api::toolbar::{self, RibbonButton, RibbonGroup};
 use rustudio_engine::runtime::Side;
-use rustudio_engine::theme;
+use crate::studio_ui::theme;
 
 use super::{Trigger, UiKind};
 
@@ -54,9 +54,6 @@ const LABEL_MAX: f32 = 76.0;
 const GROUP_LEFT: f32 = 7.0;
 const GROUP_RIGHT: f32 = 4.0;
 const STRIP_H: f32 = 54.0;
-const FAILED_BOX: Color32 = Color32::from_rgb(47, 48, 57);
-const ACTIVE_BOX: Color32 = Color32::from_rgb(64, 66, 74);
-const TIP_BG: Color32 = Color32::from_rgb(52, 54, 62);
 
 /// Which VM's toolbars the editor shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,9 +746,10 @@ impl Editor {
                     dividers.push(x);
                 }
                 x += if gi > 0 { GROUP_LEFT } else { GROUP_LEFT - 2.0 };
+                let measure_col = theme::current().text;
                 for (bi, b) in g.buttons.iter().enumerate() {
-                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x, &b.label, LABEL_MAX);
-                    let tw = f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x;
+                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), measure_col).size().x, &b.label, LABEL_MAX);
+                    let tw = f.layout_no_wrap(label.clone(), font.clone(), measure_col).size().x;
                     let w = (tw + CELL_PAD).max(CELL_MIN);
                     cells.push((gi, bi, x, w, label));
                     x += w;
@@ -765,9 +763,10 @@ impl Editor {
                 } else {
                     x += GROUP_LEFT - 2.0;
                 }
+                let measure_col = theme::current().text;
                 for (fi, (_, _, name, _)) in failed.iter().enumerate() {
-                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x, name, LABEL_MAX);
-                    let tw = f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x;
+                    let label = elide(|s: &str| f.layout_no_wrap(s.to_string(), font.clone(), measure_col).size().x, name, LABEL_MAX);
+                    let tw = f.layout_no_wrap(label.clone(), font.clone(), measure_col).size().x;
                     let w = (tw + CELL_PAD).max(CELL_MIN);
                     failed_cells.push((fi, x, w, label));
                     x += w;
@@ -824,9 +823,10 @@ impl Editor {
         self.plugin_bar.scroll = self.plugin_bar.scroll.clamp(0.0, (total - strip.width()).max(0.0));
         let ox = strip.min.x - self.plugin_bar.scroll;
         let painter = ui.painter_at(strip);
+        let pal = theme::current();
         for d in dividers {
             let r = Rect::from_min_size(egui::pos2(ox + d, strip.min.y + 4.0), Vec2::new(1.0, STRIP_H - 6.0));
-            painter.rect_filled(r, 0.0, theme::DIVIDER);
+            painter.rect_filled(r, 0.0, pal.divider);
         }
         enum RibbonPluginAction {
             SetEnabled { store_id: String, enabled: bool },
@@ -854,18 +854,18 @@ impl Editor {
             let resp = ui.interact(cell.intersect(strip), id, Sense::click());
             let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX / 2.0), Vec2::splat(BOX));
             if b.active {
-                painter.rect_filled(boxr, 4.0, ACTIVE_BOX);
+                painter.rect_filled(boxr, 4.0, pal.tab_active);
             } else if usable && resp.hovered() {
-                painter.rect_filled(boxr, 4.0, theme::HOVER_BG);
+                painter.rect_filled(boxr, 4.0, pal.hover);
             }
             let dim = |c: Color32| if usable { c } else { c.gamma_multiply(0.45) };
-            self.paint_plugin_icon(&ctx, &painter, boxr, &b.icon, dim(Color32::WHITE), dim(theme::TEXT));
+            self.paint_plugin_icon(&ctx, &painter, boxr, &b.icon, dim(Color32::WHITE), dim(pal.text));
             painter.text(
                 egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX + 11.0),
                 egui::Align2::CENTER_CENTER,
                 label,
                 font.clone(),
-                dim(theme::TEXT),
+                dim(pal.text),
             );
             resp.context_menu(|ui| {
                 let store_list = self.plugin_store.store.list();
@@ -874,7 +874,7 @@ impl Editor {
                     .and_then(|sid| store_list.iter().find(|p| p.id == *sid))
                     .or_else(|| store_list.iter().find(|p| p.id == group.plugin_name));
                 let header = store_src.map(|p| p.name.as_str()).unwrap_or(group.plugin_name.as_str());
-                ui.label(egui::RichText::new(header).small().color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(header).small().color(pal.text_dim));
                 ui.separator();
                 if let Some(p) = store_src {
                     let toggle_label = if p.enabled { "Shut Off / Disable" } else { "Enable" };
@@ -902,7 +902,7 @@ impl Editor {
                         crate::plugin_store::PluginKind::Installed => "Uninstall…",
                         crate::plugin_store::PluginKind::Local => "Delete…",
                     };
-                    if ui.button(egui::RichText::new(remove_label).color(theme::ERROR)).clicked() {
+                    if ui.button(egui::RichText::new(remove_label).color(pal.danger)).clicked() {
                         action = Some(RibbonPluginAction::ConfirmRemove(p.id.clone()));
                         ui.close();
                     }
@@ -929,8 +929,8 @@ impl Editor {
             }
         }
         // Render warning + Reload cells for any installed/loaded plugin that failed to load.
-        let warn_col = Color32::from_rgb(235, 168, 52);
-        let warn_bg = Color32::from_rgba_unmultiplied(235, 168, 52, 34);
+        let warn_col = pal.warning;
+        let warn_bg = pal.warning.gamma_multiply(0.16);
         for (fi, cx, w, label) in failed_cells {
             let (pid, store_id, name, err_msg) = &failed[fi];
             let cell = Rect::from_min_size(egui::pos2(ox + cx, strip.min.y), Vec2::new(w, STRIP_H));
@@ -940,7 +940,7 @@ impl Editor {
             let id = egui::Id::new(("plugin_failed", fi, name.as_str()));
             let resp = ui.interact(cell.intersect(strip), id, Sense::click());
             let boxr = Rect::from_center_size(egui::pos2(cell.center().x, strip.min.y + 2.0 + BOX / 2.0), Vec2::splat(BOX));
-            painter.rect_filled(boxr, 4.0, if resp.hovered() { theme::HOVER_BG } else { warn_bg });
+            painter.rect_filled(boxr, 4.0, if resp.hovered() { pal.hover } else { warn_bg });
             painter.rect_stroke(boxr, 4.0, egui::Stroke::new(1.0, warn_col), egui::StrokeKind::Inside);
             painter.text(
                 boxr.center(),
@@ -993,14 +993,15 @@ impl Editor {
                     .interactable(false)
                     .show(&ctx, |ui| {
                         egui::Frame::new()
-                            .fill(TIP_BG)
+                            .fill(pal.popup_bg)
+                            .stroke(egui::Stroke::new(1.0, pal.border))
                             .corner_radius(3.0)
                             .inner_margin(egui::Margin::symmetric(9, 6))
                             .show(ui, |ui| {
                                 ui.set_min_width(160.0);
                                 ui.label(egui::RichText::new(format!("{name} — Load Error")).strong().size(12.5).color(warn_col));
-                                ui.label(egui::RichText::new(err_msg).size(11.5).color(theme::TEXT));
-                                ui.label(egui::RichText::new("Click to Reload").size(11.0).color(theme::TEXT_DIM));
+                                ui.label(egui::RichText::new(err_msg).size(11.5).color(pal.text));
+                                ui.label(egui::RichText::new("Click to Reload").size(11.0).color(pal.text_dim));
                             });
                     });
             }
@@ -1010,12 +1011,12 @@ impl Editor {
             let ov_rect = Rect::from_min_size(egui::pos2(strip.max.x, full_rect.min.y), Vec2::new(OVERFLOW_W, STRIP_H));
             ui.scope_builder(egui::UiBuilder::new().max_rect(ov_rect), |ui| {
                 ui.centered_and_justified(|ui| {
-                    ui.menu_button(egui::RichText::new("»").strong().size(15.0).color(theme::TEXT), |ui| {
+                    ui.menu_button(egui::RichText::new("»").strong().size(15.0).color(pal.text), |ui| {
                         for g in &groups {
                             if g.buttons.is_empty() {
                                 continue;
                             }
-                            ui.label(egui::RichText::new(&g.name).small().color(theme::TEXT_DIM));
+                            ui.label(egui::RichText::new(&g.name).small().color(pal.text_dim));
                             for b in &g.buttons {
                                 let usable = b.enabled && (!hidden || b.clickable_when_viewport_hidden);
                                 if ui.add_enabled(usable, egui::Button::new(b.label.as_str())).clicked() {
@@ -1097,7 +1098,7 @@ impl Editor {
                 p.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
             }
             Some(Err(true)) => {
-                p.rect_filled(boxr, 4.0, FAILED_BOX);
+                p.rect_filled(boxr, 4.0, theme::current().panel_alt);
             }
             _ => {}
         }
@@ -1114,13 +1115,19 @@ impl Editor {
             .fixed_pos(egui::pos2(cell.min.x, below + 2.0))
             .interactable(false)
             .show(ctx, |ui| {
-                egui::Frame::new().fill(TIP_BG).corner_radius(3.0).inner_margin(egui::Margin::symmetric(9, 6)).show(ui, |ui| {
-                    ui.set_min_width(134.0);
-                    ui.label(egui::RichText::new(&b.label).strong().size(12.5).color(theme::TEXT));
-                    if !b.tooltip.is_empty() {
-                        ui.label(egui::RichText::new(&b.tooltip).size(12.0).color(theme::TEXT));
-                    }
-                });
+                let pal = theme::current();
+                egui::Frame::new()
+                    .fill(pal.popup_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.border))
+                    .corner_radius(3.0)
+                    .inner_margin(egui::Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(134.0);
+                        ui.label(egui::RichText::new(&b.label).strong().size(12.5).color(pal.text));
+                        if !b.tooltip.is_empty() {
+                            ui.label(egui::RichText::new(&b.tooltip).size(12.0).color(pal.text));
+                        }
+                    });
             });
     }
 

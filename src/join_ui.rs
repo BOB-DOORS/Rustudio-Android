@@ -13,6 +13,10 @@ use rustudio_engine::theme;
 
 /// No data for this long during a step: say it may be stuck.
 const STALL: Duration = Duration::from_secs(20);
+/// Genuine HTTP silence during Matchmaking before flagging a stall.
+const MATCHMAKING_STALL: Duration = Duration::from_secs(25);
+/// Cold Team Create server spin-up notice threshold during Matchmaking.
+const COLD_SERVER_NOTICE: Duration = Duration::from_secs(35);
 
 pub struct JoinProgress {
     pub place: u64,
@@ -29,7 +33,6 @@ pub struct JoinProgress {
     stage_started: Instant,
     done: Vec<(JoinStage, Duration)>,
     waiting: Option<(u32, String)>,
-    last_waiting_msg: Option<String>,
     pub packets: usize,
     pub instances: usize,
     pub recovered_errors: usize,
@@ -55,7 +58,6 @@ impl JoinProgress {
             stage_started: now,
             done: Vec::new(),
             waiting: None,
-            last_waiting_msg: None,
             packets: 0,
             instances: 0,
             recovered_errors: 0,
@@ -110,15 +112,16 @@ impl JoinProgress {
         self.stage = Some(s);
         self.stage_started = Instant::now();
         self.waiting = None;
-        self.last_waiting_msg = None;
     }
 
     pub fn waiting(&mut self, attempt: u32, message: String) {
-        // Only treat a waiting poll as fresh progress when Roblox's status text
-        // actually changes; identical repeated "Waiting for Roblox to start the
-        // server" polls must not suppress the 20 s stall warning.
-        if self.last_waiting_msg.as_deref() != Some(message.as_str()) {
-            self.last_waiting_msg = Some(message.clone());
+        // Active HTTP 200 matchmaker polls mean Roblox is responding, even when
+        // the waiting text repeats while a cold server boots; only transport
+        // timeouts/failures leave `last_data` stale so genuine silence (> 25 s)
+        // still surfaces a stall warning.
+        let is_transport_failure =
+            message.contains("timed out") || message.contains("connection failed");
+        if !is_transport_failure {
             self.last_data = Some(Instant::now());
         }
         self.waiting = Some((attempt, message));
@@ -217,7 +220,16 @@ impl Editor {
         let place_id = j.place;
         let version = j.version;
         let as_copy = j.as_copy;
-        let stalled = j.error.is_none() && j.quiet() > STALL;
+        let stall_threshold = if j.stage == Some(JoinStage::Matchmaking) {
+            MATCHMAKING_STALL
+        } else {
+            STALL
+        };
+        let stalled = j.error.is_none() && j.quiet() > stall_threshold;
+        let cold_server_notice = j.error.is_none()
+            && j.stage == Some(JoinStage::Matchmaking)
+            && !stalled
+            && j.stage_started.elapsed() >= COLD_SERVER_NOTICE;
         let show_retry = j.error.is_some() || stalled;
         let show_local_copy = j.joining()
             && !as_copy
@@ -319,15 +331,30 @@ impl Editor {
                             };
                             step_row(ui, s.label(), mark, detail.map(|d| (d, theme::TEXT_DIM)));
                         }
-                        if !failed && j.stage.is_some() && j.quiet() > STALL {
+                        if !failed && j.stage.is_some() && j.quiet() > stall_threshold {
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Nothing from Roblox for {}. The server may be slow to start; Cancel and try again if this keeps going.",
-                                    secs(j.quiet())
-                                ))
-                                .size(12.0)
-                                .color(theme::WARN),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Nothing from Roblox for {}. The server may be slow to start; Cancel and try again if this keeps going.",
+                                        secs(j.quiet())
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::WARN),
+                                )
+                                .wrap(),
+                            );
+                        } else if cold_server_notice {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Roblox is still starting a cold Team Create server (this can take up to a minute). You can keep waiting or open a local copy."
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_DIM),
+                                )
+                                .wrap(),
                             );
                         }
                     });

@@ -1330,9 +1330,32 @@ impl Editor {
                     match result {
                         Ok(()) => {
                             if let Some(name) = new_name {
+                                let mut updated_place_id = 0;
+                                let mut is_root_place = false;
                                 if let Some(o) = self.game.doc.cloud.as_mut().filter(|o| o.universe_id == universe_id) {
-                                    o.experience = name;
+                                    o.experience = name.clone();
+                                    updated_place_id = o.place_id;
+                                    is_root_place = o.root_place_id > 0 && o.place_id == o.root_place_id;
+                                    if is_root_place {
+                                        o.name = name.clone();
+                                    }
                                 }
+                                for tab in &mut self.open_places {
+                                    if let Some(o) = tab.cloud_origin.as_mut().filter(|o| o.universe_id == universe_id) {
+                                        o.experience = name.clone();
+                                        if o.root_place_id > 0 && o.place_id == o.root_place_id {
+                                            o.name = name.clone();
+                                            tab.title = name.clone();
+                                        }
+                                    }
+                                }
+                                let _ = self.cloud.cache.update_name(
+                                    updated_place_id,
+                                    universe_id,
+                                    is_root_place.then_some(name.as_str()),
+                                    Some(name.as_str()),
+                                );
+                                self.start.rename_experience(universe_id, &name);
                             }
                             if let Some(av) = avatar_type {
                                 if self.cloud.exp_settings.loaded_universe == Some(universe_id) {
@@ -4844,6 +4867,7 @@ impl Editor {
         if save_basic_info && self.cloud.exp_settings.loaded_ok {
             if let Some(o) = &origin {
                 let u = o.universe_id;
+                let root_place_id = o.root_place_id;
                 let name = self.cloud.exp_settings.name.trim().to_string();
                 let desc = self.cloud.exp_settings.description.clone();
                 let devices: Vec<String> = PLAYABLE_DEVICES
@@ -4863,7 +4887,21 @@ impl Editor {
                 self.cloud.spawn(api, move |a, tx| {
                     let result = a
                         .ok_or_else(|| "Sign in to save experience settings to Roblox".to_owned())
-                        .and_then(|a| a.patch_universe_config(u, patch).map_err(|e| e.0));
+                        .and_then(|a| {
+                            a.patch_universe_config(u, patch).map_err(|e| e.0)?;
+                            if root_place_id > 0 && !name.is_empty() {
+                                let place_patch = rustudio_account::cloud::PlaceUpdate {
+                                    name: Some(name.clone()),
+                                    ..Default::default()
+                                };
+                                if let Err(err) = a.update_place(root_place_id, &place_patch) {
+                                    eprintln!(
+                                        "[rustudio] Failed to sync root place {root_place_id} name for universe {u}: {err}"
+                                    );
+                                }
+                            }
+                            Ok(())
+                        });
                     let _ = tx.send(Msg::UniverseConfigSaved {
                         universe_id: u,
                         new_name: Some(name),

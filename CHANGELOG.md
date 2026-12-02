@@ -108,6 +108,14 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
   - Sanitized mesh geometry (`NaN`/`Inf`, `-0.0`, duplicate vertex welding, zero-area/collinear triangle stripping) and added panic-safe convex hull construction with thin/coplanar extrusion so flat planes never drop collisions or bloat into boxes.
   - Hardened all 4 modes (`Box`, `Hull`, `Default` with VHACD + fallback, and `PreciseConvexDecomposition` using exact sanitized `trimesh` for anchored meshes so hollow arches/rooms/tunnels have no invisible walls and high-res VHACD `resolution: 64, max_convex_hulls: 128` for dynamic meshes), added `MeshContent` support, and removed the 500ms `Missing` throttle for `rbxtemp://` imports so newly imported meshes build colliders immediately.
 
+- **Team Create Cold-Start Matchmaker & Join Modal Fixes (`crates/rustudio-net/src/matchmaker.rs`, `src/join_ui.rs`)**:
+  - Removed the conflicting synchronous `team-create-preemptive` call and premature 25-second `gameJoinAttemptId` rotation that aborted and restarted cold Roblox Team Create servers mid-boot; preserved a single `gameJoinAttemptId` for 60s (at most one rotation after 60s), extended the matchmaker budget to 120s with a smooth 1.0s→1.5s→2.0s poll cadence, and surfaced server-allocation progress when `jobId` is assigned.
+  - Stopped active HTTP 200 matchmaker polls from triggering false `"Nothing from Roblox"` silence warnings, showing a calm cold-start notice after 35s while preserving true network-silence stall detection.
+- **Experience, Root-Place, Subplace & Recent Naming Fixes (`crates/rustudio-account/src/cloud.rs`, `src/asset_manager/mod.rs`, `src/asset_manager/glue.rs`, `src/cloud_ui.rs`, `src/start_page.rs`)**:
+  - Hardened place metadata updates (`patch_place_metadata`) with creation-lag retries (`403`/`404`/`429`/`5xx`, `[500, 1000, 1500, 2000]` ms backoff), full-config `GET`+`PATCH` fallback on `400`/`500`, and `POST /v1/places/{id}` fallback.
+  - Fixed `create_experience` to retry universe metadata PATCHes and also rename the newly created `rootPlaceId` so new experiences and start places no longer remain `"Baseplate"` or `"<user>'s Place: <number>"`.
+  - Protected newly created subplaces in `AssetManager` (`pending_edits`) against immediate lagging read-replica refreshes, preferred custom experience names over stale placeholder root-place names in `CloudApi::resolve()` and Start Page `Recent` cards, and synced experience/place renames live across open tabs, `PlaceCache` (`recent.json`), and Start Page lists.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

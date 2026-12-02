@@ -109,6 +109,15 @@ pub struct StartPage {
     tpl_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
 }
 
+fn is_stale_default_place_name(name: &str, place_id: u64) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("baseplate")
+        || trimmed.contains("'s Place")
+        || trimmed.contains("\u{2019}s Place")
+        || trimmed == format!("Place {place_id}")
+}
+
 impl StartPage {
     /// Drops the lists of the previous account (account switch); they load
     /// again for the new one.
@@ -117,6 +126,65 @@ impl StartPage {
         self.groups = None;
         self.loaded_signed_in = false;
         self.gen += 1;
+    }
+
+    /// Updates any loaded Experience entries matching `universe_id` in place
+    /// so Start Page lists reflect an experience rename immediately.
+    pub fn rename_experience(&mut self, universe_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if universe_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        for paged in self.lists.values_mut() {
+            if let Some(Ok(list)) = &mut paged.list {
+                for exp in list.iter_mut() {
+                    if exp.id == universe_id {
+                        exp.name = trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds a freshly loaded experience name for `(universe_id, place_id)`
+    /// when `place_id` is that experience's root place.
+    fn fresh_root_experience_name(&self, universe_id: u64, place_id: u64) -> Option<&str> {
+        if universe_id == 0 || place_id == 0 {
+            return None;
+        }
+        for paged in self.lists.values() {
+            if let Some(Ok(list)) = &paged.list {
+                for exp in list {
+                    if exp.id == universe_id && exp.root_place_id == Some(place_id) {
+                        let name = exp.name.trim();
+                        if !name.is_empty() {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves the best display name for a Recent card, preferring a freshly
+    /// loaded experience name for root places over stale default place names.
+    pub fn recent_display_name<'a>(&'a self, o: &'a rustudio_account::CloudOrigin) -> &'a str {
+        if let Some(exp_name) = self.fresh_root_experience_name(o.universe_id, o.place_id) {
+            if !is_stale_default_place_name(exp_name, o.place_id)
+                && (is_stale_default_place_name(&o.name, o.place_id) || exp_name != o.name)
+            {
+                return exp_name;
+            }
+        }
+        if o.root_place_id > 0
+            && o.place_id == o.root_place_id
+            && is_stale_default_place_name(&o.name, o.place_id)
+            && !is_stale_default_place_name(&o.experience, o.place_id)
+        {
+            return o.experience.as_str();
+        }
+        o.name.as_str()
     }
 }
 
@@ -1119,7 +1187,11 @@ impl Editor {
             .cache
             .recent()
             .into_iter()
-            .filter(|r| self.matches(&r.origin.name) || self.matches(&r.origin.experience))
+            .filter(|r| {
+                self.matches(self.start.recent_display_name(&r.origin))
+                    || self.matches(&r.origin.name)
+                    || self.matches(&r.origin.experience)
+            })
             .collect();
         if !(searching && recent.is_empty()) && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), todo) {
             if recent.is_empty() {
@@ -1139,12 +1211,17 @@ impl Editor {
                 let shown = self.capped(ui, "recent", recent.len());
                 grid(ui, shown, |ui, i, card_w| {
                     let o = &recent[i].origin;
+                    let display_name = self.start.recent_display_name(o);
+                    let exp_title = self
+                        .start
+                        .fresh_root_experience_name(o.universe_id, o.place_id)
+                        .unwrap_or(o.experience.as_str());
                     let sub = format!("Opened {}", ago(now, recent[i].opened_at));
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, card_w, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
+                    let r = card(ui, card_w, display_name, &sub, |p, rect| icon_thumb(p, rect, icon, display_name));
                     let r = r.on_hover_text(format!(
                         "{} by {}\nplace {} · universe {}",
-                        o.experience,
+                        exp_title,
                         o.creator_label(),
                         o.place_id,
                         o.universe_id
@@ -2225,6 +2302,47 @@ mod tests {
         sp.tx.send(Msg::Page(2, ExperienceSource::Group(1), 0, Err("HTTP 429".into()))).unwrap();
         sp.poll(&ctx);
         assert_eq!(rows(&sp, 1), Some(vec![11, 12]));
+    }
+
+    #[test]
+    fn recent_display_name_prefers_fresh_experience_name_over_stale_default() {
+        let mut sp = StartPage::default();
+        sp.lists.insert(
+            ExperienceSource::Mine,
+            Paged {
+                list: Some(Ok(vec![Experience {
+                    id: 500,
+                    name: "Dungeon Crawler".into(),
+                    root_place_id: Some(501),
+                    creator_id: 1,
+                    creator_type: rustudio_account::CreatorKind::User,
+                    creator_name: "goy_dev".into(),
+                    updated: String::new(),
+                    team_create: None,
+                }])),
+                page: 1,
+                more: false,
+                loading: false,
+                refreshing: false,
+            },
+        );
+        let stale_root = rustudio_account::CloudOrigin {
+            universe_id: 500,
+            place_id: 501,
+            version: 1,
+            name: "goy_dev's Place: 12022".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 501,
+            creator_id: 1,
+            creator_type: rustudio_account::CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        assert_eq!(sp.recent_display_name(&stale_root), "Dungeon Crawler");
+
+        sp.rename_experience(500, "Dungeon Crawler 2");
+        assert_eq!(sp.recent_display_name(&stale_root), "Dungeon Crawler 2");
     }
 
     /// Checks `doc` against values read from Studio's DataModel after it

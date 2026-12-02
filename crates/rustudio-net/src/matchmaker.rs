@@ -127,10 +127,10 @@ pub struct PollBudget {
 impl Default for PollBudget {
     fn default() -> Self {
         PollBudget {
-            // A cold Team Create server (nobody in the place) takes well
-            // over 10 s to start; Studio keeps polling, so wait up to ~90 s.
-            attempts: 90,
-            delay_ms: 1000,
+            // A cold Team Create server (nobody in the place) commonly takes
+            // 25-55 s to boot; keep polling up to ~120 s total.
+            attempts: 80,
+            delay_ms: 1500,
         }
     }
 }
@@ -139,7 +139,9 @@ pub struct Matchmaker<'a> {
     session: &'a Session,
 }
 
-/// `POST gamejoin.roblox.com/v1/team-create-preemptive`: warms the RCC.
+/// `POST gamejoin.roblox.com/v1/team-create-preemptive`: optional warm-up endpoint
+/// (not called synchronously before `/v1/team-create` to avoid conflicting on the
+/// same `gameJoinAttemptId`).
 pub const GAMEJOIN_TEAM_CREATE_PREEMPTIVE: &str =
     "https://gamejoin.roblox.com/v1/team-create-preemptive";
 
@@ -171,6 +173,7 @@ impl<'a> Matchmaker<'a> {
                 // gamejoin answers a browser user agent with HTTP 500
                 // InternalServerError [verified: live 2026-11-05].
                 ("User-Agent", "RobloxStudio/WinInet"),
+                ("Accept", "application/json"),
             ],
             Some(timeout),
         )?)
@@ -192,8 +195,8 @@ impl<'a> Matchmaker<'a> {
         }
     }
 
-    /// The whole Studio open sequence (docs/TEAMCREATE.md §3): GetCanCollaborate,
-    /// team-create-preemptive, then `/v1/team-create` polled until ready.
+    /// The whole Studio open sequence (docs/TEAMCREATE.md §3): `GetCanCollaborate`,
+    /// then `/v1/team-create` polled until ready.
     /// **State-changing** (it can start an RCC): requires [`LiveJoinConsent`].
     pub fn join(
         &self,
@@ -219,10 +222,10 @@ impl<'a> Matchmaker<'a> {
     }
 
     /// Cancellable [`Self::join_with_progress`]: checks `cancel` before every
-    /// request and during sleeps so cancelling stops polling immediately, skips
-    /// the redundant blocking preemptive call before `/v1/team-create`, and uses
-    /// a progressive poll interval (fast 500 ms for warm servers, backing off to
-    /// 2 s during cold RCC spin-ups).
+    /// request and during sleeps so cancelling stops polling immediately,
+    /// keeps the same `gameJoinAttemptId` across cold RCC spin-ups for at least
+    /// 60 s (rotating at most once), and polls at a steady non-spammy cadence
+    /// (1000 ms for the first 3 polls, 1500 ms for polls 3..15, 2000 ms after).
     pub fn join_with_progress_cancel(
         &self,
         universe_id: u64,
@@ -248,18 +251,8 @@ impl<'a> Matchmaker<'a> {
             }
             cancel.load(Ordering::Acquire)
         };
-        let poll_delay = |attempt: u32| -> std::time::Duration {
-            let ms = if attempt < 4 {
-                budget.delay_ms.min(500)
-            } else if attempt < 16 {
-                budget.delay_ms
-            } else {
-                budget.delay_ms.max(2000)
-            };
-            std::time::Duration::from_millis(ms)
-        };
         let started = std::time::Instant::now();
-        let total = std::time::Duration::from_secs(90);
+        let total = std::time::Duration::from_secs(120);
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
@@ -269,22 +262,6 @@ impl<'a> Matchmaker<'a> {
         }
         let mut attempt_id = new_attempt_id();
         let mut body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
-        // Best-effort preemptive warm-up for cold Team Create servers (short timeout so
-        // warm servers are unaffected; failures are non-fatal).
-        if !cancel.load(Ordering::Acquire) {
-            match self.post_timeout(
-                GAMEJOIN_TEAM_CREATE_PREEMPTIVE,
-                &body,
-                std::time::Duration::from_secs(3),
-            ) {
-                Ok((st, _)) => log::info!(
-                    "team-create preemptive warm-up for place {place_id}: HTTP {st}"
-                ),
-                Err(e) => log::debug!(
-                    "team-create preemptive warm-up skipped for place {place_id}: {e}"
-                ),
-            }
-        }
         let mut attempt_started = std::time::Instant::now();
         let mut attempt_rotations: u32 = 0;
         let mut last = String::new();
@@ -303,7 +280,7 @@ impl<'a> Matchmaker<'a> {
                     last = format!("Temporary server error (HTTP {status}); retrying");
                     log::warn!("team-create place {place_id} check {}: HTTP {status}", attempt + 1);
                     progress(attempt + 1, &last);
-                    if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
+                    if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
                     continue;
@@ -313,7 +290,7 @@ impl<'a> Matchmaker<'a> {
                     last = "Request timed out or connection failed; retrying".into();
                     log::warn!("team-create place {place_id} check {}: transport error", attempt + 1);
                     progress(attempt + 1, &last);
-                    if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
+                    if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
                         return Err(NetError::Other("Cancelled".into()));
                     }
                     continue;
@@ -380,40 +357,28 @@ impl<'a> Matchmaker<'a> {
                     resp.message.as_deref(),
                 )));
             }
-            // If a cold allocation stays at status 0 with no jobId and no queuePosition
-            // for 25 s, rotate to a fresh gameJoinAttemptId (up to twice) so a wedged
-            // server allocation gets a clean start instead of spinning for 90 s.
+            // Keep the same gameJoinAttemptId while a cold RCC server boots (commonly
+            // 25-55 s). Only rotate at most once after 60 s if Roblox has still not
+            // assigned a jobId or queuePosition.
             if code == 0
                 && resp.job_id.is_none()
                 && resp.queue_position.unwrap_or(0) <= 0
-                && attempt_started.elapsed() >= std::time::Duration::from_secs(25)
-                && attempt_rotations < 2
+                && attempt_started.elapsed() >= std::time::Duration::from_secs(60)
+                && attempt_rotations < 1
             {
                 attempt_rotations += 1;
                 attempt_id = new_attempt_id();
                 body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
                 attempt_started = std::time::Instant::now();
                 log::warn!(
-                    "team-create place {place_id} stuck at status=0; rotating gameJoinAttemptId (retry {attempt_rotations})"
-                );
-                let _ = self.post_timeout(
-                    GAMEJOIN_TEAM_CREATE_PREEMPTIVE,
-                    &body,
-                    std::time::Duration::from_secs(3),
+                    "team-create place {place_id} stuck at status=0 for 60s without jobId; rotating gameJoinAttemptId (retry {attempt_rotations})"
                 );
                 last = format!("Retrying Team Create server request (attempt {})", attempt_rotations + 1);
             } else {
-                last = match resp.message.filter(|m| !m.trim().is_empty()) {
-                    Some(m) => m,
-                    None => match (code, resp.queue_position) {
-                        (_, Some(q)) if q > 0 => format!("Queued for server (position {q})"),
-                        (22, _) => "Waiting in Roblox server queue".into(),
-                        (1, _) => "Roblox server is loading the place".into(),
-                        _ => "Waiting for Roblox to start the server".into(),
-                    },
-                };
+                last = describe_waiting_status(code, &resp);
             }
-            if sleep_cancellable(poll_delay(attempt).min(total.saturating_sub(started.elapsed()))) {
+            progress(attempt + 1, &last);
+            if sleep_cancellable(poll_delay_for(attempt, budget).min(total.saturating_sub(started.elapsed()))) {
                 return Err(NetError::Other("Cancelled".into()));
             }
         }
@@ -421,6 +386,32 @@ impl<'a> Matchmaker<'a> {
             log::warn!("team-create place {place_id} timed out: {last}");
         }
         Err(NetError::MatchmakerTimeout)
+    }
+}
+
+fn poll_delay_for(attempt: u32, budget: PollBudget) -> std::time::Duration {
+    let ms = if attempt < 3 {
+        budget.delay_ms.min(1000)
+    } else if attempt < 15 {
+        budget.delay_ms
+    } else {
+        budget.delay_ms.max(2000)
+    };
+    std::time::Duration::from_millis(ms)
+}
+
+fn describe_waiting_status(code: i64, resp: &GameJoinResponse) -> String {
+    if let Some(m) = resp.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        return m.to_string();
+    }
+    match (code, resp.queue_position) {
+        (_, Some(q)) if q > 0 => format!("Queued for server (position {q})"),
+        (22, _) => "Waiting in Roblox server queue".into(),
+        (1, _) => "Roblox server is loading the place".into(),
+        (0, _) if resp.job_id.is_some() => {
+            "Roblox allocated a server; waiting for it to finish starting".into()
+        }
+        _ => "Waiting for Roblox to start the server".into(),
     }
 }
 
@@ -499,8 +490,97 @@ mod tests {
         let js = ready.parse_join_script().unwrap();
         assert_eq!(js.machine_address, "1.2.3.4");
 
+        let ready_url: GameJoinResponse = serde_json::from_str(
+            r#"{"status":2,"joinScriptUrl":"https://gamejoin.roblox.com/join-script"}"#,
+        )
+        .unwrap();
+        assert!(ready_url.is_ready());
+        assert!(!ready_url.is_waiting());
+
+        let ready_missing_payload: GameJoinResponse =
+            serde_json::from_str(r#"{"status":2}"#).unwrap();
+        assert!(!ready_missing_payload.is_ready());
+
         let waiting: GameJoinResponse = serde_json::from_str(r#"{"status":0}"#).unwrap();
         assert!(waiting.is_waiting() && !waiting.is_ready());
+    }
+
+    #[test]
+    fn poll_budget_default_and_cadence() {
+        let budget = PollBudget::default();
+        assert_eq!(budget.attempts, 80);
+        assert_eq!(budget.delay_ms, 1500);
+
+        for attempt in 0..3 {
+            assert_eq!(
+                poll_delay_for(attempt, budget),
+                std::time::Duration::from_millis(1000)
+            );
+        }
+        for attempt in 3..15 {
+            assert_eq!(
+                poll_delay_for(attempt, budget),
+                std::time::Duration::from_millis(1500)
+            );
+        }
+        for attempt in [15, 20, 79] {
+            assert_eq!(
+                poll_delay_for(attempt, budget),
+                std::time::Duration::from_millis(2000)
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_status_zero_with_job_id_reports_allocated_server() {
+        let allocated: GameJoinResponse =
+            serde_json::from_str(r#"{"status":0,"jobId":"abc-job-123"}"#).unwrap();
+        assert!(allocated.is_waiting());
+        assert!(!allocated.is_ready());
+        assert_eq!(allocated.job_id.as_deref(), Some("abc-job-123"));
+        assert_eq!(
+            describe_waiting_status(0, &allocated),
+            "Roblox allocated a server; waiting for it to finish starting"
+        );
+
+        let cold: GameJoinResponse = serde_json::from_str(r#"{"status":0}"#).unwrap();
+        assert_eq!(
+            describe_waiting_status(0, &cold),
+            "Waiting for Roblox to start the server"
+        );
+
+        let loading: GameJoinResponse = serde_json::from_str(r#"{"status":1}"#).unwrap();
+        assert_eq!(
+            describe_waiting_status(1, &loading),
+            "Roblox server is loading the place"
+        );
+
+        let queued: GameJoinResponse =
+            serde_json::from_str(r#"{"status":22,"queuePosition":4}"#).unwrap();
+        assert_eq!(
+            describe_waiting_status(22, &queued),
+            "Queued for server (position 4)"
+        );
+    }
+
+    #[test]
+    fn describe_matchmaker_status_formats_known_and_unknown_codes() {
+        assert_eq!(
+            describe_matchmaker_status(3, None),
+            "Team Create is disabled for this place (status 3)"
+        );
+        assert_eq!(
+            describe_matchmaker_status(12, Some("Edit permission required")),
+            "Account is not authorized to edit this place (status 12: Edit permission required)"
+        );
+        assert_eq!(
+            describe_matchmaker_status(18, Some("   ")),
+            "Too many join requests; please wait a moment (status 18)"
+        );
+        assert_eq!(
+            describe_matchmaker_status(99, None),
+            "Roblox rejected the Team Create request (status 99)"
+        );
     }
 
     #[test]

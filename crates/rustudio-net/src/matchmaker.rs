@@ -19,10 +19,6 @@ pub const GAMEJOIN_TEAM_CREATE: &str = "https://gamejoin.roblox.com/v1/team-crea
 /// `robloxctx-authenticated-userid` header, supplied by the matchmaker.
 pub const CAN_COLLABORATE: &str =
     "https://apis.roblox.com/team-create-service/v1/GetCanCollaborate";
-/// `POST .../team-create-service/v1/collaboration/join`. Establishes
-/// collaboration join permission / tenure before matchmaker polling.
-pub const COLLABORATION_JOIN: &str =
-    "https://apis.roblox.com/team-create-service/v1/collaboration/join";
 
 /// The matchmaker request body (`TeamCreateRequest`). Only the two required
 /// fields; the optional ones (gamerTag, joinOrigin, …) are omitted.
@@ -365,88 +361,10 @@ impl<'a> Matchmaker<'a> {
         if cancel.load(Ordering::Acquire) {
             return Err(NetError::Other("Cancelled".into()));
         }
-        // Best-effort collaboration/join check (matches Studio's permission/tenure step;
-        // non-fatal on transient errors so polling still proceeds, but logged for diagnosis).
-        if universe_id != 0 {
-            let cj_started = std::time::Instant::now();
-            match self.post_timeout(
-                COLLABORATION_JOIN,
-                &CanCollaborateRequest::to_json(universe_id),
-                universe_id,
-                Some(place_id),
-                std::time::Duration::from_secs(4),
-            ) {
-                Ok((st, body_txt)) => {
-                    let summary = serde_json::from_str::<serde_json::Value>(&body_txt)
-                        .ok()
-                        .and_then(|v| {
-                            let ok = v.get("Success").or_else(|| v.get("success")).and_then(|b| b.as_bool());
-                            let err = v.get("Error").or_else(|| v.get("error")).and_then(|e| e.as_str()).unwrap_or("");
-                            let msg = v.get("Message").or_else(|| v.get("message")).and_then(|m| m.as_str()).unwrap_or("");
-                            Some(format!("success={ok:?} err={err:?} msg={msg:?}"))
-                        })
-                        .unwrap_or_else(|| "non-json".into());
-                    log_diag(format!(
-                        "Matchmaker: collaboration/join HTTP {st} ({}ms) {summary}",
-                        cj_started.elapsed().as_millis()
-                    ));
-                }
-                Err(e) => {
-                    log_diag(format!(
-                        "Matchmaker: collaboration/join skipped ({}ms): {e}",
-                        cj_started.elapsed().as_millis()
-                    ));
-                }
-            }
-        }
-        if cancel.load(Ordering::Acquire) {
-            return Err(NetError::Other("Cancelled".into()));
-        }
-        // Pre-warm cold Team Create servers with a dedicated attempt ID so it cannot
-        // conflict with the main /v1/team-create poll's gameJoinAttemptId.
-        let send_preemptive = |tag: &str| {
-            let pre_id = new_attempt_id();
-            let pre_body = TeamCreateRequest::new(place_id, pre_id.clone()).to_json();
-            let pre_started = std::time::Instant::now();
-            match self.post_timeout(
-                GAMEJOIN_TEAM_CREATE_PREEMPTIVE,
-                &pre_body,
-                universe_id,
-                Some(place_id),
-                std::time::Duration::from_secs(4),
-            ) {
-                Ok((st, pre_txt)) => {
-                    let pre_summary = serde_json::from_str::<serde_json::Value>(&pre_txt)
-                        .ok()
-                        .map(|v| {
-                            let s = v.get("status").or_else(|| v.get("Status")).and_then(|x| x.as_i64());
-                            let m = v.get("message").or_else(|| v.get("Message")).and_then(|x| x.as_str()).unwrap_or("");
-                            format!("status={s:?} msg={m:?}")
-                        })
-                        .unwrap_or_else(|| "non-json".into());
-                    log_diag(format!(
-                        "Matchmaker: team-create-preemptive({tag}) HTTP {st} ({}ms) id={} {pre_summary}",
-                        pre_started.elapsed().as_millis(),
-                        &pre_id[..8.min(pre_id.len())]
-                    ));
-                }
-                Err(e) => {
-                    log_diag(format!(
-                        "Matchmaker: team-create-preemptive({tag}) skipped ({}ms): {e}",
-                        pre_started.elapsed().as_millis()
-                    ));
-                }
-            }
-        };
-        send_preemptive("initial");
-        if cancel.load(Ordering::Acquire) {
-            return Err(NetError::Other("Cancelled".into()));
-        }
         let mut attempt_id = new_attempt_id();
         let mut body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
         let mut attempt_started = std::time::Instant::now();
         let mut attempt_rotations: u32 = 0;
-        let mut preemptive_nudge_sent = false;
         let mut last = String::new();
         let mut last_logged_status: Option<Option<i64>> = None;
         let mut last_logged_keys: Option<String> = None;
@@ -662,39 +580,27 @@ impl<'a> Matchmaker<'a> {
                 log_diag(format!("Matchmaker poll #{}: rejected -> {reason}", attempt + 1));
                 return Err(NetError::Other(reason));
             }
-            // If Roblox still has not assigned a jobId after 20 s of status=0,
-            // send one more preemptive warm-up nudge with a separate attempt ID.
-            if code == 0
-                && !resp.has_allocated_job()
-                && resp.queue_position.unwrap_or(0) <= 0
-                && !preemptive_nudge_sent
-                && attempt_started.elapsed() >= std::time::Duration::from_secs(20)
-            {
-                preemptive_nudge_sent = true;
-                send_preemptive("20s-nudge");
-            }
-            // Keep the same gameJoinAttemptId while a cold RCC server boots,
-            // rotating after 35 s (up to twice) if Roblox still has not assigned
+            // Keep the same gameJoinAttemptId while a cold RCC server boots (commonly
+            // 25-55 s). Only rotate once after 60 s if Roblox has still not assigned
             // a real jobId or queuePosition.
             if code == 0
                 && !resp.has_allocated_job()
                 && resp.queue_position.unwrap_or(0) <= 0
-                && attempt_started.elapsed() >= std::time::Duration::from_secs(35)
-                && attempt_rotations < 2
+                && attempt_started.elapsed() >= std::time::Duration::from_secs(60)
+                && attempt_rotations < 1
             {
                 attempt_rotations += 1;
                 attempt_id = new_attempt_id();
                 body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
                 attempt_started = std::time::Instant::now();
                 log::warn!(
-                    "team-create place {place_id} stuck at status=0 for 35s without jobId; rotating gameJoinAttemptId (retry {attempt_rotations})"
+                    "team-create place {place_id} stuck at status=0 for 60s without jobId; rotating gameJoinAttemptId (retry {attempt_rotations})"
                 );
                 log_diag(format!(
-                    "Matchmaker poll #{}: stuck at status=0 for 35s without jobId; rotated gameJoinAttemptId -> {} (rotation #{attempt_rotations})",
+                    "Matchmaker poll #{}: stuck at status=0 for 60s without jobId; rotated gameJoinAttemptId -> {} (rotation #{attempt_rotations})",
                     attempt + 1,
                     &attempt_id[..8.min(attempt_id.len())]
                 ));
-                send_preemptive("post-rotate");
                 last = format!("Retrying Team Create server request (attempt {})", attempt_rotations + 1);
             } else {
                 last = describe_waiting_status(code, &resp);

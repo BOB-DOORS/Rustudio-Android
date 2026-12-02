@@ -198,6 +198,15 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnL
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnNetworkChanged(
+    _env: *mut c_void,
+    _class: *mut c_void,
+) {
+    rustudio::discord_rpc::notify_network_changed_global();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnTrimMemory(
     _env: *mut c_void,
     _class: *mut c_void,

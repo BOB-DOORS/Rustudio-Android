@@ -7,7 +7,7 @@
 //! dependency on the proprietary binary.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,9 +29,14 @@ pub const POST_CONNECT_VERIFY_DELAY: Duration = Duration::from_secs(3);
 /// periodic refresh cadence.
 pub const MAX_UNCONFIRMED_RP_RETRIES: u32 = 2;
 
-/// Re-broadcast cached Rich Presence periodically while Ready so Discord never
-/// drops presence after long idle windows or silent session resets.
-pub const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Re-broadcast cached Rich Presence periodically while Ready (55s) so Discord never
+/// drops presence during long 24/7 background stays or silent session resets.
+pub const PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(55);
+
+/// Maximum time to wait for an ACK on a Rich Presence / keepalive push while the SDK
+/// still reports `STATUS_READY` before treating the socket as a zombie and forcing a
+/// clean reconnect (works 24/7 in steady background as well as post-resume).
+pub const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// If consecutive `tick()` calls are separated by at least this gap (e.g. Android
 /// backgrounding or Doze), treat it as an app resume and immediately re-push
@@ -59,8 +64,9 @@ pub const RECONNECT_BACKOFF_SECS: &[u64] = &[2, 4, 8, 15, 30];
 /// dismissed Custom Tabs / Discord without completing authorization.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Refresh tokens slightly before nominal expiry (60 seconds).
-pub const TOKEN_EXPIRY_MARGIN_SECS: u64 = 60;
+/// Proactively refresh OAuth2 access tokens well before nominal expiry (10 minutes)
+/// so 24/7 background sessions survive Android Doze and brief network drops without expiring.
+pub const TOKEN_EXPIRY_MARGIN_SECS: u64 = 600;
 
 /// Discord `Discord_Client_Status` enum values from `cdiscord.h`.
 pub const STATUS_DISCONNECTED: i32 = 0;
@@ -159,6 +165,32 @@ pub fn is_permanent_token_error(err: &str) -> bool {
         || lower.contains("http 401")
 }
 
+/// Reconnect strategy derived from a Discord Gateway close code or SDK error detail.
+///
+/// The background worker never permanently exits on Gateway close codes while a
+/// refresh token is available; auth close codes (`4004` / HTTP `401`) immediately
+/// force an OAuth2 refresh before reconnecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayCloseAction {
+    /// Transient transport/network drop or resumable close code: reconnect with `RESUME`.
+    ResumeReconnect,
+    /// Non-resumable session close code (e.g. `4007`, `4009`, `4010..=4014`):
+    /// perform a clean fresh `IDENTIFY` reconnect without giving up.
+    FreshReconnect,
+    /// Authentication failure (`4004` / `401`): force an immediate OAuth2 token refresh
+    /// and reconnect (only permanent refresh-token revocation stops retries).
+    ForceTokenRefreshAndReconnect,
+}
+
+/// Classifies a Discord Gateway close code / SDK error detail into its 24/7 recovery policy.
+pub fn classify_gateway_close_code(close_code: i32) -> GatewayCloseAction {
+    match close_code {
+        4004 | 401 => GatewayCloseAction::ForceTokenRefreshAndReconnect,
+        4007 | 4009 | 4010..=4014 => GatewayCloseAction::FreshReconnect,
+        _ => GatewayCloseAction::ResumeReconnect,
+    }
+}
+
 fn has_saved_tokens(tokens: &rustudio_core::rustudio_settings::DiscordTokens) -> bool {
     !tokens.discord_access_token.is_empty() || !tokens.discord_refresh_token.is_empty()
 }
@@ -234,6 +266,7 @@ struct SharedState {
     result_fns: Option<ffi::ResultFns>,
     sdk_status: i32,
     last_sdk_error: Option<String>,
+    last_sdk_error_detail: i32,
     /// Set by `on_status_changed` whenever SDK status changes, so fast internal
     /// reconnects between UI ticks still trigger an immediate Rich Presence re-push.
     status_transitioned: bool,
@@ -247,6 +280,8 @@ struct SharedState {
 }
 
 static GLOBAL_RESUME_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[allow(dead_code)]
+static ANDROID_SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WORKER_WAKE: OnceLock<Mutex<Option<Arc<(Mutex<WorkerShared>, Condvar)>>>> = OnceLock::new();
 
 #[allow(dead_code)]
@@ -309,6 +344,14 @@ pub fn notify_app_resumed_global() {
             }
         }
     }
+}
+
+/// Global hook callable from Android `ConnectivityManager.NetworkCallback` JNI
+/// whenever Wi-Fi ↔ cellular switches or connectivity recovers. Immediately wakes
+/// the background worker, cancels any long reconnect backoff, and probes socket
+/// liveness so the 24/7 Gateway session recovers without waiting for timeouts.
+pub fn notify_network_changed_global() {
+    notify_app_resumed_global();
 }
 
 #[cfg(target_os = "android")]
@@ -726,10 +769,12 @@ mod ffi {
             if status == super::STATUS_DISCONNECTED {
                 st.saw_disconnected = true;
             }
-            if error != 0 {
+            if error != 0 || error_detail != 0 {
                 st.last_sdk_error = Some(format!("status error {error} (detail {error_detail})"));
+                st.last_sdk_error_detail = error_detail;
             } else if status == super::STATUS_READY {
                 st.last_sdk_error = None;
+                st.last_sdk_error_detail = 0;
             }
         });
     }
@@ -860,6 +905,7 @@ pub struct DiscordRpc {
     last_poll: Instant,
     last_tick: Instant,
     last_rp_sent: Option<Instant>,
+    unacked_since: Option<Instant>,
     #[allow(dead_code)]
     last_rp_fail: Option<Instant>,
     rp_confirmed: bool,
@@ -910,6 +956,7 @@ impl Default for DiscordRpc {
             last_poll: now,
             last_tick: now,
             last_rp_sent: None,
+            unacked_since: None,
             last_rp_fail: None,
             rp_confirmed: false,
             unconfirmed_rp_retries: 0,
@@ -946,6 +993,19 @@ impl DiscordRpc {
 
     pub fn is_connected(&self) -> bool {
         self.state == AuthState::Connected
+    }
+
+    /// Returns `true` when Android's lightweight Foreground Service should run to keep
+    /// the background Discord Gateway worker alive (active while enabled and connected
+    /// or transiently reconnecting, and stopped cleanly on disable, sign-out, or
+    /// permanent credential revocation).
+    pub fn should_run_background_service(&self, enabled: bool) -> bool {
+        if !enabled || matches!(self.state, AuthState::Error(_)) {
+            return false;
+        }
+        self.state == AuthState::Connected
+            || self.ever_connected
+            || self.next_reconnect_at.is_some()
     }
 
     /// Returns the connected Discord username (or `"Display Name (@username)"`) if known.
@@ -1038,6 +1098,7 @@ impl DiscordRpc {
         self.next_reconnect_at = Some(now + delay);
         self.active = false;
         self.rp_confirmed = false;
+        self.unacked_since = None;
         self.unconfirmed_rp_retries = 0;
         self.needs_presence_repush = true;
         self.state = AuthState::Connecting;
@@ -1392,6 +1453,7 @@ impl DiscordRpc {
             status_transitioned,
             saw_disconnected,
             last_sdk_err,
+            last_sdk_err_detail,
         ) = match self.shared.lock() {
             Ok(mut st) => (
                 st.pending_auth.take(),
@@ -1402,8 +1464,9 @@ impl DiscordRpc {
                 std::mem::take(&mut st.status_transitioned),
                 std::mem::take(&mut st.saw_disconnected),
                 st.last_sdk_error.clone(),
+                std::mem::take(&mut st.last_sdk_error_detail),
             ),
-            Err(_) => (None, None, None, false, false, false, false, None),
+            Err(_) => (None, None, None, false, false, false, false, None, 0),
         };
 
         // Any SDK status transition (including fast Ready -> Reconnecting -> Ready
@@ -1411,11 +1474,13 @@ impl DiscordRpc {
         if status_transitioned {
             self.active = false;
             self.rp_confirmed = false;
+            self.unacked_since = None;
             self.unconfirmed_rp_retries = 0;
             self.needs_presence_repush = true;
         }
         if rp_succeeded {
             self.rp_confirmed = true;
+            self.unacked_since = None;
             self.resume_probe_active = false;
             self.unconfirmed_rp_retries = 0;
             self.consecutive_rp_failures = 0;
@@ -1469,6 +1534,7 @@ impl DiscordRpc {
                             rustudio_core::rustudio_settings::clear_discord_tokens();
                             has_tokens = false;
                             self.connected_user = None;
+                            self.ever_connected = false;
                             self.next_reconnect_at = None;
                             self.fail_auth(err);
                         } else {
@@ -1599,6 +1665,17 @@ impl DiscordRpc {
                 self.state_entered_at = now;
             }
         } else if matches!(sdk_status, STATUS_DISCONNECTED | STATUS_DISCONNECTING) {
+            let close_action = classify_gateway_close_code(last_sdk_err_detail);
+            if close_action == GatewayCloseAction::ForceTokenRefreshAndReconnect && has_tokens {
+                log::warn!(
+                    "discord_rpc: gateway auth close code {last_sdk_err_detail}; forcing immediate OAuth2 token refresh"
+                );
+                self.force_token_refresh = true;
+            } else if close_action == GatewayCloseAction::FreshReconnect && last_sdk_err_detail != 0 {
+                log::warn!(
+                    "discord_rpc: non-resumable gateway close code {last_sdk_err_detail}; scheduling fresh reconnect"
+                );
+            }
             if self.state == AuthState::Connected {
                 self.active = false;
                 self.needs_presence_repush = true;
@@ -1687,6 +1764,7 @@ impl DiscordRpc {
                 } else {
                     rustudio_core::rustudio_settings::clear_discord_tokens();
                     self.connected_user = None;
+                    self.ever_connected = false;
                     self.fail_auth("Discord session expired; please reconnect".to_string());
                 }
             }
@@ -1709,25 +1787,31 @@ impl DiscordRpc {
             && self
                 .last_rp_sent
                 .is_some_and(|t| now.saturating_duration_since(t) >= POST_CONNECT_VERIFY_DELAY);
-        // If a post-resume liveness probe exhausted all fast retries without an SDK ACK
-        // while the SDK still claims STATUS_READY, Android Doze likely froze/blackholed
-        // the TCP socket silently: force a clean disconnect + immediate reconnect.
+        // Zombie-socket / heartbeat ACK watchdog: if a Rich Presence or keepalive push
+        // goes unacknowledged for HEARTBEAT_ACK_TIMEOUT (12s) while the SDK still claims
+        // STATUS_READY — or a post-resume liveness probe exhausts its fast retries —
+        // Android Doze / NAT / tower handoff blackholed the TCP socket silently.
+        // Immediately disconnect and schedule a clean reconnect.
+        let ack_timed_out = self
+            .unacked_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= HEARTBEAT_ACK_TIMEOUT);
+        let resume_probe_exhausted = self.resume_probe_active
+            && self.unconfirmed_rp_retries >= MAX_UNCONFIRMED_RP_RETRIES
+            && self
+                .last_rp_sent
+                .is_some_and(|t| now.saturating_duration_since(t) >= POST_CONNECT_VERIFY_DELAY);
         if sdk_status == STATUS_READY
             && self.active
             && !self.rp_confirmed
-            && self.resume_probe_active
-            && self.unconfirmed_rp_retries >= MAX_UNCONFIRMED_RP_RETRIES
+            && (ack_timed_out || resume_probe_exhausted)
             && has_tokens
             && self.next_reconnect_at.is_none()
-            && self
-                .last_rp_sent
-                .is_some_and(|t| now.saturating_duration_since(t) >= POST_CONNECT_VERIFY_DELAY)
         {
             log::warn!(
-                "discord_rpc: post-resume presence probe unacknowledged after {} retries (zombie socket); forcing clean reconnect",
-                self.unconfirmed_rp_retries
+                "discord_rpc: presence/heartbeat ACK watchdog triggered (ack_timeout={ack_timed_out}, resume_probe={resume_probe_exhausted}); forcing clean reconnect"
             );
             self.resume_probe_active = false;
+            self.unacked_since = None;
             self.reconnect_attempt = 0;
             actions.push(SdkAction::Disconnect);
             self.schedule_reconnect(now);
@@ -1758,6 +1842,9 @@ impl DiscordRpc {
                     self.last_state = state.to_string();
                     self.active = true;
                     self.rp_confirmed = false;
+                    if self.unacked_since.is_none() {
+                        self.unacked_since = Some(now);
+                    }
                     self.needs_presence_repush = false;
                     self.last_rp_sent = Some(now);
                     actions.push(SdkAction::PushPresence {
@@ -1854,6 +1941,7 @@ impl DiscordRpc {
             {
                 inner.clear_local_sdk();
             }
+            Self::sync_android_keepalive_service(inner.should_run_background_service(enabled));
 
             let sleep_dur = if !enabled {
                 Duration::from_millis(500)
@@ -1887,8 +1975,36 @@ impl DiscordRpc {
             let _ = pair.1.wait_timeout(w, sleep_dur);
         }
 
-        // Cleanly drop the SDK client on the owning worker thread.
+        // Cleanly drop the SDK client and stop the foreground keepalive service.
         inner.clear_local_sdk();
+        Self::sync_android_keepalive_service(false);
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_keepalive_service(should_run: bool) {
+        let prev = ANDROID_SERVICE_ACTIVE.swap(should_run, Ordering::AcqRel);
+        if prev == should_run {
+            return;
+        }
+        use jni::objects::JValue;
+        use jni::{jni_sig, jni_str};
+        let res = crate::android::jni::with_activity(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("setDiscordPresenceServiceActive"),
+                jni_sig!("(Z)V"),
+                &[JValue::Bool(should_run)],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = res {
+            log::warn!(
+                "discord_rpc: failed to update Android keepalive service (active={should_run}): {e}"
+            );
+            ANDROID_SERVICE_ACTIVE.store(prev, Ordering::Release);
+        } else {
+            log::info!("discord_rpc: Android background keepalive service active={should_run}");
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -2036,6 +2152,7 @@ impl DiscordRpc {
         self.last_details.clear();
         self.last_state.clear();
         self.last_rp_sent = None;
+        self.unacked_since = None;
         self.last_rp_fail = None;
         self.rp_confirmed = false;
         self.unconfirmed_rp_retries = 0;
@@ -2060,6 +2177,7 @@ impl DiscordRpc {
             st.status_transitioned = false;
             st.saw_disconnected = false;
             st.last_sdk_error = None;
+            st.last_sdk_error_detail = 0;
         }
     }
 
@@ -2533,9 +2651,9 @@ mod tests {
 
         // Simulate SDK ACK for the reconnect push so steady-state periodic refresh is tested.
         rpc.shared.lock().unwrap().rp_succeeded = true;
-        // Periodic refresh after PRESENCE_REFRESH_INTERVAL (60s) -> re-broadcasts presence.
+        // Periodic refresh after PRESENCE_REFRESH_INTERVAL (55s) -> re-broadcasts presence.
         // Keep last_tick advancing in 5s steps so resume-gap detection does not trigger.
-        for step in 1..12 {
+        for step in 1..11 {
             let cur = t_reconn + Duration::from_secs(step * 5);
             let a = rpc.step_state_machine(
                 cur,
@@ -3162,5 +3280,250 @@ mod tests {
         assert!(actions.contains(&SdkAction::Disconnect));
         assert_eq!(rpc.state, AuthState::Connecting);
         assert!(rpc.next_reconnect_at.is_some());
+    }
+
+    #[test]
+    fn gateway_close_code_classification_and_4004_forces_proactive_token_refresh() {
+        // Transient / resumable close codes -> ResumeReconnect.
+        for code in [0, 1000, 1001, 1006, 4000, 4001, 4002, 4003, 4005, 4008] {
+            assert_eq!(
+                classify_gateway_close_code(code),
+                GatewayCloseAction::ResumeReconnect,
+                "code {code} should resume reconnect"
+            );
+        }
+        // Non-resumable session close codes -> FreshReconnect (never permanently exit).
+        for code in [4007, 4009, 4010, 4011, 4012, 4013, 4014] {
+            assert_eq!(
+                classify_gateway_close_code(code),
+                GatewayCloseAction::FreshReconnect,
+                "code {code} should fresh reconnect"
+            );
+        }
+        // Authentication close codes -> ForceTokenRefreshAndReconnect.
+        assert_eq!(
+            classify_gateway_close_code(4004),
+            GatewayCloseAction::ForceTokenRefreshAndReconnect
+        );
+        assert_eq!(
+            classify_gateway_close_code(401),
+            GatewayCloseAction::ForceTokenRefreshAndReconnect
+        );
+
+        // State machine: Connected with locally "valid" access token, then Gateway closes
+        // with 4004 -> MUST force RefreshToken on reconnect instead of reusing stale token!
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Citadel",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connected);
+
+        rpc.shared.lock().unwrap().last_sdk_error_detail = 4004;
+        let t_drop = t0 + Duration::from_secs(2);
+        let _ = rpc.step_state_machine(
+            t_drop,
+            unix0 + 2,
+            STATUS_DISCONNECTED,
+            "Editing Citadel",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(rpc.force_token_refresh);
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert!(rpc.next_reconnect_at.is_some());
+
+        // When backoff elapses, MUST emit RefreshToken (not UpdateToken with stale access token).
+        let t_retry = t_drop + Duration::from_secs(2);
+        let actions = rpc.step_state_machine(
+            t_retry,
+            unix0 + 4,
+            STATUS_DISCONNECTED,
+            "Editing Citadel",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(actions, vec![SdkAction::RefreshToken("refresh_ok".to_string())]);
+        assert_eq!(rpc.state, AuthState::RefreshingToken);
+    }
+
+    #[test]
+    fn steady_background_heartbeat_ack_timeout_12s_recovers_zombie_socket() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Connected & confirmed initially.
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Dungeon",
+            "RustudioAndroid",
+            &toks,
+        );
+        rpc.shared.lock().unwrap().rp_succeeded = true;
+        let _ = rpc.step_state_machine(
+            t0 + Duration::from_millis(100),
+            unix0,
+            STATUS_READY,
+            "Editing Dungeon",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(rpc.rp_confirmed);
+        assert!(!rpc.resume_probe_active);
+
+        // Advance smoothly in 5s steps to trigger the 55s periodic presence keepalive in
+        // steady background (resume_probe_active remains false).
+        for step in 1..11 {
+            let cur = t0 + Duration::from_secs(step * 5);
+            let _ = rpc.step_state_machine(
+                cur,
+                unix0 + step * 5,
+                STATUS_READY,
+                "Editing Dungeon",
+                "RustudioAndroid",
+                &toks,
+            );
+        }
+        let t_keepalive = t0 + PRESENCE_REFRESH_INTERVAL;
+        let actions = rpc.step_state_machine(
+            t_keepalive,
+            unix0 + PRESENCE_REFRESH_INTERVAL.as_secs(),
+            STATUS_READY,
+            "Editing Dungeon",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.iter().any(|a| matches!(a, SdkAction::PushPresence { .. })));
+        assert!(!rpc.resume_probe_active);
+        assert_eq!(rpc.unacked_since, Some(t_keepalive));
+
+        // Socket is silently blackholed in background (no ACK arrives).
+        // Tick smoothly at +5s and +11s (< HEARTBEAT_ACK_TIMEOUT): not yet disconnected.
+        for offset in [5u64, 11u64] {
+            let actions = rpc.step_state_machine(
+                t_keepalive + Duration::from_secs(offset),
+                unix0 + PRESENCE_REFRESH_INTERVAL.as_secs() + offset,
+                STATUS_READY,
+                "Editing Dungeon",
+                "RustudioAndroid",
+                &toks,
+            );
+            assert!(!actions.contains(&SdkAction::Disconnect));
+        }
+
+        // At +12s (HEARTBEAT_ACK_TIMEOUT): zombie socket MUST trigger Disconnect + reconnect!
+        let actions = rpc.step_state_machine(
+            t_keepalive + HEARTBEAT_ACK_TIMEOUT,
+            unix0 + PRESENCE_REFRESH_INTERVAL.as_secs() + HEARTBEAT_ACK_TIMEOUT.as_secs(),
+            STATUS_READY,
+            "Editing Dungeon",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(actions.contains(&SdkAction::Disconnect));
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert!(rpc.next_reconnect_at.is_some());
+    }
+
+    #[test]
+    fn proactive_token_refresh_window_55s_cadence_and_network_switch_wakeup() {
+        assert_eq!(PRESENCE_REFRESH_INTERVAL, Duration::from_secs(55));
+        assert_eq!(HEARTBEAT_ACK_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(TOKEN_EXPIRY_MARGIN_SECS, 600);
+
+        let now_unix = 1_700_000_000u64;
+        // Token expiring in 9 minutes (540s < 600s) triggers proactive refresh well ahead of expiry.
+        assert!(!is_token_valid("acc", now_unix + 540, now_unix));
+        // Token expiring in 11 minutes (660s > 600s) is still valid.
+        assert!(is_token_valid("acc", now_unix + 660, now_unix));
+
+        // Network switch hook (Wi-Fi <-> cellular) wakes long 30s backoff immediately.
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let toks = valid_tokens(now_unix);
+        rpc.bootstrapped_tokens = true;
+        rpc.state = AuthState::Connecting;
+        rpc.reconnect_attempt = 4;
+        rpc.next_reconnect_at = Some(t0 + Duration::from_secs(30));
+
+        notify_network_changed_global();
+        let actions = rpc.step_state_machine(
+            t0 + Duration::from_secs(1),
+            now_unix + 1,
+            STATUS_DISCONNECTED,
+            "Editing Harbor",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.reconnect_attempt, 0);
+        assert_eq!(actions, vec![SdkAction::UpdateToken("access_ok".to_string())]);
+    }
+
+    #[test]
+    fn background_service_lifecycle_policy_tracks_connection_and_revocation() {
+        let mut rpc = DiscordRpc::default();
+        let t0 = Instant::now();
+        let unix0 = 1_700_000_000u64;
+        let toks = valid_tokens(unix0);
+        rpc.bootstrapped_tokens = true;
+
+        // Disabled -> service off.
+        assert!(!rpc.should_run_background_service(false));
+        // Enabled but not yet connected -> service off.
+        assert!(!rpc.should_run_background_service(true));
+
+        // Connected -> service on.
+        let _ = rpc.step_state_machine(
+            t0,
+            unix0,
+            STATUS_READY,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(rpc.should_run_background_service(true));
+        assert!(!rpc.should_run_background_service(false));
+
+        // Transient disconnect / auto-reconnect -> service MUST stay on so Android doesn't kill worker.
+        let _ = rpc.step_state_machine(
+            t0 + Duration::from_secs(2),
+            unix0 + 2,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert_eq!(rpc.state, AuthState::Connecting);
+        assert!(rpc.should_run_background_service(true));
+
+        // Permanent revocation -> service MUST turn off cleanly.
+        rpc.next_reconnect_at = None;
+        rpc.state = AuthState::RefreshingToken;
+        rpc.shared.lock().unwrap().pending_token =
+            Some(TokenExchangeOutcome::Err("invalid_grant (code 400)".to_string()));
+        let _ = rpc.step_state_machine(
+            t0 + Duration::from_secs(4),
+            unix0 + 4,
+            STATUS_DISCONNECTED,
+            "Editing Baseplate",
+            "RustudioAndroid",
+            &toks,
+        );
+        assert!(matches!(rpc.state, AuthState::Error(_)));
+        assert!(!rpc.should_run_background_service(true));
     }
 }

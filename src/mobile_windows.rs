@@ -766,10 +766,15 @@ impl MobileWindowManager {
         }
     }
 
-    /// Clamps every floating window so it stays inside `bounds`.
+    /// Clamps every visible (non-minimized) floating window so it stays inside `bounds`.
+    /// Minimized windows are skipped so transient collapse rails or soft keyboards
+    /// never shift their saved `(pos, size)` before they are restored.
     pub fn clamp_all(&mut self, bounds: Rect) {
         let title_h = self.current_title_bar_height();
         for w in &mut self.windows {
+            if w.minimized {
+                continue;
+            }
             if let Some(&pref_h) = self.preferred_height.get(&w.id) {
                 if bounds.height() > w.size[1] && w.size[1] < pref_h {
                     w.size[1] = pref_h.min(bounds.height());
@@ -1871,5 +1876,57 @@ mod tests {
         let restored = MobileWindowManager::from_saved(&saved);
         let restored_mins = restored.minimized_windows_with_side();
         assert_eq!(restored_mins, mins);
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_exact_pos_size_and_rail_side_across_bounds_shrink() {
+        let full_bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), full_bounds);
+        mgr.open_or_focus(Tab::Properties, "Properties".into(), full_bounds);
+
+        // Place Explorer flush against the left edge and Properties flush against the right edge.
+        {
+            let ex = &mut mgr.windows_mut()[0];
+            ex.pos = [full_bounds.min.x + 2.0, full_bounds.min.y + 12.0];
+            ex.size = [260.0, 290.0];
+            ex.rail_side = Some(crate::panels::RailSide::Left);
+        }
+        {
+            let pr = &mut mgr.windows_mut()[1];
+            pr.pos = [full_bounds.max.x - 280.0 - 2.0, full_bounds.min.y + 44.0];
+            pr.size = [280.0, 310.0];
+            pr.rail_side = Some(crate::panels::RailSide::Right);
+        }
+        let ex_orig = (mgr.windows()[0].pos, mgr.windows()[0].size, mgr.windows()[0].rail_side);
+        let pr_orig = (mgr.windows()[1].pos, mgr.windows()[1].size, mgr.windows()[1].rail_side);
+
+        // Minimize both windows.
+        for w in mgr.windows_mut() {
+            w.minimized = true;
+        }
+
+        // Simulate collapse rails shrinking the available dock_rect while minimized.
+        let shrunken_bounds = Rect::from_min_max(
+            Pos2::new(full_bounds.min.x + 34.0, full_bounds.min.y),
+            Pos2::new(full_bounds.max.x - 34.0, full_bounds.max.y - 24.0),
+        );
+        mgr.clamp_all(shrunken_bounds);
+
+        // Restore both windows and clamp to full bounds again -> exact (pos, size, rail_side) preserved!
+        assert!(mgr.restore("explorer"));
+        assert!(mgr.restore("properties"));
+        mgr.clamp_all(full_bounds);
+
+        assert_eq!(
+            (mgr.windows()[0].pos, mgr.windows()[0].size, mgr.windows()[0].rail_side),
+            ex_orig,
+            "Explorer floating window must restore at exact (pos, size, rail_side)"
+        );
+        assert_eq!(
+            (mgr.windows()[1].pos, mgr.windows()[1].size, mgr.windows()[1].rail_side),
+            pr_orig,
+            "Properties floating window must restore at exact (pos, size, rail_side)"
+        );
     }
 }

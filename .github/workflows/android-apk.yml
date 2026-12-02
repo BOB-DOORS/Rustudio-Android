@@ -329,6 +329,16 @@ jobs:
                   if_el = ET.SubElement(provider_el, "intent-filter")
                   ET.SubElement(if_el, "action", {a_name: "android.content.action.DOCUMENTS_PROVIDER"})
 
+              # 4. Register DiscordPresenceService (24/7 background Discord Rich Presence keepalive)
+              service_cls = "com.logosforgestudios.rustudio.DiscordPresenceService"
+              existing_svc = [s for s in app_el.findall("service") if s.attrib.get(a_name) == service_cls]
+              if not existing_svc:
+                  ET.SubElement(app_el, "service", {
+                      a_name: service_cls,
+                      f"{{{ANDROID_NS}}}exported": "false",
+                      f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
+                  })
+
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYMANIFEST
           java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk
@@ -445,7 +455,10 @@ jobs:
             "com.logosforgestudios.rustudio.RustudioDocumentsProvider" \
             "com.logosforgestudios.rustudio.documents" \
             "android.permission.MANAGE_DOCUMENTS" \
-            "android.content.action.DOCUMENTS_PROVIDER"; do
+            "android.content.action.DOCUMENTS_PROVIDER" \
+            "com.logosforgestudios.rustudio.DiscordPresenceService" \
+            "android.permission.FOREGROUND_SERVICE" \
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
           done
           echo "VERIFIED AndroidManifest.xml Discord OAuth2, queries, and SAF DocumentsProvider entries" 

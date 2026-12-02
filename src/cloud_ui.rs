@@ -836,6 +836,42 @@ fn project_recovery_clears_on_mismatch_or_cancel_and_handles_tc_results() {
     assert!(ui.recovery.is_none(), "successful reset closes recovery modal");
 }
 
+#[test]
+fn project_recovery_modal_layout_fits_android_landscape_and_narrow_screens() {
+    // Standard Android landscape phone (800x360pt)
+    let (w, h, two_col) = project_recovery_modal_layout(egui::vec2(800.0, 360.0));
+    assert_eq!(w, 540.0);
+    assert_eq!(h, 332.0);
+    assert!(two_col);
+
+    // Taller Android landscape phone (915x411pt)
+    let (w, h, two_col) = project_recovery_modal_layout(egui::vec2(915.0, 411.0));
+    assert_eq!(w, 540.0);
+    assert_eq!(h, 360.0);
+    assert!(two_col);
+
+    // Ultra-narrow screen (< 400pt modal width falls back to 1-column list)
+    let (w, h, two_col) = project_recovery_modal_layout(egui::vec2(360.0, 740.0));
+    assert_eq!(w, 328.0);
+    assert_eq!(h, 360.0);
+    assert!(!two_col);
+
+    // Very short viewport clamps safely to minimum height
+    let (w, h, two_col) = project_recovery_modal_layout(egui::vec2(480.0, 220.0));
+    assert_eq!(w, 448.0);
+    assert_eq!(h, 210.0);
+    assert!(two_col);
+}
+
+/// Computes `(modal_width, modal_max_height, use_two_column_grid)` for the
+/// Project Recovery modal so it fits comfortably on Android landscape phones.
+fn project_recovery_modal_layout(screen: egui::Vec2) -> (f32, f32, bool) {
+    let width = (screen.x - 32.0).clamp(320.0, 540.0);
+    let max_height = (screen.y - 28.0).clamp(210.0, 360.0);
+    let two_col = width >= 400.0;
+    (width, max_height, two_col)
+}
+
 impl CloudUi {
     /// Whether any cloud window or blocking modal dialog is currently open.
     pub fn has_modal_open(&self) -> bool {
@@ -4634,8 +4670,9 @@ impl Editor {
         let pal = theme::current();
         let busy = rec.busy.is_some();
         let screen = ctx.content_rect();
-        let max_w = (screen.width() - 32.0).clamp(280.0, 480.0);
-        let max_h = (screen.height() - 130.0).clamp(180.0, 560.0);
+        let (modal_w, modal_max_h, two_col) = project_recovery_modal_layout(screen.size());
+        let content_w = (modal_w - 28.0).max(292.0);
+        let scroll_max_h = (modal_max_h - 104.0).max(96.0);
         let mut action: Option<u8> = None; // 0=close, 1=disable+save, 2=reset+rejoin, 3=publish_new, 4=save_local
 
         egui::Modal::new(egui::Id::new("project_recovery_modal"))
@@ -4644,281 +4681,285 @@ impl Editor {
                     .fill(pal.panel)
                     .stroke(egui::Stroke::new(1.0, pal.border))
                     .corner_radius(8.0)
-                    .inner_margin(18.0),
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
-                ui.set_width(max_w);
+                ui.set_width(content_w);
                 if !busy && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     action = Some(0);
                 }
+
+                // Compact header: single-line title + compact metadata subtitle
                 ui.label(
                     RichText::new("Project Recovery")
                         .strong()
-                        .size(16.0)
+                        .size(15.0)
                         .color(pal.text),
                 );
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(
-                        "Your Team Create server on Roblox appears stuck or unreachable. Recover this local copy using one of the options below:",
+                ui.add_space(2.0);
+                let universe_str = if rec.universe_id > 0 {
+                    rec.universe_id.to_string()
+                } else {
+                    "Unknown".to_string()
+                };
+                let subtitle = if !rec.name.is_empty() || !rec.experience.is_empty() {
+                    format!(
+                        "{} · Place {} · Universe {}",
+                        rec.display_name(),
+                        rec.place_id,
+                        universe_str
                     )
-                    .size(12.5)
-                    .color(pal.text_muted),
+                } else {
+                    format!("Place {} · Universe {}", rec.place_id, universe_str)
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).size(11.5).color(pal.text_muted))
+                        .truncate(),
                 );
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
-                // Place summary card
-                egui::Frame::new()
-                    .fill(pal.card)
-                    .stroke(egui::Stroke::new(1.0, pal.border_subtle))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let title = rec.display_name();
-                        ui.label(RichText::new(&title).strong().size(13.5).color(pal.text));
-                        if !rec.experience.is_empty() && rec.experience != title {
-                            ui.label(
-                                RichText::new(&rec.experience)
-                                    .size(12.0)
-                                    .color(pal.text_muted),
-                            );
-                        }
-                        let universe_str = if rec.universe_id > 0 {
-                            rec.universe_id.to_string()
-                        } else {
-                            "Unknown".to_string()
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "Place ID: {}  ·  Universe ID: {}",
-                                rec.place_id, universe_str
-                            ))
-                            .size(11.5)
-                            .color(pal.text_dim),
-                        );
-                    });
-
-                // Live busy spinner or feedback banner
-                if let Some(status) = &rec.busy {
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(pal.accent_soft)
-                        .stroke(egui::Stroke::new(1.0, pal.accent))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(14.0).color(pal.accent));
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(status).size(12.5).color(pal.text),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                } else if let Some((ok, msg)) = &rec.feedback {
-                    ui.add_space(8.0);
-                    let color = if *ok { pal.success } else { pal.danger };
+                let has_universe = rec.universe_id > 0;
+                let render_card = |ui: &mut egui::Ui,
+                                   card_w: f32,
+                                   primary: bool,
+                                   enabled: bool,
+                                   disabled_tip: &str,
+                                   title: &str,
+                                   desc: &str|
+                 -> bool {
+                    let mut clicked = false;
+                    let stroke_color = if primary { pal.accent } else { pal.border_subtle };
                     egui::Frame::new()
                         .fill(pal.card)
-                        .stroke(egui::Stroke::new(1.0, color))
+                        .stroke(egui::Stroke::new(1.0, stroke_color))
                         .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .inner_margin(egui::Margin::symmetric(8, 7))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let inner_w = (card_w - 16.0).max(120.0);
+                            ui.set_width(inner_w);
+                            if two_col {
+                                ui.set_min_height(54.0);
+                            }
+                            let btn_text = RichText::new(title)
+                                .size(12.0)
+                                .strong()
+                                .color(if primary { pal.text_on_accent } else { pal.text });
+                            let mut btn = egui::Button::new(btn_text)
+                                .fill(if primary { pal.accent } else { pal.pill_bg })
+                                .corner_radius(4.0)
+                                .min_size(egui::vec2(inner_w, 28.0));
+                            if !primary {
+                                btn = btn.stroke(egui::Stroke::new(1.0, pal.border));
+                            }
+                            let resp = ui
+                                .add_enabled(enabled, btn)
+                                .on_disabled_hover_text(disabled_tip);
+                            if resp.clicked() {
+                                clicked = true;
+                            }
+                            ui.add_space(4.0);
                             ui.add(
-                                egui::Label::new(RichText::new(msg).size(12.0).color(color))
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(desc).size(11.0).color(pal.text_muted),
+                                )
+                                .wrap(),
                             );
                         });
-                }
+                    clicked
+                };
 
-                ui.add_space(10.0);
+                let universe_disabled_tip = if busy {
+                    "Recovery action in progress…"
+                } else {
+                    "Universe ID is unavailable for this place"
+                };
+                let busy_tip = "Recovery action in progress…";
+
+                // Responsive 2x2 grid (or compact 1-column list on ultra-narrow screens)
                 egui::ScrollArea::vertical()
                     .id_salt("project_recovery_scroll")
-                    .max_height(max_h)
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .max_height(scroll_max_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        let has_universe = rec.universe_id > 0;
+                        let avail_w = ui.available_width().min(content_w);
+                        ui.set_width(avail_w);
+                        let gap = 8.0;
 
-                        // Action 1 (Primary recommended): Disable Team Create & Save Back to Roblox
-                        egui::Frame::new()
-                            .fill(pal.card)
-                            .stroke(egui::Stroke::new(1.0, pal.accent))
-                            .corner_radius(6.0)
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Recommended")
-                                            .size(10.5)
-                                            .strong()
-                                            .color(pal.accent),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                                let btn = egui::Button::new(
-                                    RichText::new("Disable Team Create & Save Back to Roblox")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(pal.text_on_accent),
-                                )
-                                .fill(pal.accent)
-                                .corner_radius(4.0)
-                                .min_size(egui::vec2(ui.available_width(), 30.0));
-                                if ui
-                                    .add_enabled(!busy && has_universe, btn)
-                                    .on_disabled_hover_text(if busy {
-                                        "Recovery action in progress…"
-                                    } else {
-                                        "Universe ID is unavailable for this place"
-                                    })
-                                    .clicked()
-                                {
-                                    action = Some(1);
-                                }
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "Turns off the stuck Team Create server on Roblox and uploads this local copy back to the original place so you can edit and save normally.",
-                                        )
-                                        .size(11.5)
-                                        .color(pal.text_muted),
-                                    )
-                                    .wrap(),
+                        if two_col {
+                            let col_w = ((avail_w - gap) * 0.5).floor().max(160.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        if render_card(
+                                            ui,
+                                            col_w,
+                                            true,
+                                            !busy && has_universe,
+                                            universe_disabled_tip,
+                                            "Disable TC & Save to Roblox",
+                                            "Turns off Team Create and uploads this copy.",
+                                        ) {
+                                            action = Some(1);
+                                        }
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        if render_card(
+                                            ui,
+                                            col_w,
+                                            false,
+                                            !busy && has_universe,
+                                            universe_disabled_tip,
+                                            "Reset TC (Off → On) & Rejoin",
+                                            "Cycles Team Create to clear a stuck server.",
+                                        ) {
+                                            action = Some(2);
+                                        }
+                                    },
                                 );
                             });
-
-                        ui.add_space(8.0);
-
-                        // Action 2: Reset Team Create (Off -> On) & Rejoin
-                        egui::Frame::new()
-                            .fill(pal.card)
-                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
-                            .corner_radius(6.0)
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let btn = egui::Button::new(
-                                    RichText::new("Reset Team Create (Off → On) & Rejoin")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(pal.text),
-                                )
-                                .fill(pal.pill_bg)
-                                .stroke(egui::Stroke::new(1.0, pal.border))
-                                .corner_radius(4.0)
-                                .min_size(egui::vec2(ui.available_width(), 28.0));
-                                if ui
-                                    .add_enabled(!busy && has_universe, btn)
-                                    .on_disabled_hover_text(if busy {
-                                        "Recovery action in progress…"
-                                    } else {
-                                        "Universe ID is unavailable for this place"
-                                    })
-                                    .clicked()
-                                {
-                                    action = Some(2);
-                                }
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "Toggles Team Create off, waits 2 seconds, turns it back on to clear a wedged server allocation, then retries joining live.",
-                                        )
-                                        .size(11.5)
-                                        .color(pal.text_muted),
-                                    )
-                                    .wrap(),
+                            ui.add_space(gap);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        if render_card(
+                                            ui,
+                                            col_w,
+                                            false,
+                                            !busy,
+                                            busy_tip,
+                                            "Publish as New Experience",
+                                            "Publishes this local copy as a new place.",
+                                        ) {
+                                            action = Some(3);
+                                        }
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        if render_card(
+                                            ui,
+                                            col_w,
+                                            false,
+                                            !busy,
+                                            busy_tip,
+                                            "Save Local Backup (.rbxl)",
+                                            "Saves a .rbxl copy to device storage now.",
+                                        ) {
+                                            action = Some(4);
+                                        }
+                                    },
                                 );
                             });
-
-                        ui.add_space(8.0);
-
-                        // Action 3: Publish as New Experience
-                        egui::Frame::new()
-                            .fill(pal.card)
-                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
-                            .corner_radius(6.0)
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let btn = egui::Button::new(
-                                    RichText::new("Publish as New Experience")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(pal.text),
-                                )
-                                .fill(pal.pill_bg)
-                                .stroke(egui::Stroke::new(1.0, pal.border))
-                                .corner_radius(4.0)
-                                .min_size(egui::vec2(ui.available_width(), 28.0));
-                                if ui.add_enabled(!busy, btn).clicked() {
-                                    action = Some(3);
-                                }
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "Opens Publish to Roblox As… so you can publish this local copy into a brand-new working experience.",
-                                        )
-                                        .size(11.5)
-                                        .color(pal.text_muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-
-                        ui.add_space(8.0);
-
-                        // Action 4: Save Local Backup (.rbxl)
-                        egui::Frame::new()
-                            .fill(pal.card)
-                            .stroke(egui::Stroke::new(1.0, pal.border_subtle))
-                            .corner_radius(6.0)
-                            .inner_margin(10.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let btn = egui::Button::new(
-                                    RichText::new("Save Local Backup (.rbxl)")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(pal.text),
-                                )
-                                .fill(pal.pill_bg)
-                                .stroke(egui::Stroke::new(1.0, pal.border))
-                                .corner_radius(4.0)
-                                .min_size(egui::vec2(ui.available_width(), 28.0));
-                                if ui.add_enabled(!busy, btn).clicked() {
-                                    action = Some(4);
-                                }
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(
-                                            "Saves a safe .rbxl backup copy to your device storage immediately.",
-                                        )
-                                        .size(11.5)
-                                        .color(pal.text_muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                        } else {
+                            if render_card(
+                                ui,
+                                avail_w,
+                                true,
+                                !busy && has_universe,
+                                universe_disabled_tip,
+                                "Disable TC & Save to Roblox",
+                                "Turns off Team Create and uploads this copy.",
+                            ) {
+                                action = Some(1);
+                            }
+                            ui.add_space(6.0);
+                            if render_card(
+                                ui,
+                                avail_w,
+                                false,
+                                !busy && has_universe,
+                                universe_disabled_tip,
+                                "Reset TC (Off → On) & Rejoin",
+                                "Cycles Team Create to clear a stuck server.",
+                            ) {
+                                action = Some(2);
+                            }
+                            ui.add_space(6.0);
+                            if render_card(
+                                ui,
+                                avail_w,
+                                false,
+                                !busy,
+                                busy_tip,
+                                "Publish as New Experience",
+                                "Publishes this local copy as a new place.",
+                            ) {
+                                action = Some(3);
+                            }
+                            ui.add_space(6.0);
+                            if render_card(
+                                ui,
+                                avail_w,
+                                false,
+                                !busy,
+                                busy_tip,
+                                "Save Local Backup (.rbxl)",
+                                "Saves a .rbxl copy to device storage now.",
+                            ) {
+                                action = Some(4);
+                            }
+                        }
                     });
 
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
+                // Compact footer: status/spinner/feedback on the left, Close on the right
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let close_w = 72.0;
+                    let status_w = (content_w - close_w - 8.0).max(100.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(status_w, 26.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if let Some(status) = &rec.busy {
+                                ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
+                                ui.add_space(5.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(status).size(11.5).color(pal.text),
+                                    )
+                                    .wrap(),
+                                );
+                                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                            } else if let Some((ok, msg)) = &rec.feedback {
+                                let color = if *ok { pal.success } else { pal.danger };
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).size(11.5).color(color))
+                                        .wrap(),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Team Create server is stuck or unreachable.",
+                                        )
+                                        .size(11.0)
+                                        .color(pal.text_dim),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Close").min_size(egui::vec2(76.0, 26.0)))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(RichText::new("Close").size(12.0))
+                                    .min_size(egui::vec2(close_w, 26.0)),
+                            )
                             .clicked()
                         {
                             action = Some(0);

@@ -487,6 +487,24 @@ fn node_of(tree: &egui_dock::Tree<Tab>, key: &str) -> Option<NodeIndex> {
     tree.find_tab_from(|t| t.key() == key).map(|(n, _)| n)
 }
 
+/// Returns the lowest common ancestor of `nodes` in a binary-heap-indexed `egui_dock::Tree`.
+fn lowest_common_ancestor(nodes: &[NodeIndex]) -> Option<NodeIndex> {
+    let mut iter = nodes.iter().copied();
+    let mut lca = iter.next()?;
+    for mut other in iter {
+        let mut a = lca;
+        while a != other {
+            if a.0 > other.0 {
+                a = a.parent()?;
+            } else {
+                other = other.parent()?;
+            }
+        }
+        lca = a;
+    }
+    Some(lca)
+}
+
 fn fraction_ok(f: f32) -> f32 {
     if f.is_finite() { f.clamp(0.05, 0.95) } else { 0.5 }
 }
@@ -495,23 +513,67 @@ fn fraction_ok(f: f32) -> f32 {
 /// else where it was last (`homes`) or where its `PLACEMENTS` row says;
 /// never in the 3D view's group.
 pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>) {
-    if let Some(Home::Topology(json)) = homes.get("__topology") {
-        if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
-            let mut full = saved.map_tabs(|t| t.tab());
-            let visible: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
-            let mut projected = full.clone();
-            retain_visible(&mut projected, |t| visible.contains(t));
-            // Only replace the tree when it still represents the live layout.
-            // A user move while another panel is hidden must never be undone.
-            if full.find_tab(&tab).is_some() && topology(&projected) == topology(dock) {
-                sync_fractions(&mut full, dock);
-                let mut restored = full;
-                retain_visible(&mut restored, |t| *t == tab || visible.contains(t));
-                *dock = restored;
-                if let Some(at) = dock.find_tab(&tab) {
-                    let _ = dock.set_active_tab(at);
+    let no_floating_surfaces = dock
+        .iter_surfaces_indexed()
+        .all(|(i, s)| i.is_main() || s.is_empty());
+    let has_plugin_tabs = dock.iter_all_tabs().any(|(_, t)| matches!(t, Tab::Plugin(_)));
+    if no_floating_surfaces && !has_plugin_tabs {
+        if let Some(Home::Topology(json)) = homes.get("__topology") {
+            if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
+                let mut full = saved.map_tabs(|t| t.tab());
+                let visible: Vec<Tab> = dock
+                    .main_surface()
+                    .tabs()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                let mut projected = full.clone();
+                retain_visible(&mut projected, |t| visible.contains(t));
+                // Only replace the tree when `tab` was docked on the main surface in `__topology`
+                // and the live main dock is still an exact projection of that topology.
+                // A user move while another panel is hidden must never be undone.
+                if full.find_main_surface_tab(&tab).is_some()
+                    && topology_persistable(&projected) == topology_persistable(dock)
+                {
+                    // Preserve any open Script / Subplace tabs in the Viewport leaf.
+                    let (ephemeral_vp_tabs, active_ephemeral) = dock
+                        .find_main_surface_tab(&Tab::Viewport)
+                        .and_then(|(vp_node, _)| dock.main_surface()[vp_node].get_leaf())
+                        .map(|leaf| {
+                            let active_tab = leaf.tabs().get(leaf.active.0).copied();
+                            let ephem: Vec<Tab> = leaf
+                                .tabs()
+                                .iter()
+                                .copied()
+                                .filter(|t| matches!(t, Tab::Script(_) | Tab::Subplace(_)))
+                                .collect();
+                            let active_ephem =
+                                active_tab.filter(|t| matches!(t, Tab::Script(_) | Tab::Subplace(_)));
+                            (ephem, active_ephem)
+                        })
+                        .unwrap_or_default();
+
+                    sync_fractions(&mut full, dock);
+                    let mut restored = full;
+                    retain_visible(&mut restored, |t| *t == tab || visible.contains(t));
+                    if !ephemeral_vp_tabs.is_empty() {
+                        if let Some((vp_node, _)) = restored.find_main_surface_tab(&Tab::Viewport) {
+                            for et in ephemeral_vp_tabs {
+                                restored.main_surface_mut()[vp_node].append_tab(et);
+                            }
+                            if let Some(active_et) = active_ephemeral {
+                                if let Some(at) = restored.find_tab(&active_et) {
+                                    let _ = restored.set_active_tab(at);
+                                }
+                            }
+                        }
+                    }
+                    *dock = restored;
+                    if let Some(at) = dock.find_tab(&tab) {
+                        let _ = dock.set_active_tab(at);
+                    }
+                    return;
                 }
-                return;
             }
         }
     }
@@ -545,7 +607,8 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             }
         }
         Some(Home::Split { next_to, vertical, first, fraction }) => {
-            if let Some(n) = next_to.iter().find_map(|k| node_of(tree, k)) {
+            let present: Vec<NodeIndex> = next_to.iter().filter_map(|k| node_of(tree, k)).collect();
+            if let Some(n) = lowest_common_ancestor(&present) {
                 let f = fraction_ok(*fraction);
                 let new = match (vertical, first) {
                     (true, true) => tree.split_above(n, f, vec![tab]),
@@ -665,6 +728,11 @@ fn sync_fractions(full: &mut DockState<Tab>, live: &DockState<Tab>) {
         let right = keys(t, n.right());
         if left.is_empty() || right.is_empty() { continue; }
         for (j, node) in live.main_surface().iter().enumerate() {
+            let same_axis = matches!(
+                (&t[n], node),
+                (Node::Vertical(_), Node::Vertical(_)) | (Node::Horizontal(_), Node::Horizontal(_))
+            );
+            if !same_axis { continue; }
             let fraction = match node { Node::Vertical(s) | Node::Horizontal(s) => s.fraction, _ => continue };
             let at = NodeIndex(j);
             if keys(live.main_surface(), at.left()) == left && keys(live.main_surface(), at.right()) == right {
@@ -681,6 +749,29 @@ fn topology(dock: &DockState<Tab>) -> String {
         if n.0 >= tree.len() { return String::new(); }
         match &tree[n] {
             Node::Leaf(l) => format!("{:?}", l.tabs()),
+            Node::Vertical(_) => format!("v({},{})", node(tree, n.left()), node(tree, n.right())),
+            Node::Horizontal(_) => format!("h({},{})", node(tree, n.left()), node(tree, n.right())),
+            Node::Empty => String::new(),
+        }
+    }
+    node(dock.main_surface(), NodeIndex::root())
+}
+
+/// Stable topology of persistable (non-ephemeral) tabs on the main surface,
+/// ignoring open `Script` / `Subplace` / `Plugin` tabs so they never break topology matching.
+fn topology_persistable(dock: &DockState<Tab>) -> String {
+    fn node(tree: &egui_dock::Tree<Tab>, n: NodeIndex) -> String {
+        if n.0 >= tree.len() { return String::new(); }
+        match &tree[n] {
+            Node::Leaf(l) => {
+                let tabs: Vec<Tab> = l
+                    .tabs()
+                    .iter()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                format!("{tabs:?}")
+            }
             Node::Vertical(_) => format!("v({},{})", node(tree, n.left()), node(tree, n.right())),
             Node::Horizontal(_) => format!("h({},{})", node(tree, n.left()), node(tree, n.right())),
             Node::Empty => String::new(),
@@ -735,15 +826,50 @@ pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
         return;
     }
 
-    let keep = match homes.get("__topology") {
-        Some(Home::Topology(json)) => serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json)
-            .ok().is_some_and(|d| d.iter_all_tabs().any(|(_, t)| dock.find_tab(&t.tab()).is_none())),
-        _ => false,
-    };
-    if !keep {
-        if let Ok(json) = serde_json::to_string(&crate::layout_store::saved_dock(dock)) {
-            homes.insert("__topology".into(), Home::Topology(json));
+    let mut topo_action: Option<Option<DockState<crate::layout_store::SavedTab>>> = None;
+    if let Some(Home::Topology(json)) = homes.get("__topology") {
+        if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
+            let mut full = saved.map_tabs(|t| t.tab());
+            let has_hidden = full.iter_all_tabs().any(|(_, t)| dock.find_tab(t).is_none());
+            if has_hidden {
+                let visible_persistable: Vec<Tab> = dock
+                    .main_surface()
+                    .tabs()
+                    .copied()
+                    .filter(|t| crate::layout_store::SavedTab::from_tab(t).is_some())
+                    .collect();
+                let all_live_in_full = visible_persistable
+                    .iter()
+                    .all(|t| full.find_main_surface_tab(t).is_some());
+                if all_live_in_full {
+                    let mut projected = full.clone();
+                    retain_visible(&mut projected, |t| visible_persistable.contains(t));
+                    if topology_persistable(&projected) == topology_persistable(dock) {
+                        // Sync any resized split fractions into the remembered topology.
+                        sync_fractions(&mut full, dock);
+                        topo_action = Some(Some(crate::layout_store::saved_dock(&full)));
+                    }
+                    // Else: user rearranged surviving panels while another was hidden;
+                    // refresh `__topology` to the live layout below.
+                } else {
+                    // A new panel was opened while another was hidden; keep the saved snapshot.
+                    topo_action = Some(None);
+                }
+            }
         }
+    }
+    match topo_action {
+        None => {
+            if let Ok(json) = serde_json::to_string(&crate::layout_store::saved_dock(dock)) {
+                homes.insert("__topology".into(), Home::Topology(json));
+            }
+        }
+        Some(Some(updated)) => {
+            if let Ok(json) = serde_json::to_string(&updated) {
+                homes.insert("__topology".into(), Home::Topology(json));
+            }
+        }
+        Some(None) => {}
     }
 
     let tree = dock.main_surface();
@@ -1203,6 +1329,28 @@ impl Panels {
         default_rail_side(tab.key())
     }
 
+    /// Records the panel's current topology/split home and collapse rail side, then removes it from `dock`.
+    pub fn minimize(&mut self, dock: &mut DockState<Tab>, tab: Tab) -> bool {
+        if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
+            return false;
+        }
+        record_homes(dock, &mut self.homes);
+        self.record_minimized_side(dock, &tab);
+        if let Some(loc) = dock.find_tab(&tab) {
+            dock.remove_tab(loc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores a previously minimized panel back into `dock` at its exact saved side, split, fraction, and tab order.
+    pub fn restore(&mut self, dock: &mut DockState<Tab>, tab: Tab) {
+        if dock.find_tab(&tab).is_none() {
+            place(dock, tab, &self.homes);
+        }
+    }
+
     /// Every tab in a panel window.
     pub fn popped_tabs(&self) -> impl Iterator<Item = Tab> + '_ {
         self.popped.iter().flat_map(|w| w.dock.iter_all_tabs().map(|(_, t)| *t))
@@ -1614,6 +1762,160 @@ mod tests {
         assert_eq!(p.popped[0].key, "script");
         assert_eq!(p.popped[1].key, "script-2");
         assert_eq!(p.popped[1].title(), "Script — rustudio");
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_exact_side_split_fraction_and_tab_order() {
+        let fractions = |d: &DockState<Tab>| {
+            d.main_surface()
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Vertical(s) | Node::Horizontal(s) => Some(s.fraction),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let build_full_dock = || {
+            let mut dock = default_dock();
+            let none = HashMap::new();
+            place(&mut dock, Tab::AnimEditor, &none);
+            // Apply custom non-default fractions to verify exact fraction preservation.
+            let tree = dock.main_surface_mut();
+            let (pr_node, _) = tree.find_tab(&Tab::Properties).unwrap();
+            if let Node::Horizontal(s) = &mut tree[pr_node.parent().unwrap()] {
+                s.fraction = 0.71;
+            }
+            let (out_node, _) = tree.find_tab(&Tab::Output).unwrap();
+            if let Node::Vertical(s) = &mut tree[out_node.parent().unwrap()] {
+                s.fraction = 0.58;
+            }
+            let (anim_node, _) = tree.find_tab(&Tab::AnimEditor).unwrap();
+            if let Node::Vertical(s) = &mut tree[anim_node.parent().unwrap()] {
+                s.fraction = 0.69;
+            }
+            dock
+        };
+
+        // 1. Single-panel minimize & restore for Left (Explorer), Right (Properties),
+        //    Bottom (AnimEditor), and stacked Left-bottom (Output under Explorer).
+        for (tab, expected_rail) in [
+            (Tab::Explorer, RailSide::Left),
+            (Tab::Properties, RailSide::Right),
+            (Tab::AnimEditor, RailSide::Bottom),
+            (Tab::Output, RailSide::Bottom),
+        ] {
+            let mut dock = build_full_dock();
+            let expected_topo = topology(&dock);
+            let expected_fracs = fractions(&dock);
+            let mut panels = Panels::default();
+            record_homes(&dock, &mut panels.homes);
+
+            assert!(panels.minimize(&mut dock, tab), "minimize {tab:?}");
+            assert_eq!(panels.rail_side_for(&tab), expected_rail, "rail side for {tab:?}");
+            assert!(dock.find_tab(&tab).is_none());
+            // Simulate a frame passing while minimized.
+            record_homes(&dock, &mut panels.homes);
+
+            panels.restore(&mut dock, tab);
+            assert_eq!(topology(&dock), expected_topo, "single restore topology mismatch for {tab:?}");
+            assert_eq!(fractions(&dock), expected_fracs, "single restore fractions mismatch for {tab:?}");
+            assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
+        }
+
+        // 2. Minimize ALL four panels (Explorer, Properties, AnimEditor, Output) and restore in multiple orders.
+        let restore_orders: [&[Tab]; 4] = [
+            &[Tab::Explorer, Tab::Properties, Tab::AnimEditor, Tab::Output],
+            &[Tab::Output, Tab::AnimEditor, Tab::Properties, Tab::Explorer],
+            &[Tab::Properties, Tab::Output, Tab::Explorer, Tab::AnimEditor],
+            &[Tab::AnimEditor, Tab::Explorer, Tab::Output, Tab::Properties],
+        ];
+        for order in restore_orders {
+            let mut dock = build_full_dock();
+            let expected_topo = topology(&dock);
+            let expected_fracs = fractions(&dock);
+            let mut panels = Panels::default();
+            record_homes(&dock, &mut panels.homes);
+
+            for &tab in &[Tab::Explorer, Tab::Properties, Tab::AnimEditor, Tab::Output] {
+                assert!(panels.minimize(&mut dock, tab));
+                record_homes(&dock, &mut panels.homes);
+            }
+            for &tab in order {
+                panels.restore(&mut dock, tab);
+                record_homes(&dock, &mut panels.homes);
+            }
+            assert_eq!(topology(&dock), expected_topo, "multi restore topology mismatch for {order:?}");
+            assert_eq!(fractions(&dock), expected_fracs, "multi restore fractions mismatch for {order:?}");
+            // Verify Explorer is still at index 0 in the top-left leaf (before Toolbox).
+            let (ex_node, ex_idx) = dock.main_surface().find_tab(&Tab::Explorer).unwrap();
+            assert_eq!(ex_idx.0, 0, "Explorer tab order should stay first in its leaf");
+            let (out_node, _) = dock.main_surface().find_tab(&Tab::Output).unwrap();
+            assert_eq!(ex_node.parent(), out_node.parent(), "Output must remain stacked under Explorer");
+        }
+    }
+
+    #[test]
+    fn home_split_fallback_restores_right_and_bottom_columns_via_lca() {
+        // Even if `__topology` is absent (e.g. a new panel was opened while Properties was minimized),
+        // Home::Split must split the LCA of its sibling subtree rather than a single leaf like Explorer.
+        let mut dock = default_dock();
+        let mut panels = Panels::default();
+        record_homes(&dock, &mut panels.homes);
+
+        // Minimize Properties (Right column, fraction 0.76).
+        assert!(panels.minimize(&mut dock, Tab::Properties));
+        record_homes(&dock, &mut panels.homes);
+
+        // Open Animation Editor while Properties is minimized (so live dock has a new tab not in `__topology`).
+        place(&mut dock, Tab::AnimEditor, &panels.homes);
+        record_homes(&dock, &mut panels.homes);
+
+        // Restore Properties -> must still land on the RIGHT of the entire window, NOT next to Explorer!
+        panels.restore(&mut dock, Tab::Properties);
+        assert_eq!(infer_rail_side(&dock, &Tab::Properties), RailSide::Right);
+        let t = dock.main_surface();
+        let (pr_node, _) = t.find_tab(&Tab::Properties).unwrap();
+        assert_eq!(pr_node.parent(), Some(NodeIndex::root()), "Properties must be a top-level right column");
+        assert!(!pr_node.is_left(), "Properties must be on the right child of root");
+        match &t[NodeIndex::root()] {
+            Node::Horizontal(s) => assert!((s.fraction - 0.76).abs() < 1e-5, "fraction={}", s.fraction),
+            other => panic!("expected Horizontal root, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn minimize_and_restore_preserves_open_script_tabs_and_resized_splits() {
+        let mut dock = default_dock();
+        let script = Tab::Script(rbx_dom_weak::types::Ref::new());
+        let mut panels = Panels::default();
+        place(&mut dock, script, &panels.homes);
+        record_homes(&dock, &mut panels.homes);
+
+        // Minimize Explorer while a Script tab is open next to Viewport.
+        assert!(panels.minimize(&mut dock, Tab::Explorer));
+        record_homes(&dock, &mut panels.homes);
+
+        // Resize Properties while Explorer is minimized, then minimize Properties too.
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        if let Node::Horizontal(s) = &mut dock.main_surface_mut()[pr_node.parent().unwrap()] {
+            s.fraction = 0.65;
+        }
+        record_homes(&dock, &mut panels.homes);
+        assert!(panels.minimize(&mut dock, Tab::Properties));
+        record_homes(&dock, &mut panels.homes);
+
+        // Restore Properties then Explorer -> resized 0.65 fraction and open Script tab must both survive.
+        panels.restore(&mut dock, Tab::Properties);
+        panels.restore(&mut dock, Tab::Explorer);
+
+        assert!(dock.find_tab(&script).is_some(), "open Script tab must survive restore");
+        assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport, script]);
+        let (pr_node, _) = dock.main_surface().find_tab(&Tab::Properties).unwrap();
+        match &dock.main_surface()[pr_node.parent().unwrap()] {
+            Node::Horizontal(s) => assert!((s.fraction - 0.65).abs() < 1e-5, "resized fraction lost: {}", s.fraction),
+            other => panic!("expected Horizontal split for Properties, got {other:?}"),
+        }
     }
 }
 

@@ -4688,6 +4688,11 @@ impl TabViewer for Viewer<'_> {
             self.ed.plugin_widget_close(n);
             return egui_dock::tab_viewer::OnCloseResponse::Ignore;
         }
+        if self.window.is_none() && !matches!(*tab, Tab::Viewport | Tab::Script(_) | Tab::Subplace(_) | Tab::Plugin(_)) {
+            // Route main-dock panel closes through the minimize path so homes & rail side are captured before removal.
+            self.ed.ui.minimize_requests.push(*tab);
+            return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
         if *tab == Tab::AnimEditor {
             self.ed.ui.anim.anim_open = false;
             self.ed.stop_anim_preview();
@@ -4820,6 +4825,7 @@ impl RustudioApp {
         for mv in std::mem::take(&mut self.ed.ui.dock_moves) {
             match &mv {
                 crate::panels::DockMove::Float(t) => {
+                    crate::panels::record_homes(&self.dock, &mut self.panels.homes);
                     let Some(found) = self.dock.find_tab(t) else { continue };
                     let Some(tab) = self.dock.remove_tab(found) else { continue };
                     if use_mobile_float {
@@ -4835,6 +4841,7 @@ impl RustudioApp {
                     continue;
                 }
                 crate::panels::DockMove::PopOut(t) if use_mobile_float => {
+                    crate::panels::record_homes(&self.dock, &mut self.panels.homes);
                     if let Some(found) = self.dock.find_tab(t) {
                         if let Some(tab) = self.dock.remove_tab(found) {
                             let title = tab.title().to_string();
@@ -4857,12 +4864,10 @@ impl RustudioApp {
                 }
                 crate::panels::DockMove::DockAll => {
                     let ids: Vec<String> = self.mobile_windows.windows().iter().map(|w| w.id.clone()).collect();
-                    let mut homes = self.panels.homes.clone();
-                    homes.remove("__topology");
                     for id in ids {
                         if let Some(tab) = self.mobile_windows.close(&id) {
                             if self.dock.find_tab(&tab).is_none() {
-                                crate::panels::place(&mut self.dock, tab, &homes);
+                                crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                             }
                         }
                     }
@@ -5980,6 +5985,7 @@ impl RustudioApp {
                 Vec::new()
             };
 
+            let mut restore_floating_ids: Vec<String> = Vec::new();
             // Side-Edge Collapsible Icon Rails (hidden in Plugin Mode and Play mode).
             if !self.ed.plugin_mode && self.ed.game.play.is_none() {
                 enum RailEntry {
@@ -6016,7 +6022,6 @@ impl RustudioApp {
                 }
 
                 let pal = theme::current();
-                let mut restore_floating_ids: Vec<String> = Vec::new();
 
                 // Bottom-Left Corner Tab Strip (compact ~24px height).
                 if !bottom_items.is_empty() {
@@ -6204,9 +6209,11 @@ impl RustudioApp {
                     self.ed.game.touch.zones.ui.push(rr);
                 }
 
-                for id in restore_floating_ids {
-                    self.mobile_windows.restore(&id);
-                }
+            }
+            if !restore_floating_ids.is_empty() {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("rustudio_restore_floating_ids"), restore_floating_ids);
+                });
             }
         }
 
@@ -6288,11 +6295,7 @@ impl RustudioApp {
                 self.ed.ui.anim.anim_open = false;
                 self.ed.stop_anim_preview();
             }
-            crate::panels::record_homes(&self.dock, &mut self.panels.homes);
-            self.panels.record_minimized_side(&self.dock, &tab);
-            if let Some(loc) = self.dock.find_tab(&tab) {
-                self.dock.remove_tab(loc);
-            }
+            self.panels.minimize(&mut self.dock, tab);
             if !self.ed.ui.minimized_tabs.contains(&tab) {
                 self.ed.ui.minimized_tabs.push(tab);
             }
@@ -6303,11 +6306,7 @@ impl RustudioApp {
             if let Tab::Plugin(n) = tab {
                 self.ed.plugin_widget_show(n);
             }
-            if self.dock.find_tab(&tab).is_none() {
-                let mut homes = self.panels.homes.clone();
-                homes.remove("__topology");
-                crate::panels::place(&mut self.dock, tab, &homes);
-            }
+            self.panels.restore(&mut self.dock, tab);
         }
         let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
@@ -6316,12 +6315,21 @@ impl RustudioApp {
             let mut viewer = Viewer { ed: &mut self.ed, window: None, windows: &windows };
             self.mobile_windows.show(&ctx, dock_rect, modal_open, |ui, tab| viewer.ui(ui, tab))
         };
+        // Apply floating window rail restores after `mobile_windows.show` so the restored
+        // window is not clamped against the click-frame dock_rect shrunken by the collapse rail.
+        let deferred_restore_floating = ctx.data_mut(|d| {
+            std::mem::take(d.get_temp_mut_or_default::<Vec<String>>(egui::Id::new("rustudio_restore_floating_ids")))
+        });
+        if !deferred_restore_floating.is_empty() {
+            for id in deferred_restore_floating {
+                self.mobile_windows.restore(&id);
+            }
+            ctx.request_repaint();
+        }
         for action in mobile_actions {
             match action {
                 crate::mobile_windows::MobileWindowAction::DockBack(tab) => {
-                    let mut homes = self.panels.homes.clone();
-                    homes.remove("__topology");
-                    crate::panels::place(&mut self.dock, tab, &homes);
+                    crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                 }
                 crate::mobile_windows::MobileWindowAction::Closed(tab) => {
                     if tab == Tab::AnimEditor {

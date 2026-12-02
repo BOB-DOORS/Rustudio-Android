@@ -1,8 +1,8 @@
 # Changelog
 
-## v1.0.9-r5 (2026-12-01)
+## v1.1.0 (2026-12-03)
 
-A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliability & Discord RPC** update over `v1.0.9r4`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842770`) for seamless in-place upgrades.
+A major **Studio Overhaul, Luau Scripting, Dynamic Themes, RuANIMATOR, 3D Import/Export, Team Create Recovery, Plugin Persistence & 24/7 Discord RPC** release over `v1.0.9r4`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842771`) for seamless in-place upgrades.
 
 ### Highlights & Fixes
 - **New Roblox Studio Luau Language & Scripting Updates (Oct–Nov 2026)**:
@@ -168,6 +168,15 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
 - **100% App-Wide Dynamic Theme Engine Finalization (`src/theme.rs`, `crates/rustudio-engine/src/theme.rs` + 31 UI & Android modules)**:
   - Synchronized every `egui::Visuals` field (`dark_mode`, `window_fill`, `panel_fill`, `extreme_bg_color`, `faint_bg_color`, `code_bg_color`, `selection`, `hyperlink_color`, `warn_fg_color`, `error_fg_color`, all 5 `widgets.*` states) and `rustudio_engine::theme::EnginePalette` live from `studio_ui::theme::current()`.
   - Swept all remaining hardcoded colors and static `theme::` constants across Android Storage/TextBar/Bootstrapper screens, Manage Plugins, Plugins Ribbon, Shortcuts, Join Modal, Asset Manager, File Sync, Toolbox, Properties, Animation Editor, Script Editor, IntelliSense, Terrain Editor, Color/Sequence Editors, Studio/Graphics Settings, Perf Overlay, Play HUD, Emote Wheel, Start Page, Changelog, and Viewport UI chrome so Dark, Light, Christmas, and Custom XML themes apply uniformly everywhere.
+- **Default Android Editor UI Scale (60–70%) (`src/android/mod.rs`, `src/graphics_settings.rs`)**:
+  - Tuned Android's automatic editor UI density so landscape phones default to a crisp **60–70%** workspace scale (`ZOOM_RANGE = 0.60..=0.70`, `FIT_POINTS = 1350.0`), giving significantly more 3D viewport and panel breathing room out of the box without false comfortable-scale warnings.
+- **Exact Minimize-to-Restore Window Position Preservation (`src/panels.rs`, `src/app.rs`, `src/mobile_windows.rs`)**:
+  - Fixed minimizing and restoring docked or floating panels from the Left, Right, and Bottom-Left collapse rails so every window returns to its exact prior side, parent split, split fraction, tab order, and floating `(pos, size)` — preserving open `Script`/`Subplace` tabs, mid-minimize splitter resizes, and edge-aligned floating windows.
+- **Compact Android-Friendly Project Recovery Modal (`src/cloud_ui.rs`)**:
+  - Redesigned the **Project Recovery** dialog into a compact, screen-clamped modal (`320–540pt` wide × `210–360pt` max height) with a single-line header/metadata bar, responsive **2×2 action card grid** inside a touch-scrollable container, and compact status footer so it fits cleanly on Android landscape screens without overflowing.
+- **24/7 Background Discord SDK & Android Foreground Service Hardening (`src/discord_rpc.rs`, `crates/rustudio-android/src/lib.rs`, `DiscordPresenceService.java`, `RustudioActivity.java`, `manifest.yaml`)**:
+  - Added a crash-safe `START_STICKY` Android Foreground Service (`DiscordPresenceService`, `dataSync`, silent low-importance notification channel) and guarded `ConnectivityManager.NetworkCallback` so Android does not freeze or kill the Rust Discord Gateway worker when switching apps, locking the screen, or toggling Wi-Fi ↔ cellular.
+  - Hardened the Rust Gateway worker with proactive OAuth2 token refresh (10-minute pre-expiry margin + immediate `4004`/auth-error forced refresh), a 12-second steady-background zombie-socket / heartbeat-ACK watchdog, 55-second presence keepalive re-pushes, and clean service start/stop lifecycle hooks.
 
 ## v1.0.9-r4 (2026-12-01)
 

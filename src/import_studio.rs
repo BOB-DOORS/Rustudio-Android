@@ -357,8 +357,6 @@ struct RigidTr {
 }
 
 impl RigidTr {
-    const IDENTITY: Self = Self { pos: Vec3::ZERO, rot: Quat::IDENTITY };
-
     fn from_mat4(m: Mat4) -> Self {
         let raw_pos = m.w_axis.truncate();
         let pos = if raw_pos.is_finite() { raw_pos } else { Vec3::ZERO };
@@ -724,33 +722,82 @@ pub(crate) fn parse_gltf_animations(
         };
     }
 
-    // Parse skins[*].inverseBindMatrices so bone rest frames match export_3d.rs's Bone.CFrame
-    // even when a GLB's default node pose differs from its skin bind pose.
-    let mut node_bind_world: HashMap<usize, Mat4> = HashMap::new();
+    // Collect skin bone nodes (joints + skeleton root + intermediate ancestors) matching
+    // export_3d.rs::parse_gltf_skin_bones. All Bone.CFrame values in the imported rig live in
+    // glTF world rest space (`world_rest`), NOT `ibm.inverse()`, so rest_world_bones must use
+    // `world_rest` as well. Non-joint ancestors of skin bones (e.g. root wrappers animated in a
+    // clip) still evaluate into `world_anim` so their motion folds into the root skin bone rather
+    // than becoming unmatched phantom Pose parents.
+    let mut skin_bone_nodes: std::collections::HashSet<usize> = std::collections::HashSet::new();
     if let Some(skins) = json.get("skins").and_then(|v| v.as_array()) {
         for skin in skins {
             let Some(joints) = skin.get("joints").and_then(|v| v.as_array()) else {
                 continue;
             };
-            let Some(ibm_acc) = skin.get("inverseBindMatrices").and_then(|v| v.as_u64()).map(|v| v as usize) else {
-                continue;
-            };
-            let Some(raw) = read_f32s(ibm_acc) else { continue };
-            for (ji, jv) in joints.iter().enumerate() {
-                let Some(ni) = jv.as_u64().map(|v| v as usize) else { continue };
-                let off = ji * 16;
-                if off + 16 > raw.len() {
-                    break;
-                }
-                let mut cols = [0.0f32; 16];
-                cols.copy_from_slice(&raw[off..off + 16]);
-                let ibm = Mat4::from_cols_array(&cols);
-                if ibm.is_finite() && ibm.determinant().abs() > 1e-12 {
-                    node_bind_world.entry(ni).or_insert_with(|| ibm.inverse());
+            let joint_ids: Vec<usize> = joints
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .filter(|&ni| ni < nodes.len())
+                .collect();
+            for &ni in &joint_ids {
+                skin_bone_nodes.insert(ni);
+            }
+            if let Some(skel_root) = skin
+                .get("skeleton")
+                .and_then(|v| v.as_u64())
+                .map(|x| x as usize)
+                .filter(|&sr| sr < nodes.len())
+            {
+                skin_bone_nodes.insert(skel_root);
+                for &ji in &joint_ids {
+                    let mut chain = Vec::new();
+                    let mut cur = ji;
+                    let mut guard = 0usize;
+                    let mut reached = cur == skel_root;
+                    while !reached && guard < nodes.len() {
+                        let Some(p) = node_parent.get(cur).copied().flatten() else {
+                            break;
+                        };
+                        guard += 1;
+                        if p == skel_root {
+                            reached = true;
+                            break;
+                        }
+                        chain.push(p);
+                        cur = p;
+                    }
+                    if reached {
+                        for anc in chain {
+                            skin_bone_nodes.insert(anc);
+                        }
+                    }
                 }
             }
         }
     }
+    let mut skin_root_bones: Vec<usize> = Vec::new();
+    let mut non_joint_skin_ancestors: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for &bi in &skin_bone_nodes {
+        let mut has_skin_anc = false;
+        let mut cur = node_parent.get(bi).copied().flatten();
+        let mut guard = 0usize;
+        while let Some(p) = cur {
+            if guard >= nodes.len() {
+                break;
+            }
+            guard += 1;
+            if skin_bone_nodes.contains(&p) {
+                has_skin_anc = true;
+            } else {
+                non_joint_skin_ancestors.insert(p);
+            }
+            cur = node_parent.get(p).copied().flatten();
+        }
+        if !has_skin_anc {
+            skin_root_bones.push(bi);
+        }
+    }
+    skin_root_bones.sort_unstable();
 
     let node_bone_name = |node_idx: usize| -> String {
         let raw_bone = nodes
@@ -820,12 +867,40 @@ pub(crate) fn parse_gltf_animations(
             }
 
             if path == "translation" || path == "rotation" {
-                let bone_name = node_bone_name(node_idx);
-                bone_name_to_raw.entry(bone_name.clone()).or_insert_with(|| {
-                    let idx = raw_bones.len();
-                    raw_bones.push((bone_name, node_idx));
-                    idx
-                });
+                if remap_rig.is_none() && non_joint_skin_ancestors.contains(&node_idx) {
+                    // Fold non-joint ancestor motion into every descendant root skin bone.
+                    for &root_bi in &skin_root_bones {
+                        let mut cur = node_parent.get(root_bi).copied().flatten();
+                        let mut guard = 0usize;
+                        let mut is_desc = false;
+                        while let Some(p) = cur {
+                            if guard >= nodes.len() {
+                                break;
+                            }
+                            guard += 1;
+                            if p == node_idx {
+                                is_desc = true;
+                                break;
+                            }
+                            cur = node_parent.get(p).copied().flatten();
+                        }
+                        if is_desc {
+                            let root_name = node_bone_name(root_bi);
+                            bone_name_to_raw.entry(root_name.clone()).or_insert_with(|| {
+                                let idx = raw_bones.len();
+                                raw_bones.push((root_name, root_bi));
+                                idx
+                            });
+                        }
+                    }
+                } else {
+                    let bone_name = node_bone_name(node_idx);
+                    bone_name_to_raw.entry(bone_name.clone()).or_insert_with(|| {
+                        let idx = raw_bones.len();
+                        raw_bones.push((bone_name, node_idx));
+                        idx
+                    });
+                }
             }
 
             let tuple_mult = if interp == GltfInterp::CubicSpline { 3usize } else { 1usize };
@@ -942,13 +1017,7 @@ pub(crate) fn parse_gltf_animations(
         let ordered_node_indices: Vec<usize> = order.iter().map(|&old_idx| raw_bones[old_idx].1).collect();
         let rest_world_bones: Vec<RigidTr> = ordered_node_indices
             .iter()
-            .map(|&ni| {
-                let m = node_bind_world
-                    .get(&ni)
-                    .copied()
-                    .unwrap_or_else(|| world_rest.get(ni).copied().unwrap_or(Mat4::IDENTITY));
-                RigidTr::from_mat4(m)
-            })
+            .map(|&ni| RigidTr::from_mat4(world_rest.get(ni).copied().unwrap_or(Mat4::IDENTITY)))
             .collect();
 
         let mut rest_local_bones: Vec<RigidTr> = Vec::with_capacity(order.len());
@@ -962,10 +1031,38 @@ pub(crate) fn parse_gltf_animations(
                 None => rest_world_bones[new_idx],
             };
             rest_local_bones.push(rest_local);
+            // Measure rest_local_pos against the actual skin parent bone (when present) so
+            // compute_rig_scale_ratio compares matching Bone.CFrame segments even in partial clips.
+            let rig_rest_local_pos = if remap_rig.is_none() && !skin_bone_nodes.is_empty() {
+                let ni = ordered_node_indices[new_idx];
+                let mut skin_p = None;
+                let mut cur = node_parent.get(ni).copied().flatten();
+                let mut guard = 0usize;
+                while let Some(p) = cur {
+                    if guard >= nodes.len() {
+                        break;
+                    }
+                    guard += 1;
+                    if skin_bone_nodes.contains(&p) {
+                        skin_p = Some(p);
+                        break;
+                    }
+                    cur = node_parent.get(p).copied().flatten();
+                }
+                match skin_p {
+                    Some(p_ni) => RigidTr::from_mat4(world_rest[p_ni])
+                        .inverse()
+                        .mul(rest_world_bones[new_idx])
+                        .pos,
+                    None => rest_local.pos,
+                }
+            } else {
+                rest_local.pos
+            };
             bones.push(GltfBone {
                 name: raw_bones[old_idx].0.clone(),
                 parent,
-                rest_local_pos: rest_local.pos,
+                rest_local_pos: rig_rest_local_pos,
             });
         }
 
@@ -2263,11 +2360,11 @@ mod tests {
     }
 
     #[test]
-    fn gltf_skin_ibm_differs_from_node_rest_uses_bind_pose() {
-        // Node 0 ("Arm") has bind pose = identity (via skin.inverseBindMatrices),
-        // but its default glTF node rotation is +90° Z (e.g. exported in a posed stance).
-        // Animation rotates Arm to +45° Z.
-        // Bone.CFrame (created by export_3d.rs from IBM^-1) is identity, so Pose.CFrame MUST be +45° Z (NOT -45° Z!).
+    fn gltf_skin_ibm_differs_from_node_rest_uses_world_rest_space() {
+        // export_3d.rs evaluates Bone.CFrame in glTF world rest space (world_xform[joint])
+        // and pre-skins rest vertices by world_xform[joint] * ibm[joint].
+        // Therefore Pose.CFrame MUST be relative to world_rest (NOT ibm.inverse()), even when
+        // IBM has a large mesh-space offset or non-unit scale.
         let mut bin = Vec::new();
         let push_f32s = |bin: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
             let off = bin.len();
@@ -2276,10 +2373,10 @@ mod tests {
             }
             (off, bin.len() - off)
         };
-        let ibm_ident = Mat4::IDENTITY.to_cols_array();
+        let ibm_offset = Mat4::from_translation(Vec3::new(-700.0, 1800.0, 190.0)).to_cols_array();
         let q_node_rest = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
         let q_anim = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
-        let (off_ibm, len_ibm) = push_f32s(&mut bin, &ibm_ident);
+        let (off_ibm, len_ibm) = push_f32s(&mut bin, &ibm_offset);
         let (off_t, len_t) = push_f32s(&mut bin, &[0.0]);
         let (off_r, len_r) = push_f32s(&mut bin, &[q_anim.x, q_anim.y, q_anim.z, q_anim.w]);
 
@@ -2313,11 +2410,14 @@ mod tests {
 
         let glb = build_test_glb(&json, &bin);
         let clips = parse_gltf_animations(&glb, None, None).expect("parse glb");
-        let xf = rustudio_core::math::Xform::from_cframe(&clips[0].frames[0].poses[&0]);
+        let cf = clips[0].frames[0].poses[&0];
+        let xf = rustudio_core::math::Xform::from_cframe(&cf);
+        assert!(xf.pos.length() < 1e-3, "IBM mesh-space offset leaked into Pose delta: {:?}", xf.pos);
+        let expected = q_node_rest.conjugate() * q_anim;
         let q_out = Quat::from_mat3(&xf.rot).normalize();
         assert!(
-            q_out.dot(q_anim).abs() > 0.9999,
-            "expected +45° Z relative to IBM bind pose, got {:?}",
+            q_out.dot(expected).abs() > 0.9999,
+            "expected -45° Z relative to world_rest, got {:?}",
             q_out
         );
     }
@@ -2370,9 +2470,103 @@ mod tests {
         for expected in ["idle", "Hit", "Walk", "arrowHit", "Look", "lookBed", "idle_1", "pepperHit", "freezeTrap"] {
             assert!(names.contains(&expected), "missing clip {expected} in {:?}", names);
         }
+        let meshes = crate::export_3d::parse_gltf(p, &bytes).expect("parse granny_7.glb meshes");
+        // Build a mock rig Document matching app.rs's Bone hierarchy for scale-ratio verification.
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.insert(root, InstanceBuilder::new("Workspace"));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("granny_7"));
+        for m in &meshes {
+            let Some(skin) = &m.skin else { continue };
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for pt in &m.positions {
+                if pt.is_finite() {
+                    lo = lo.min(*pt);
+                    hi = hi.max(*pt);
+                }
+            }
+            let centre = (hi + lo) * 0.5;
+            let part = doc.insert(model, InstanceBuilder::new("MeshPart").with_name(m.name.clone()));
+            let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
+            let mut remaining: Vec<usize> = (0..skin.bones.len()).collect();
+            while !remaining.is_empty() {
+                let mut next = Vec::new();
+                for idx in remaining {
+                    let b = &skin.bones[idx];
+                    if let Some(pi) = b.parent.filter(|&pi| pi < skin.bones.len() && pi != idx) {
+                        if bone_refs[pi].is_none() {
+                            next.push(idx);
+                            continue;
+                        }
+                        let pb = &skin.bones[pi];
+                        let inv = pb.rot.transpose();
+                        let lrot = inv * b.rot;
+                        let lpos = inv * (b.pos - pb.pos);
+                        let cf = CFrame::new(
+                            Vector3::new(lpos.x, lpos.y, lpos.z),
+                            Matrix3::new(
+                                Vector3::new(lrot.x_axis.x, lrot.y_axis.x, lrot.z_axis.x),
+                                Vector3::new(lrot.x_axis.y, lrot.y_axis.y, lrot.z_axis.y),
+                                Vector3::new(lrot.x_axis.z, lrot.y_axis.z, lrot.z_axis.z),
+                            ),
+                        );
+                        bone_refs[idx] = Some(doc.insert(
+                            bone_refs[pi].unwrap(),
+                            InstanceBuilder::new("Bone").with_name(b.name.clone()).with_property("CFrame", cf),
+                        ));
+                    } else {
+                        let lpos = b.pos - centre;
+                        let cf = CFrame::new(
+                            Vector3::new(lpos.x, lpos.y, lpos.z),
+                            Matrix3::new(
+                                Vector3::new(b.rot.x_axis.x, b.rot.y_axis.x, b.rot.z_axis.x),
+                                Vector3::new(b.rot.x_axis.y, b.rot.y_axis.y, b.rot.z_axis.y),
+                                Vector3::new(b.rot.x_axis.z, b.rot.y_axis.z, b.rot.z_axis.z),
+                            ),
+                        );
+                        bone_refs[idx] = Some(doc.insert(
+                            part,
+                            InstanceBuilder::new("Bone").with_name(b.name.clone()).with_property("CFrame", cf),
+                        ));
+                    }
+                }
+                remaining = next;
+            }
+        }
+
         for clip in &clips {
             assert!(!clip.frames.is_empty(), "clip {} has no frames", clip.name);
             assert!(!clip.bones.is_empty(), "clip {} has no bones", clip.name);
+            assert!(
+                !clip.bones.iter().any(|b| b.name == "SlendrinaMom"),
+                "clip {} must fold non-joint ancestor SlendrinaMom into skin root rather than emitting a phantom bone",
+                clip.name
+            );
+            let child_bones: Vec<(&str, Vec3)> = clip
+                .bones
+                .iter()
+                .filter(|b| b.parent.is_some())
+                .map(|b| (b.name.as_str(), b.rest_local_pos))
+                .collect();
+            let ratio = compute_rig_scale_ratio(&doc, model, &child_bones);
+            assert!(
+                (ratio - 1.0).abs() < 0.05,
+                "clip {} scale ratio against 1x granny_7 rig must be ~1.0, got {ratio}",
+                clip.name
+            );
+            for frame in &clip.frames {
+                for (&bi, cf) in &frame.poses {
+                    let dp = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                    assert!(
+                        dp.is_finite() && dp.length() < 20.0,
+                        "clip {} bone {} has exploded translation delta {:?} (len={})",
+                        clip.name,
+                        clip.bones[bi].name,
+                        dp,
+                        dp.length()
+                    );
+                }
+            }
         }
     }
 

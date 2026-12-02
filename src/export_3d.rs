@@ -1687,12 +1687,27 @@ fn node_local_mat4(node: &serde_json::Value) -> Mat4 {
 
 fn mat4_to_rot_pos(m: Mat4) -> (Mat3, Vec3) {
     let pos = m.w_axis.truncate();
-    let x = m.x_axis.truncate().normalize_or_zero();
-    let y = m.y_axis.truncate().normalize_or_zero();
-    let z = m.z_axis.truncate().normalize_or_zero();
+    let mut x = m.x_axis.truncate().normalize_or_zero();
+    let mut y = m.y_axis.truncate().normalize_or_zero();
+    let mut z = m.z_axis.truncate().normalize_or_zero();
     let rot = if x.length_squared() > 1e-6 && y.length_squared() > 1e-6 && z.length_squared() > 1e-6
     {
-        Mat3::from_cols(x, y, z)
+        let raw = Mat3::from_cols(x, y, z);
+        // Strip improper reflection (e.g. glTF joint scale = [-1, -1, -1]) so
+        // Bone.CFrame always holds a proper SO(3) rotation with det = +1.
+        if raw.determinant() < 0.0 {
+            x = -x;
+            y = -y;
+            z = -z;
+        }
+        // Gram-Schmidt orthonormalization removes minor shear from non-uniform parent scale.
+        let y_ortho = (y - x * x.dot(y)).normalize_or_zero();
+        let z_ortho = x.cross(y_ortho).normalize_or_zero();
+        if y_ortho.length_squared() > 1e-6 && z_ortho.length_squared() > 1e-6 {
+            Mat3::from_cols(x, y_ortho, z_ortho)
+        } else {
+            Mat3::from_cols(x, y, z)
+        }
     } else {
         Mat3::IDENTITY
     };
@@ -1704,6 +1719,8 @@ struct ParsedGltfSkin {
     /// Per-joint rest-pose skinning matrices (`world_xform[joint] * ibm[joint]`)
     /// that map raw mesh vertices into glTF world space at rest pose.
     rest_skin_mats: Vec<Mat4>,
+    /// Per-joint inverse bind matrices (aligned with `0..orig_joint_count`).
+    ibms: Vec<Mat4>,
     joint_to_bone: HashMap<usize, usize>,
     orig_joint_count: usize,
 }
@@ -1713,6 +1730,7 @@ impl ParsedGltfSkin {
         Self {
             bones: Vec::new(),
             rest_skin_mats: Vec::new(),
+            ibms: Vec::new(),
             joint_to_bone: HashMap::new(),
             orig_joint_count: 0,
         }
@@ -1861,20 +1879,21 @@ fn parse_gltf_skin_bones(
     let mut world_rots: Vec<Mat3> = Vec::with_capacity(bone_nodes.len());
     let mut world_poss: Vec<Vec3> = Vec::with_capacity(bone_nodes.len());
     let mut rest_skin_mats: Vec<Mat4> = Vec::with_capacity(orig_joint_count);
+    let mut ibm_list: Vec<Mat4> = Vec::with_capacity(orig_joint_count);
     for (bi, &ni) in bone_nodes.iter().enumerate() {
         let world_m = world_xforms.get(&ni).copied().unwrap_or(Mat4::IDENTITY);
         let (rot, pos) = mat4_to_rot_pos(world_m);
         world_rots.push(rot);
         world_poss.push(pos);
         if bi < orig_joint_count {
-            let rest_m = match ibms.as_ref().and_then(|arr| arr.get(bi).copied()) {
-                Some(ibm) if ibm.is_finite() => {
-                    let m = world_m * ibm;
-                    if m.is_finite() { m } else { Mat4::IDENTITY }
-                }
-                _ => Mat4::IDENTITY,
-            };
-            rest_skin_mats.push(rest_m);
+            let ibm = ibms
+                .as_ref()
+                .and_then(|arr| arr.get(bi).copied())
+                .filter(|m| m.is_finite())
+                .unwrap_or(Mat4::IDENTITY);
+            let m = world_m * ibm;
+            rest_skin_mats.push(if m.is_finite() { m } else { Mat4::IDENTITY });
+            ibm_list.push(ibm);
         }
     }
 
@@ -1930,8 +1949,180 @@ fn parse_gltf_skin_bones(
     ParsedGltfSkin {
         bones,
         rest_skin_mats,
+        ibms: ibm_list,
         joint_to_bone,
         orig_joint_count,
+    }
+}
+
+/// Detects and repairs glTF files exported with a permuted non-uniform scale in
+/// `inverseBindMatrices` relative to the mesh's `POSITION` vertices (a known
+/// FBX-to-glTF conversion artifact when a skinned mesh node has both a 90° axis
+/// rotation and non-uniform scale, e.g. `[0.785, 0.710, 1.222]`).
+///
+/// Returns `Some(fix_mat)` mapping `v_raw -> k * v_raw + t` only when:
+/// 1. Weighted joints share a consistent orthogonal non-uniform scale `S_ibm`
+///    (`max/min > 1.08`).
+/// 2. Under the identity mapping (`t = 0`), weighted vertex clusters deviate
+///    grossly from `ibm.inverse()` bind-pose joint positions (`> 15%` of
+///    skeleton diagonal).
+/// 3. A non-identity axis permutation `S_mesh = perm(S_ibm)` reduces the
+///    metric-normalized bind-pose RMS error by more than 60% vs raw identity
+///    and more than 50% vs translation-only identity.
+fn detect_permuted_ibm_scale_fix(
+    raw_pos: &[Vec3],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    ibms: &[Mat4],
+) -> Option<Mat4> {
+    if raw_pos.is_empty() || joints.len() != raw_pos.len() || weights.len() != raw_pos.len() || ibms.len() < 4 {
+        return None;
+    }
+    let n_joints = ibms.len();
+    let mut sum_pos = vec![Vec3::ZERO; n_joints];
+    let mut counts = vec![0u32; n_joints];
+    for vi in 0..raw_pos.len() {
+        let p = raw_pos[vi];
+        if !p.is_finite() {
+            continue;
+        }
+        let j = joints[vi];
+        let w = weights[vi];
+        // Pick primary influencing joint with weight > 0.5.
+        let mut best_k = 0usize;
+        for k in 1..4 {
+            if w[k] > w[best_k] {
+                best_k = k;
+            }
+        }
+        let bw = w[best_k];
+        let ji = j[best_k] as usize;
+        if bw.is_finite() && bw > 0.5 && ji < n_joints {
+            sum_pos[ji] += p;
+            counts[ji] += 1;
+        }
+    }
+
+    let mut samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut scale_samples: Vec<Vec3> = Vec::new();
+    for ji in 0..n_joints {
+        if counts[ji] == 0 {
+            continue;
+        }
+        let ibm = ibms[ji];
+        if !ibm.is_finite() || ibm.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let c0 = ibm.x_axis.truncate();
+        let c1 = ibm.y_axis.truncate();
+        let c2 = ibm.z_axis.truncate();
+        let s = Vec3::new(c0.length(), c1.length(), c2.length());
+        if !s.is_finite() || s.min_element() < 1e-6 {
+            continue;
+        }
+        // Require nearly orthogonal columns (axis-aligned scale in mesh space).
+        let n0 = c0 / s.x;
+        let n1 = c1 / s.y;
+        let n2 = c2 / s.z;
+        if n0.dot(n1).abs() > 0.05 || n0.dot(n2).abs() > 0.05 || n1.dot(n2).abs() > 0.05 {
+            continue;
+        }
+        let ibm_inv = ibm.inverse();
+        if !ibm_inv.is_finite() {
+            continue;
+        }
+        let p_vert = sum_pos[ji] / (counts[ji] as f32);
+        let p_bone = ibm_inv.w_axis.truncate();
+        if p_vert.is_finite() && p_bone.is_finite() {
+            samples.push((p_vert, p_bone));
+            scale_samples.push(s);
+        }
+    }
+
+    if samples.len() < 4 {
+        return None;
+    }
+
+    // Compute median per-axis scale across weighted joints.
+    let mut xs: Vec<f32> = scale_samples.iter().map(|s| s.x).collect();
+    let mut ys: Vec<f32> = scale_samples.iter().map(|s| s.y).collect();
+    let mut zs: Vec<f32> = scale_samples.iter().map(|s| s.z).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let mid = scale_samples.len() / 2;
+    let s_ibm = Vec3::new(xs[mid], ys[mid], zs[mid]);
+
+    // Must be genuinely non-uniform and consistent across weighted joints.
+    if s_ibm.max_element() / s_ibm.min_element() <= 1.08 {
+        return None;
+    }
+    let consistent = scale_samples.iter().filter(|s| {
+        ((s.x - s_ibm.x).abs() / s_ibm.x) < 0.05
+            && ((s.y - s_ibm.y).abs() / s_ibm.y) < 0.05
+            && ((s.z - s_ibm.z).abs() / s_ibm.z) < 0.05
+    }).count();
+    if consistent * 2 < scale_samples.len() {
+        return None;
+    }
+
+    // Compute skeleton bounding-box diagonal in true bone units (`s_ibm * p_bone`).
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+    for &(_, pb) in &samples {
+        let sb = pb * s_ibm;
+        bmin = bmin.min(sb);
+        bmax = bmax.max(sb);
+    }
+    let skel_diag = (bmax - bmin).length();
+    if !skel_diag.is_finite() || skel_diag < 1e-4 {
+        return None;
+    }
+
+    let n = samples.len() as f32;
+    let rms_with = |k: Vec3, t: Vec3| -> f32 {
+        let sum_sq: f32 = samples
+            .iter()
+            .map(|&(pv, pb)| ((pv * k + t - pb) * s_ibm).length_squared())
+            .sum();
+        (sum_sq / n).sqrt()
+    };
+
+    let err_raw_id = rms_with(Vec3::ONE, Vec3::ZERO);
+    if err_raw_id <= 0.15 * skel_diag {
+        return None;
+    }
+
+    let t_id: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv).sum::<Vec3>() / n;
+    let err_id_t = rms_with(Vec3::ONE, t_id);
+
+    let s_arr = [s_ibm.x, s_ibm.y, s_ibm.z];
+    let perms: [[usize; 3]; 5] = [
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut best: Option<(f32, Vec3, Vec3)> = None;
+    for perm in perms {
+        let s_mesh = Vec3::new(s_arr[perm[0]], s_arr[perm[1]], s_arr[perm[2]]);
+        let k = s_mesh / s_ibm;
+        let mut t: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv * k).sum::<Vec3>() / n;
+        if (k.x - 1.0).abs() < 1e-4 { t.x = 0.0; }
+        if (k.y - 1.0).abs() < 1e-4 { t.y = 0.0; }
+        if (k.z - 1.0).abs() < 1e-4 { t.z = 0.0; }
+        let err = rms_with(k, t);
+        if best.is_none_or(|(be, _, _)| err < be) {
+            best = Some((err, k, t));
+        }
+    }
+
+    let (err_best, k_best, t_best) = best?;
+    if err_best < 0.40 * err_raw_id && err_best < 0.50 * err_id_t {
+        Some(Mat4::from_scale_rotation_translation(k_best, Quat::IDENTITY, t_best))
+    } else {
+        None
     }
 }
 
@@ -2286,9 +2477,19 @@ fn extract_gltf_mesh(
         let mut world_pos: Vec<Vec3> = Vec::with_capacity(raw_pos.len());
         let mut world_norm: Option<Vec<Vec3>> = raw_norm.as_ref().map(|n| Vec::with_capacity(n.len()));
         let flip_winding = if is_skinned {
-            let rest_mats = &parsed_skin.unwrap().rest_skin_mats;
+            let skin_ref = parsed_skin.unwrap();
             let joints_slice = raw_joints.as_ref().unwrap();
             let weights_slice = raw_weights.as_ref().unwrap();
+            let fixed_rest_mats: Option<Vec<Mat4>> = detect_permuted_ibm_scale_fix(
+                &raw_pos,
+                joints_slice,
+                weights_slice,
+                &skin_ref.ibms,
+            )
+            .map(|fix_m| skin_ref.rest_skin_mats.iter().map(|&rm| rm * fix_m).collect());
+            let rest_mats: &[Mat4] = fixed_rest_mats
+                .as_deref()
+                .unwrap_or(skin_ref.rest_skin_mats.as_slice());
             let mut neg_det_votes = 0usize;
             let mut pos_det_votes = 0usize;
             for vi in 0..raw_pos.len() {
@@ -3923,6 +4124,134 @@ mod gltf_import_tests {
                 .unwrap_or_else(|| panic!("{head_prop} should have synthesized skin"));
             let target_idx = skin.corner_bones[0][0] as usize;
             assert_eq!(skin.bones[target_idx].name, "Bip01 Head_020");
+        }
+    }
+
+    #[test]
+    fn granny_7_glb_skinned_body_aligns_with_head_and_roundtrips_v4() {
+        let path = Path::new(
+            "/working_dir/c_9011c79f826bdb1d/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read granny_7.glb");
+        let meshes = parse_gltf(path, &bytes).expect("parse granny_7.glb");
+
+        let body = meshes
+            .iter()
+            .find(|m| m.name == "Object_13" || m.name == "Granny_GrannyBakeLight11_0")
+            .expect("missing skinned body mesh");
+        let eyes = meshes
+            .iter()
+            .find(|m| m.name == "Eyes_Eye_0")
+            .expect("missing Eyes_Eye_0");
+        let hat = meshes
+            .iter()
+            .find(|m| m.name == "PREFAB_Hat_Santa1_MAT_Hat_Santa_0")
+            .expect("missing PREFAB_Hat_Santa1_MAT_Hat_Santa_0");
+        let skin = body.skin.as_ref().expect("body should be skinned");
+        assert!(skin.bones.len() >= 62, "expected >=62 bones, got {}", skin.bones.len());
+
+        // Every bone must have a proper SO(3) rotation (det ~ +1, including scale=[-1,-1,-1] nubs).
+        for b in &skin.bones {
+            let det = b.rot.determinant();
+            assert!(
+                (det - 1.0).abs() < 1e-3,
+                "bone {} has non-SO(3) determinant {det}",
+                b.name
+            );
+        }
+
+        let bbox_y = |pts: &[Vec3]| -> (f32, f32) {
+            let lo = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let hi = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+            (lo, hi)
+        };
+        let (body_min_y, body_max_y) = bbox_y(&body.positions);
+        let (eyes_min_y, eyes_max_y) = bbox_y(&eyes.positions);
+        let (_hat_min_y, hat_max_y) = bbox_y(&hat.positions);
+        let head_bone_idx = skin
+            .bones
+            .iter()
+            .position(|b| b.name == "Bip01 Head_020")
+            .expect("missing Bip01 Head_020");
+        let head_bone_y = skin.bones[head_bone_idx].pos.y;
+
+        // Body top Y must reach above Bip01 Head_020 and encompass Eyes_Eye_0 (not squished to waist).
+        assert!(
+            body_max_y > head_bone_y + 0.004 && body_max_y >= eyes_min_y && body_max_y <= hat_max_y + 0.005,
+            "body Y [{body_min_y:.5}, {body_max_y:.5}] failed to reach head_bone_y={head_bone_y:.5} / eyes=[{eyes_min_y:.5}, {eyes_max_y:.5}]"
+        );
+
+        // Head-weighted vertices specifically must sit at head height, not waist height.
+        let mut head_v_min = f32::INFINITY;
+        let mut head_v_max = f32::NEG_INFINITY;
+        let mut head_v_count = 0usize;
+        for (i, &p) in body.positions.iter().enumerate() {
+            if skin.corner_bones[i][0] as usize == head_bone_idx && skin.corner_weights[i][0] > 0.5 {
+                head_v_min = head_v_min.min(p.y);
+                head_v_max = head_v_max.max(p.y);
+                head_v_count += 1;
+            }
+        }
+        assert!(head_v_count > 100);
+        assert!(
+            head_v_min >= head_bone_y - 0.004 && head_v_max >= eyes_max_y - 0.002,
+            "head-weighted verts Y [{head_v_min:.5}, {head_v_max:.5}] misaligned with head_bone_y={head_bone_y:.5} / eyes_max_y={eyes_max_y:.5}"
+        );
+
+        // Right-finger vertices must sit near right-finger bone Y (no upward spike to head height).
+        let rfinger_idx = skin
+            .bones
+            .iter()
+            .position(|b| b.name == "SlendrinaMom R Finger21_054")
+            .expect("missing SlendrinaMom R Finger21_054");
+        let rfinger_bone_y = skin.bones[rfinger_idx].pos.y;
+        let mut rf_max = f32::NEG_INFINITY;
+        for (i, &p) in body.positions.iter().enumerate() {
+            if skin.corner_bones[i][0] as usize == rfinger_idx && skin.corner_weights[i][0] > 0.5 {
+                rf_max = rf_max.max(p.y);
+            }
+        }
+        assert!(
+            (rf_max - rfinger_bone_y).abs() < 0.005,
+            "R Finger21 verts max Y {rf_max:.5} spiked away from bone Y {rfinger_bone_y:.5}"
+        );
+
+        // Round-trip all 63 bones, positions, bone indices, and weights through v4 skinned encoding.
+        let v4 = mesh_data_to_v4_skinned(&body.positions, &body.normals, &body.uvs, &body.colors, skin);
+        let parsed = rustudio_core::mesh::parse(&v4).expect("parse v4 skinned granny_7");
+        assert_eq!(parsed.positions.len(), body.positions.len());
+        let pskin = parsed.skin.expect("parsed v4 mesh missing skin");
+        assert_eq!(pskin.bones.len(), skin.bones.len());
+        for (orig, rt) in skin.bones.iter().zip(pskin.bones.iter()) {
+            assert_eq!(orig.name, rt.name);
+            assert_eq!(orig.parent, rt.parent);
+            assert!((orig.pos - rt.pos).length() < 1e-5, "bone {} pos drift", orig.name);
+            assert!(orig.rot.abs_diff_eq(rt.rot, 1e-5), "bone {} rot drift", orig.name);
+        }
+        for (i, (&p_orig, &p_rt)) in body.positions.iter().zip(parsed.positions.iter()).enumerate() {
+            assert!((p_orig - p_rt).length() < 1e-5, "vert {i} pos drift");
+        }
+        assert_eq!(pskin.corner_bones.len(), skin.corner_bones.len());
+        for i in 0..skin.corner_bones.len() {
+            let w_sum: f32 = pskin.corner_weights[i].iter().sum();
+            assert!((w_sum - 1.0).abs() < 1e-3, "vert {i} weight sum {w_sum}");
+            for k in 0..4 {
+                let w_orig = skin.corner_weights[i][k];
+                let w_rt = pskin.corner_weights[i][k];
+                assert!(
+                    (w_orig - w_rt).abs() <= (1.0 / 255.0) + 1e-4,
+                    "vert {i} slot {k} weight drift: {w_orig} vs {w_rt}"
+                );
+                if w_rt > 0.0 {
+                    assert_eq!(
+                        pskin.corner_bones[i][k], skin.corner_bones[i][k],
+                        "vert {i} slot {k} bone index mismatch across >26-bone subset chunking"
+                    );
+                }
+            }
         }
     }
     fn make_tiny_png(rgba: [u8; 4]) -> Vec<u8> {

@@ -15,8 +15,12 @@ use rustudio_engine::theme;
 const STALL: Duration = Duration::from_secs(20);
 /// Genuine HTTP silence during Matchmaking before flagging a stall.
 const MATCHMAKING_STALL: Duration = Duration::from_secs(25);
-/// Cold Team Create server spin-up notice threshold during Matchmaking.
-const COLD_SERVER_NOTICE: Duration = Duration::from_secs(35);
+/// Offer Open Local Copy and cold-server guidance once a stage runs this long.
+const LOCAL_COPY_AFTER: Duration = Duration::from_secs(15);
+/// Offer Open Local Copy earlier when a stage goes quiet.
+const LOCAL_COPY_QUIET: Duration = Duration::from_secs(12);
+/// Show a gentle download-progress reassurance on large places after this long.
+const LARGE_DOWNLOAD_NOTICE: Duration = Duration::from_secs(20);
 
 pub struct JoinProgress {
     pub place: u64,
@@ -116,12 +120,13 @@ impl JoinProgress {
 
     pub fn waiting(&mut self, attempt: u32, message: String) {
         // Active HTTP 200 matchmaker polls mean Roblox is responding, even when
-        // the waiting text repeats while a cold server boots; only transport
-        // timeouts/failures leave `last_data` stale so genuine silence (> 25 s)
-        // still surfaces a stall warning.
-        let is_transport_failure =
-            message.contains("timed out") || message.contains("connection failed");
-        if !is_transport_failure {
+        // the waiting text repeats while a cold server boots; transport errors
+        // and temporary HTTP 5xx retries leave `last_data` stale so prolonged
+        // failures (> 25 s) surface a stall warning and Retry button.
+        let is_transient_failure = message.contains("timed out")
+            || message.contains("connection failed")
+            || message.contains("Temporary server error");
+        if !is_transient_failure {
             self.last_data = Some(Instant::now());
         }
         self.waiting = Some((attempt, message));
@@ -220,6 +225,7 @@ impl Editor {
         let place_id = j.place;
         let version = j.version;
         let as_copy = j.as_copy;
+        let stage_elapsed = j.stage_started.elapsed();
         let stall_threshold = if j.stage == Some(JoinStage::Matchmaking) {
             MATCHMAKING_STALL
         } else {
@@ -229,13 +235,17 @@ impl Editor {
         let cold_server_notice = j.error.is_none()
             && j.stage == Some(JoinStage::Matchmaking)
             && !stalled
-            && j.stage_started.elapsed() >= COLD_SERVER_NOTICE;
+            && stage_elapsed >= LOCAL_COPY_AFTER;
+        let large_download_notice = j.error.is_none()
+            && j.stage == Some(JoinStage::Receiving)
+            && !stalled
+            && stage_elapsed >= LARGE_DOWNLOAD_NOTICE;
         let show_retry = j.error.is_some() || stalled;
         let show_local_copy = j.joining()
             && !as_copy
             && (j.error.is_some()
-                || j.stage_started.elapsed() >= Duration::from_secs(15)
-                || j.quiet() >= Duration::from_secs(12));
+                || stage_elapsed >= LOCAL_COPY_AFTER
+                || j.quiet() >= LOCAL_COPY_QUIET);
         let mut cancel = false;
         let mut retry = false;
         let mut open_local_copy = false;
@@ -292,7 +302,7 @@ impl Editor {
                         let lookup = match j.lookup {
                             Some(d) => Mark::Done(d),
                             None if failed => Mark::Failed(j.failed_after.unwrap_or_default()),
-                            None => Mark::Now(j.stage_started.elapsed()),
+                            None => Mark::Now(stage_elapsed),
                         };
                         step_row(ui, "Looking up the place", lookup, None);
                         if !j.joining() {
@@ -304,18 +314,23 @@ impl Editor {
                             } else if j.stage == Some(s) && failed {
                                 Mark::Failed(j.failed_after.unwrap_or_default())
                             } else if j.stage == Some(s) {
-                                Mark::Now(j.stage_started.elapsed())
+                                Mark::Now(stage_elapsed)
                             } else {
                                 Mark::Later
                             };
                             let now = matches!(mark, Mark::Now(_));
                             let detail = match s {
                                 JoinStage::Matchmaking if now => Some(match &j.waiting {
-                                    Some((n, m)) if !m.is_empty() => format!("Roblox is starting the server (check {n}): {m}"),
-                                    Some((n, _)) => format!("Roblox is starting the server (check {n})"),
-                                    None => "Requesting a server for this place".into(),
+                                    Some((n, m)) if !m.is_empty() => format!("{m} (check {n})"),
+                                    Some((n, _)) => format!("Waiting for Roblox to start the server (check {n})"),
+                                    None => "Requesting a Team Create server…".into(),
                                 }),
-                                JoinStage::Handshake if now => Some("Waiting for the server to start sending the place".into()),
+                                JoinStage::Connecting if now => {
+                                    Some("Opening live connection to the Team Create server".into())
+                                }
+                                JoinStage::Handshake if now => {
+                                    Some("Waiting for the server to start sending the place".into())
+                                }
                                 JoinStage::Receiving if now || j.batches > 0 || j.packets > 0 => Some(format!(
                                     "{} instances · {} packets{}{}",
                                     thousands(j.instances),
@@ -336,7 +351,7 @@ impl Editor {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "Nothing from Roblox for {}. The server may be slow to start; Cancel and try again if this keeps going.",
+                                        "Nothing from Roblox for {}. The server may be slow to start; Retry, Open Local Copy, or Cancel.",
                                         secs(j.quiet())
                                     ))
                                     .size(12.0)
@@ -349,7 +364,19 @@ impl Editor {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(
-                                        "Roblox is still starting a cold Team Create server (this can take up to a minute). You can keep waiting or open a local copy."
+                                        "Roblox is still starting a cold Team Create server (this can take 25–60s). You can keep waiting or open a local copy."
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_DIM),
+                                )
+                                .wrap(),
+                            );
+                        } else if large_download_notice {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Still receiving place data from Roblox; large places can take a minute, or you can open a local copy."
                                     )
                                     .size(12.0)
                                     .color(theme::TEXT_DIM),

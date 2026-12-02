@@ -57,10 +57,11 @@ const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bounded timeout waiting for the server to send NEW_SCHEMA after handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
-/// If schema + instances/services arrived and the stream goes completely quiet
-/// for this long without a completion tag (e.g. broken/corrupt place), enter
-/// the place cleanly instead of hanging forever on "Downloading...".
-const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(12);
+/// If schema + instances/services arrived and no new instances or substantive
+/// initial data arrive for this long without a completion tag (even if pings /
+/// heartbeats / non-instance packets keep arriving), enter the place cleanly
+/// instead of hanging forever on "Downloading...".
+const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(10);
 /// Hard stall timeout when schema arrived but zero instances/services arrived.
 const RECEIVING_HARD_STALL: Duration = Duration::from_secs(30);
 /// Maximum total connection attempts for transient connect/handshake stalls.
@@ -500,6 +501,36 @@ enum RunOutcome {
     RetryableBeforeReady(String),
 }
 
+/// Returns true when `ops` contains substantive initial-download place data
+/// (`NewInstance`, `ChangeProperty` on non-collaborator instances,
+/// `ChangeAttribute`, `Reparent`, `Terrain`, `NetAsset`, `JoinDataBegin`, or
+/// `Services`). Pings, stream-info metadata, collaborator presence updates,
+/// events, and empty frames return `false` so continuous keepalive traffic
+/// cannot reset the download-completion timers.
+fn has_substantive_initial_data(ops: &[RepOp]) -> bool {
+    let presence_ids: Vec<u64> = ops
+        .iter()
+        .filter_map(|op| match op {
+            RepOp::Presence { user_id } => Some(*user_id),
+            _ => None,
+        })
+        .collect();
+    ops.iter().any(|op| match op {
+        RepOp::JoinDataBegin
+        | RepOp::NewInstance { .. }
+        | RepOp::ChangeAttribute { .. }
+        | RepOp::Reparent { .. }
+        | RepOp::Terrain { .. }
+        | RepOp::NetAsset { .. }
+        | RepOp::Services(_) => true,
+        RepOp::ChangeProperty { id, .. } => !presence_ids.contains(id),
+        RepOp::DeleteInstance { .. }
+        | RepOp::Presence { .. }
+        | RepOp::Event { .. }
+        | RepOp::Unhandled { .. } => false,
+    })
+}
+
 struct InitialState {
     streaming: bool,
     local_user: u64,
@@ -510,6 +541,10 @@ struct InitialState {
     services: bool,
     initial_data_complete: bool,
     last_batch: Option<Instant>,
+    /// Timestamp of the last packet that increased `instances_count` or
+    /// carried substantive initial place data (never refreshed by pings,
+    /// acks, stats, presence, or empty frames).
+    last_instance_at: Option<Instant>,
     last_activity: Option<Instant>,
     handshake_at: Instant,
     packets: usize,
@@ -530,6 +565,7 @@ impl Default for InitialState {
             services: false,
             initial_data_complete: false,
             last_batch: None,
+            last_instance_at: None,
             last_activity: None,
             handshake_at: Instant::now(),
             packets: 0,
@@ -541,23 +577,66 @@ impl Default for InitialState {
 }
 
 impl InitialState {
+    /// Records one decoded frame's effect on initial-download progress.
+    /// Pings, presence updates, stats, and empty frames increment `packets`
+    /// and `last_activity` without refreshing `last_instance_at` or
+    /// `last_batch`, preventing keepalive traffic from stalling join
+    /// completion indefinitely.
+    fn record_frame(
+        &mut self,
+        now: Instant,
+        packet_kind: u8,
+        new_instances: usize,
+        substantive: bool,
+        services: bool,
+        has_schema: bool,
+        decoder_initial_complete: bool,
+        decoder_seen_marker: bool,
+    ) {
+        let became_complete = decoder_initial_complete && !self.initial_data_complete;
+        let is_marker = packet_kind == packet_id::MARKER || (decoder_seen_marker && !self.marker);
+
+        self.packets += 1;
+        self.instances_count += new_instances;
+        self.last_activity = Some(now);
+        self.schema |= has_schema;
+        self.marker |= is_marker;
+        if new_instances > 0 || substantive {
+            self.last_instance_at = Some(now);
+        }
+        if new_instances > 0 || substantive || is_marker || became_complete {
+            self.last_batch = Some(now);
+        }
+        self.instances |= new_instances > 0;
+        self.services |= services;
+        self.initial_data_complete |= decoder_initial_complete;
+    }
+
     /// Normal completion: schema + Tag(13) initial_data_complete arrived and
-    /// the stream has settled for QUIET_PERIOD.
+    /// substantive initial data has settled for QUIET_PERIOD.
     /// Graceful stall completion: schema + at least some instances/services
-    /// arrived, but the server stopped sending for RECEIVING_STALL_COMPLETE
-    /// without delivering Tag(13)/MARKER (e.g. a broken/partially corrupted
-    /// experience). Lets the user enter the place instead of hanging forever.
+    /// arrived, and `last_instance_at` has been quiet for
+    /// RECEIVING_STALL_COMPLETE (10s) without Tag(13) — even if pings or
+    /// keepalive packets keep arriving. Lets the user enter the live session
+    /// instead of hanging forever on "Downloading...".
     fn can_finish(&self, now: Instant) -> bool {
         if !self.schema || self.delivering {
             return false;
         }
-        let settled_at = self.last_batch.or(self.last_activity);
         if self.initial_data_complete {
+            let settled_at = self
+                .last_batch
+                .or(self.last_instance_at)
+                .or(self.last_activity);
             return settled_at
                 .is_some_and(|at| now.saturating_duration_since(at) >= QUIET_PERIOD);
         }
-        if self.instances || self.services {
-            return settled_at.is_some_and(|at| {
+        if self.instances_count > 0 || self.instances || self.services {
+            let instance_settled_at = self
+                .last_instance_at
+                .or(self.last_batch)
+                .or(self.last_activity);
+            return instance_settled_at.is_some_and(|at| {
                 now.saturating_duration_since(at) >= RECEIVING_STALL_COMPLETE
             });
         }
@@ -581,7 +660,7 @@ impl InitialState {
             return None;
         }
         if !self.instances && !self.services && !self.initial_data_complete {
-            let since = self.last_activity.unwrap_or(self.handshake_at);
+            let since = self.last_instance_at.unwrap_or(self.handshake_at);
             if now.saturating_duration_since(since) >= RECEIVING_HARD_STALL {
                 return Some(format!(
                     "Timed out waiting for place data from the Team Create server ({}s)",
@@ -714,204 +793,205 @@ async fn receive_lane(
             use std::io::Write;
             let _ = file.write_all(&rtcio::frame(&frame));
         }
-        let frame = match crate::replicator::unwrap_frame(&frame) {
-            Ok(unwrapped) => unwrapped,
-            Err(reason) => {
-                let prefix: String = frame
-                    .iter()
-                    .take(16)
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let total_recovered = {
-                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
-                    st.recovered_errors += 1;
-                    st.last_activity = Some(Instant::now());
-                    progress.recovered_errors.store(st.recovered_errors, Ordering::Relaxed);
-                    st.recovered_errors
-                };
-                log::warn!(
-                    "Team Create failed to unwrap compressed 0xa9 packet (place={place}, bytes={}, prefix=[{prefix}], total_recovered={total_recovered}): {reason}",
-                    frame.len(),
-                );
+        let unwrapped_frames: Vec<std::borrow::Cow<'_, [u8]>> = if frame[0] == packet_id::COMPRESSED {
+            match crate::replicator::unwrap_compressed_frames(&frame[1..]) {
+                Ok(inner_frames) => inner_frames.into_iter().map(std::borrow::Cow::Owned).collect(),
+                Err(reason) => {
+                    let total_recovered = {
+                        let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                        st.recovered_errors += 1;
+                        st.last_activity = Some(Instant::now());
+                        progress.recovered_errors.store(st.recovered_errors, Ordering::Relaxed);
+                        st.recovered_errors
+                    };
+                    if total_recovered <= 5 || total_recovered % 50 == 0 {
+                        let prefix = crate::replicator::hex_prefix_16(&frame[1..]);
+                        log::warn!(
+                            "Team Create failed to unwrap compressed 0xa9 packet (place={place}, bytes={}, prefix=[{prefix}], total_recovered={total_recovered}): {reason}",
+                            frame.len(),
+                        );
+                    }
+                    continue;
+                }
+            }
+        } else {
+            vec![std::borrow::Cow::Borrowed(frame.as_slice())]
+        };
+        for frame in unwrapped_frames {
+            if frame.is_empty() {
                 continue;
             }
-        };
-        if frame[0] == packet_id::SET_GLOBALS {
-            initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = frame.get(1) == Some(&1);
-            match crate::replicator::assigned_peer_scope(&frame[1..]) {
-                Ok(scope) => {
-                    next_id.store((u64::from(scope) << 32) | 1, Ordering::Release);
-                }
-                Err(_) => {
-                    emit(
-                        &tx,
-                        &cancel,
-                        LiveEvent::Notice(
-                            "Instance creation is unavailable for this server configuration".into(),
-                        ),
-                    )
-                    .await;
+            if frame[0] == packet_id::SET_GLOBALS {
+                initial.lock().unwrap_or_else(|e| e.into_inner()).streaming = frame.get(1) == Some(&1);
+                match crate::replicator::assigned_peer_scope(&frame[1..]) {
+                    Ok(scope) => {
+                        next_id.store((u64::from(scope) << 32) | 1, Ordering::Release);
+                    }
+                    Err(_) => {
+                        emit(
+                            &tx,
+                            &cancel,
+                            LiveEvent::Notice(
+                                "Instance creation is unavailable for this server configuration".into(),
+                            ),
+                        )
+                        .await;
+                    }
                 }
             }
-        }
-        if frame[0] == packet_id::PROTOCOL_SYNC {
-            seen_sync.store(true, Ordering::Release);
-        }
-        initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = true;
-        if frame[0] == packet_id::NEW_SCHEMA {
-            schema_frame = frame.to_vec();
-        }
-        let errors = decoder.errors.len();
-        let ops = decoder.decode_frame(frame[0], &frame[1..]);
-        if !decoder.skipped.is_empty() {
-            let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
-            let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
-            log::warn!(
-                "Team Create skipped unknown item {} (place={place}, packet={:#04x}, bytes={}){}",
-                kinds.join(", "),
-                frame[0],
-                frame.len(),
-                saved.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default()
-            );
-            emit(
-                &tx,
-                &cancel,
-                LiveEvent::Notice(format!(
-                    "skipped a live update rustudio can't read yet (item {}); the session continues, but a change from a collaborator may be missing",
-                    kinds.join(", ")
-                )),
-            )
-            .await;
-        }
-        if decoder.errors.len() != errors {
-            let new_err_count = decoder.errors.len() - errors;
-            // Only an unreadable initial schema is genuinely fatal because no
-            // subsequent class or property indices can be interpreted without it.
-            if frame[0] == packet_id::NEW_SCHEMA && decoder.schema.is_none() {
-                let err_text = decoder
-                    .errors
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "corrupt schema".into());
-                log::error!("Team Create fatal schema decode error (place={place}): {err_text}");
-                initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = false;
+            if frame[0] == packet_id::PROTOCOL_SYNC {
+                seen_sync.store(true, Ordering::Release);
+            }
+            initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = true;
+            if frame[0] == packet_id::NEW_SCHEMA {
+                schema_frame = frame.to_vec();
+            }
+            let errors = decoder.errors.len();
+            let ops = decoder.decode_frame(frame[0], &frame[1..]);
+            if !decoder.skipped.is_empty() {
+                let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
+                let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
+                log::warn!(
+                    "Team Create skipped unknown item {} (place={place}, packet={:#04x}, bytes={}){}",
+                    kinds.join(", "),
+                    frame[0],
+                    frame.len(),
+                    saved.as_ref().map(|p| format!(", saved to {}", p.display())).unwrap_or_default()
+                );
                 emit(
                     &tx,
                     &cancel,
-                    LiveEvent::Error(format!(
-                        "Could not decode the Team Create place schema: {err_text}"
+                    LiveEvent::Notice(format!(
+                        "skipped a live update rustudio can't read yet (item {}); the session continues, but a change from a collaborator may be missing",
+                        kinds.join(", ")
                     )),
                 )
                 .await;
-                lane_ended.store(true, Ordering::Release);
-                return;
             }
-            if frame[0] == packet_id::TERRAIN {
-                if !warned_terrain {
-                    let error = decoder.errors.last().unwrap();
-                    log::warn!("Team Create skipped an unreadable terrain packet (place={place}): {error}");
-                    warned_terrain = true;
-                }
-            } else {
-                let total_recovered = {
-                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
-                    st.recovered_errors += new_err_count;
-                    st.recovered_errors
-                };
-                if total_recovered <= 5 {
-                    if let Some(error) = decoder.errors.last() {
-                        log::warn!(
-                            "Team Create recovered corrupt packet (place={place}, packet={:#04x}, bytes={}, ops_kept={}, total_recovered={total_recovered}): {error}",
-                            frame[0],
-                            frame.len(),
-                            ops.len()
-                        );
-                    }
-                }
-                if let Ok(path) = std::env::var("RUSTUDIO_TC_BAD_FRAME") {
-                    use std::io::Write;
-                    let mut options = std::fs::OpenOptions::new();
-                    options.write(true).create(true).truncate(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.mode(0o600);
-                    }
-                    if let Ok(mut file) = options.open(path) {
-                        let _ = file.write_all(&[6, 1, 4, 0, 0, 0, 1]);
-                        let _ = file.write_all(&rtcio::frame(&schema_frame));
-                        let _ = file.write_all(&rtcio::frame(&frame));
-                    }
-                }
-            }
-            decoder.errors.truncate(errors);
-        }
-        if frame[0] == packet_id::NEW_SCHEMA {
-            *shared_schema.lock().unwrap_or_else(|e| e.into_inner()) = decoder.schema.clone();
-            if decoder.schema.is_some() {
-                emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Receiving)).await;
-            }
-        }
-        reserve_seen_ids(&next_id, &ops);
-        let had_ops = !ops.is_empty();
-        let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
-        let instances = new_instances > 0;
-        let services = ops.iter().any(|op| matches!(op, RepOp::Services(_)));
-        {
-            let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
-            if state.local_player.is_none() {
-                state.local_player = ops.iter().find_map(|op| match op {
-                    RepOp::NewInstance { id, class, props, .. }
-                        if class == "Player" && props.iter().any(|(name, value)| {
-                            name == "UserId" && matches!(value, PropValue::Int(user) | PropValue::Int64(user) if *user as u64 == state.local_user)
-                        }) => Some(*id),
-                    _ => None,
-                });
-            }
-        }
-        let mut pending = Vec::with_capacity(BATCH_SIZE);
-        for op in ops {
-            pending.push(op);
-            if pending.len() == BATCH_SIZE {
-                if !emit(
-                    &tx,
-                    &cancel,
-                    LiveEvent::Batch(std::mem::replace(
-                        &mut pending,
-                        Vec::with_capacity(BATCH_SIZE),
-                    )),
-                )
-                .await
-                {
+            if decoder.errors.len() != errors {
+                let new_err_count = decoder.errors.len() - errors;
+                // Only an unreadable initial schema is genuinely fatal because no
+                // subsequent class or property indices can be interpreted without it.
+                if frame[0] == packet_id::NEW_SCHEMA && decoder.schema.is_none() {
+                    let err_text = decoder
+                        .errors
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "corrupt schema".into());
+                    log::error!("Team Create fatal schema decode error (place={place}): {err_text}");
+                    initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = false;
+                    emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Error(format!(
+                            "Could not decode the Team Create place schema: {err_text}"
+                        )),
+                    )
+                    .await;
+                    lane_ended.store(true, Ordering::Release);
                     return;
                 }
+                if frame[0] == packet_id::TERRAIN {
+                    if !warned_terrain {
+                        let error = decoder.errors.last().unwrap();
+                        log::warn!("Team Create skipped an unreadable terrain packet (place={place}): {error}");
+                        warned_terrain = true;
+                    }
+                } else {
+                    let total_recovered = {
+                        let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                        st.recovered_errors += new_err_count;
+                        st.recovered_errors
+                    };
+                    if total_recovered <= 5 {
+                        if let Some(error) = decoder.errors.last() {
+                            log::warn!(
+                                "Team Create recovered corrupt packet (place={place}, packet={:#04x}, bytes={}, ops_kept={}, total_recovered={total_recovered}): {error}",
+                                frame[0],
+                                frame.len(),
+                                ops.len()
+                            );
+                        }
+                    }
+                    if let Ok(path) = std::env::var("RUSTUDIO_TC_BAD_FRAME") {
+                        use std::io::Write;
+                        let mut options = std::fs::OpenOptions::new();
+                        options.write(true).create(true).truncate(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            options.mode(0o600);
+                        }
+                        if let Ok(mut file) = options.open(path) {
+                            let _ = file.write_all(&[6, 1, 4, 0, 0, 0, 1]);
+                            let _ = file.write_all(&rtcio::frame(&schema_frame));
+                            let _ = file.write_all(&rtcio::frame(&frame));
+                        }
+                    }
+                }
+                decoder.errors.truncate(errors);
             }
-        }
-        if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
-            return;
-        }
-        {
-            let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            state.packets += 1;
-            state.instances_count += new_instances;
-            state.last_activity = Some(now);
-            state.schema |= decoder.schema.is_some();
-            state.marker |= frame[0] == packet_id::MARKER;
-            if had_ops
-                || frame[0] == packet_id::MARKER
-                || (decoder.initial_data_complete && !state.initial_data_complete)
+            if frame[0] == packet_id::NEW_SCHEMA {
+                *shared_schema.lock().unwrap_or_else(|e| e.into_inner()) = decoder.schema.clone();
+                if decoder.schema.is_some() {
+                    emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Receiving)).await;
+                }
+            }
+            reserve_seen_ids(&next_id, &ops);
+            let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
+            let substantive = has_substantive_initial_data(&ops);
+            let services = ops.iter().any(|op| matches!(op, RepOp::Services(_)));
             {
-                state.last_batch = Some(now);
+                let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
+                if state.local_player.is_none() {
+                    state.local_player = ops.iter().find_map(|op| match op {
+                        RepOp::NewInstance { id, class, props, .. }
+                            if class == "Player" && props.iter().any(|(name, value)| {
+                                name == "UserId" && matches!(value, PropValue::Int(user) | PropValue::Int64(user) if *user as u64 == state.local_user)
+                            }) => Some(*id),
+                        _ => None,
+                    });
+                }
             }
-            state.instances |= instances;
-            state.services |= services;
-            state.initial_data_complete = decoder.initial_data_complete;
-            state.delivering = false;
-            progress.packets.store(state.packets, Ordering::Relaxed);
-            progress.instances.store(state.instances_count, Ordering::Relaxed);
-            progress.recovered_errors.store(state.recovered_errors, Ordering::Relaxed);
+            let mut pending = Vec::with_capacity(BATCH_SIZE);
+            for op in ops {
+                pending.push(op);
+                if pending.len() == BATCH_SIZE {
+                    if !emit(
+                        &tx,
+                        &cancel,
+                        LiveEvent::Batch(std::mem::replace(
+                            &mut pending,
+                            Vec::with_capacity(BATCH_SIZE),
+                        )),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+            }
+            if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
+                return;
+            }
+            {
+                let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                state.record_frame(
+                    now,
+                    frame[0],
+                    new_instances,
+                    substantive,
+                    services,
+                    decoder.schema.is_some(),
+                    decoder.initial_data_complete,
+                    decoder.seen_marker,
+                );
+                state.delivering = false;
+                progress.packets.store(state.packets, Ordering::Relaxed);
+                progress.instances.store(state.instances_count, Ordering::Relaxed);
+                progress.recovered_errors.store(state.recovered_errors, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1162,7 +1242,7 @@ async fn run(
                 }
                 if !ready {
                     let now = Instant::now();
-                    let (can_finish, stall_err, incomplete_stall, recovered_errors, inst_count) = {
+                    let (can_finish, stall_err, incomplete_stall, recovered_errors, inst_count, pkt_count) = {
                         let st = initial.lock().unwrap_or_else(|e| e.into_inner());
                         (
                             st.can_finish(now),
@@ -1170,6 +1250,7 @@ async fn run(
                             !st.initial_data_complete,
                             st.recovered_errors,
                             st.instances_count,
+                            st.packets,
                         )
                     };
                     if let Some(err) = stall_err {
@@ -1180,7 +1261,8 @@ async fn run(
                     if can_finish {
                         if incomplete_stall {
                             log::warn!(
-                                "Team Create initial download stalled before completion marker (place={place}); entering place with {inst_count} received instances"
+                                "Team Create initial download quiet for {}s with no new instances (place={place}, instances={inst_count}, packets={pkt_count}); entering live session",
+                                RECEIVING_STALL_COMPLETE.as_secs()
                             );
                             emit(
                                 &tx,
@@ -1709,6 +1791,105 @@ mod tests {
         state.last_batch = Some(completed_at);
         assert!(!state.can_finish(completed_at));
         assert!(state.can_finish(completed_at + QUIET_PERIOD));
+    }
+
+    #[test]
+    fn initial_state_completes_after_5000_instances_despite_continuous_pings() {
+        use crate::replicator::ItemKind;
+
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            handshake_at: start,
+            ..InitialState::default()
+        };
+
+        // 5,000 instances arrive in batches over 2 seconds
+        for batch in 0..50 {
+            let t = start + Duration::from_millis(batch * 40);
+            state.record_frame(t, packet_id::DATA, 100, true, false, true, false, false);
+        }
+        let last_inst = start + Duration::from_millis(49 * 40);
+        assert_eq!(state.instances_count, 5_000);
+        assert_eq!(state.last_instance_at, Some(last_inst));
+        assert!(!state.can_finish(last_inst + Duration::from_secs(9)));
+
+        // Continuous pings, stream metadata, presence updates, and empty frames
+        // keep arriving every 100ms for 12+ seconds (simulating 1,000+ packets
+        // with "last data 0.0s ago" and no Tag 13).
+        let ping_ops = [RepOp::Unhandled { kind: ItemKind::Ping }];
+        let presence_ops = [
+            RepOp::Presence { user_id: 99 },
+            RepOp::ChangeProperty {
+                id: 99,
+                name: "CFrame".into(),
+                value: PropValue::Bool(false),
+            },
+        ];
+        assert!(!has_substantive_initial_data(&ping_ops));
+        assert!(!has_substantive_initial_data(&presence_ops));
+
+        for i in 1..=120 {
+            let t = last_inst + Duration::from_millis(i * 100);
+            let ops: &[RepOp] = match i % 3 {
+                0 => &ping_ops,
+                1 => &presence_ops,
+                _ => &[],
+            };
+            state.record_frame(
+                t,
+                packet_id::DATA,
+                0,
+                has_substantive_initial_data(ops),
+                false,
+                true,
+                false,
+                false,
+            );
+            // last_activity keeps advancing, but last_instance_at stays anchored
+            assert_eq!(state.last_activity, Some(t));
+            assert_eq!(state.last_instance_at, Some(last_inst));
+            if t.saturating_duration_since(last_inst) < RECEIVING_STALL_COMPLETE {
+                assert!(!state.can_finish(t), "finished too early at {:?}", t - last_inst);
+            } else {
+                assert!(state.can_finish(t), "must finish at {:?} despite pings", t - last_inst);
+            }
+        }
+        assert_eq!(state.instances_count, 5_000);
+        assert_eq!(state.packets, 170);
+    }
+
+    #[test]
+    fn initial_state_completes_after_tag13_despite_continuous_pings() {
+        use crate::replicator::ItemKind;
+
+        let start = Instant::now();
+        let mut state = InitialState {
+            schema: true,
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        state.record_frame(start, packet_id::DATA, 100, true, false, true, false, false);
+        let tag_at = start + Duration::from_millis(500);
+        state.record_frame(tag_at, packet_id::DATA, 0, false, false, true, true, false);
+        assert!(state.initial_data_complete);
+
+        // Pings arriving every 100ms must not push out QUIET_PERIOD
+        let ping_ops = [RepOp::Unhandled { kind: ItemKind::Ping }];
+        for i in 1..=20 {
+            let t = tag_at + Duration::from_millis(i * 100);
+            state.record_frame(
+                t,
+                packet_id::DATA,
+                0,
+                has_substantive_initial_data(&ping_ops),
+                false,
+                true,
+                true,
+                false,
+            );
+        }
+        assert!(state.can_finish(tag_at + QUIET_PERIOD));
     }
 }
 

@@ -122,6 +122,17 @@ A major **Luau Scripting, Plugin Freedom, Fullscreen Plugin Mode, Touch Reliabil
   - Evaluated skinned glTF/GLB vertices in true glTF world rest space (`world_xform[joint] * inverseBindMatrix`) with exact rigid-body `Bone.CFrame` relative transforms (`parent_rot^T * (pos - parent_pos)`), eliminating 50x scale explosions, rest-pose bone drift, and backface-culled invisible meshes on scaled armatures (such as `granny_7.glb` and Blender/Mixamo/Sketchfab rigs).
   - Lowered the degenerate-triangle area threshold from `1e-14` to `1e-24` so small-scale model geometry is never culled during import.
 
+- **Team Create Download-Stall & Matchmaker Header Hardening (`crates/rustudio-net/src/replicator.rs`, `live.rs`, `matchmaker.rs`, `src/join_ui.rs`)**:
+  - Expanded `0xa9` (`COMPRESSED`) packet unwrapping to handle all `[comp][uncomp]` / `[uncomp][comp]` LE/BE/varint/flag+zstd layouts, length-prefixed multi-message inner streams, and concatenated top-level frames following `0x83`'s `0x00` sentinel.
+  - Tracked `last_instance_at` on substantive initial-data operations so continuous keepalive pings/presence updates (~16 pkt/s) no longer block `Tag(13)` quiet-period completion or the 10-second post-instance completion fallback, ending the infinite `"Downloading the place"` hang.
+  - Added Studio context headers (`Roblox-Place-Id`, `Roblox-Universe-Id`) to `Matchmaker`, accepted populated `joinScript`/`joinScriptUrl` payloads regardless of status, surfaced `statusData`/`authenticationTicket`/non-zero `jobId` details, and upgraded `new_attempt_id()` to OS-CSPRNG RFC 4122 v4 UUIDs.
+- **glTF/GLB Skinned Body Deformation & Permuted Non-Uniform Scale Fix (`src/export_3d.rs`, `app.rs`, `import_studio.rs`, `crates/rustudio-render/src/scene.rs`)**:
+  - Detected and corrected baked permuted non-uniform scales between `inverseBindMatrices` and `POSITION` vertices (e.g. `granny_7.glb`'s `(1, 2, 0)` axis-scale permutation where the skinned torso was squished down below her head/hat) and stripped improper `det < 0` reflections in `mat4_to_rot_pos` so all `Bone` rotations stay proper `SO(3)`.
+  - Hardened `MeshPart`/`Bone` CFrame scale/clamping alignment on 3D import and ensured `Scene::apply` rebuilds `MeshPart`s that newly gain `Bone` dependencies, with GPU/scene tests verifying 68-bone `v4` palettes and isolated per-`MeshPart` bone hierarchies.
+- **Complete Cloud Naming, Validation & Start Page Sync (`crates/rustudio-account/src/cloud.rs`, `src/start_page.rs`, `src/cloud_ui.rs`)**:
+  - Trimmed and validated place/experience names before `PATCH`/`POST`, guarded `POST /v1/places` fallback scope, and added `develop/v2/places/{id}` fallback in `CloudApi::resolve()` when `multiget-place-details` returns a placeholder name.
+  - Synced Start Page `Refresh` / `Msg::Page` experience names back into `PlaceCache` (`recent.json` & `origin.json`) and synced `Game Settings` / `Publish` renames live across window titles, `open_places` tabs, `AssetManager`, and Start Page `My Experiences` / `Recent`.
+
 ## v1.0.9-r4 (2026-12-01)
 
 A comprehensive **Properties Panel & Roblox Studio Parity** update over `v1.0.9r3`, fixing `Model.Scale`, `PivotOffset`, `WorldPivot`, `Origin`, Android property sliders, `Attachment`/`Bone` world properties, and compound property editors — packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842769`) for seamless in-place upgrades.

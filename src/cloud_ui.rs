@@ -551,6 +551,74 @@ fn disconnect_codes_name_the_server_reason() {
     assert_eq!(disconnect_reason("The Team Create connection ended"), "The Team Create connection ended");
 }
 
+#[cfg(test)]
+#[test]
+fn cloud_ui_rename_and_picker_recent_display_names_sync() {
+    let mut ui = CloudUi::new();
+    ui.lists.insert(
+        ExperienceSource::Mine,
+        Paged {
+            list: Some(Ok(vec![Experience {
+                id: 800,
+                name: "Old Title".into(),
+                root_place_id: Some(801),
+                creator_id: 1,
+                creator_type: rustudio_account::CreatorKind::User,
+                creator_name: "goy_dev".into(),
+                updated: String::new(),
+                team_create: None,
+            }])),
+            page: 1,
+            more: false,
+            loading: false,
+            refreshing: false,
+        },
+    );
+    ui.places.insert(
+        800,
+        Ok(vec![
+            CloudPlace { id: 801, universe_id: 800, name: "Baseplate".into(), description: String::new() },
+            CloudPlace { id: 802, universe_id: 800, name: "Arena".into(), description: String::new() },
+        ]),
+    );
+    ui.rename_experience(800, 801, "  EXFIL [Release]  ");
+    let exps = ui.lists[&ExperienceSource::Mine].list.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(exps[0].name, "EXFIL [Release]");
+    let places = ui.places[&800].as_ref().unwrap();
+    assert_eq!(places[0].name, "EXFIL [Release]");
+    assert_eq!(places[1].name, "Arena");
+
+    let stale_root = CloudOrigin {
+        universe_id: 800,
+        place_id: 801,
+        version: 1,
+        name: "goy_dev's Place: 113020".into(),
+        experience: "Baseplate".into(),
+        root_place_id: 0,
+        creator_id: 1,
+        creator_type: rustudio_account::CreatorKind::User,
+        creator_name: "goy_dev".into(),
+        team_create: None,
+        local_copy: false,
+    };
+    assert_eq!(picker_recent_display_names(&ui, &stale_root), ("EXFIL [Release]", "EXFIL [Release]"));
+
+    let subplace = CloudOrigin {
+        universe_id: 800,
+        place_id: 802,
+        version: 1,
+        name: "Arena".into(),
+        experience: "Old Title".into(),
+        root_place_id: 801,
+        creator_id: 1,
+        creator_type: rustudio_account::CreatorKind::User,
+        creator_name: "goy_dev".into(),
+        team_create: None,
+        local_copy: false,
+    };
+    assert_eq!(picker_recent_display_names(&ui, &subplace), ("Arena", "EXFIL [Release]"));
+}
+
 impl CloudUi {
     /// Whether any cloud window or blocking modal dialog is currently open.
     pub fn has_modal_open(&self) -> bool {
@@ -662,6 +730,58 @@ impl CloudUi {
 
     fn signed_out() -> String {
         "signed out: sign in to list experiences (Recent places cached on this computer still open)".into()
+    }
+
+    /// Updates any loaded Experience, CloudPlace, and live Team Create origin
+    /// entries matching `universe_id` in place so picker lists reflect an
+    /// experience rename immediately.
+    pub fn rename_experience(&mut self, universe_id: u64, root_place_id: u64, new_name: &str) {
+        let trimmed = new_name.trim();
+        if universe_id == 0 || trimmed.is_empty() {
+            return;
+        }
+        let mut resolved_root = root_place_id;
+        for paged in self.lists.values_mut() {
+            if let Some(Ok(list)) = &mut paged.list {
+                for exp in list.iter_mut() {
+                    if exp.id == universe_id {
+                        exp.name = trimmed.to_string();
+                        if resolved_root == 0 {
+                            if let Some(rid) = exp.root_place_id {
+                                resolved_root = rid;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if resolved_root > 0 {
+            if let Some(Ok(places)) = self.places.get_mut(&universe_id) {
+                for place in places.iter_mut() {
+                    if place.id == resolved_root {
+                        place.name = trimmed.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(o) = self.live_origin.as_mut().filter(|o| o.universe_id == universe_id) {
+            o.experience = trimmed.to_string();
+            if (o.root_place_id > 0 && o.place_id == o.root_place_id)
+                || (resolved_root > 0 && o.place_id == resolved_root)
+            {
+                o.name = trimmed.to_string();
+            }
+        }
+        if let Some(live) = self.live.as_mut() {
+            if let Some(o) = live.origin.as_mut().filter(|o| o.universe_id == universe_id) {
+                o.experience = trimmed.to_string();
+                if (o.root_place_id > 0 && o.place_id == o.root_place_id)
+                    || (resolved_root > 0 && o.place_id == resolved_root)
+                {
+                    o.name = trimmed.to_string();
+                }
+            }
+        }
     }
 
     /// Drops the lists of the previous account (account switch).
@@ -1207,6 +1327,9 @@ impl Editor {
             match m {
                 Msg::Log(l, t) => self.push_log(l, t),
                 Msg::Page(src, page, r) => {
+                    if let Ok((rows, _)) = &r {
+                        let _ = self.cloud.cache.sync_experience_names(rows);
+                    }
                     if let Some(p) = self.cloud.lists.get_mut(&src) {
                         p.arrived(page, r);
                     }
@@ -1331,14 +1454,25 @@ impl Editor {
                         Ok(()) => {
                             if let Some(name) = new_name {
                                 let mut updated_place_id = 0;
+                                let mut updated_root_place_id = 0;
                                 let mut is_root_place = false;
+                                let mut is_local_copy = false;
                                 if let Some(o) = self.game.doc.cloud.as_mut().filter(|o| o.universe_id == universe_id) {
                                     o.experience = name.clone();
                                     updated_place_id = o.place_id;
+                                    updated_root_place_id = o.root_place_id;
+                                    is_local_copy = o.local_copy;
                                     is_root_place = o.root_place_id > 0 && o.place_id == o.root_place_id;
                                     if is_root_place {
                                         o.name = name.clone();
                                     }
+                                }
+                                if is_root_place {
+                                    self.game.doc.title = if is_local_copy {
+                                        format!("{name} (local copy)")
+                                    } else {
+                                        name.clone()
+                                    };
                                 }
                                 for tab in &mut self.open_places {
                                     if let Some(o) = tab.cloud_origin.as_mut().filter(|o| o.universe_id == universe_id) {
@@ -1346,6 +1480,9 @@ impl Editor {
                                         if o.root_place_id > 0 && o.place_id == o.root_place_id {
                                             o.name = name.clone();
                                             tab.title = name.clone();
+                                            if updated_root_place_id == 0 {
+                                                updated_root_place_id = o.root_place_id;
+                                            }
                                         }
                                     }
                                 }
@@ -1355,6 +1492,7 @@ impl Editor {
                                     is_root_place.then_some(name.as_str()),
                                     Some(name.as_str()),
                                 );
+                                self.cloud.rename_experience(universe_id, updated_root_place_id, &name);
                                 self.start.rename_experience(universe_id, &name);
                             }
                             if let Some(av) = avatar_type {
@@ -2871,6 +3009,15 @@ impl Editor {
                                 job.universe,
                             );
                             self.game.doc.title.clone_from(&origin.name);
+                            if let Some(tab) = self.open_places.iter_mut().find(|p| p.place_id == origin.place_id) {
+                                if !origin.name.is_empty() {
+                                    tab.title.clone_from(&origin.name);
+                                }
+                                if origin.universe_id > 0 {
+                                    tab.universe_id = Some(origin.universe_id);
+                                }
+                                tab.cloud_origin = Some(origin.clone());
+                            }
                             self.game.doc.cloud = Some(origin);
                             self.cloud.status = None;
                             self.game.doc.mark_saved_at(job.revision);
@@ -2894,6 +3041,11 @@ impl Editor {
                         self.cloud.upload_result = Some(Ok(Some(version)));
                     }
                 }
+                // Refresh cached experience/place lists so newly created or updated
+                // experiences appear immediately in Start Page and Open from Roblox.
+                self.cloud.lists.clear();
+                self.cloud.places.remove(&job.universe);
+                self.refresh_start_page_lists();
                 if job.vt == VersionType::Published {
                     self.cloud.published_banner = Some(PublishedBanner {
                         universe_id: job.universe,
@@ -4869,6 +5021,10 @@ impl Editor {
                 let u = o.universe_id;
                 let root_place_id = o.root_place_id;
                 let name = self.cloud.exp_settings.name.trim().to_string();
+                if name.is_empty() {
+                    self.cloud.exp_settings.error = Some("Enter a name for the experience".into());
+                    self.cloud.exp_settings.status_msg = None;
+                } else {
                 let desc = self.cloud.exp_settings.description.clone();
                 let devices: Vec<String> = PLAYABLE_DEVICES
                     .into_iter()
@@ -4909,6 +5065,7 @@ impl Editor {
                         result,
                     });
                 });
+                }
             }
         }
         if save_security_api && self.cloud.exp_settings.loaded_ok {
@@ -5422,6 +5579,38 @@ fn experience_list(ui: &mut egui::Ui, c: &CloudUi, src: ExperienceSource, empty:
     }
 }
 
+fn picker_recent_display_names<'a>(c: &'a CloudUi, o: &'a CloudOrigin) -> (&'a str, &'a str) {
+    use rustudio_account::cloud::is_placeholder_place_name;
+    let mut fresh_exp: Option<(&str, Option<u64>)> = None;
+    if o.universe_id > 0 {
+        for paged in c.lists.values() {
+            if let Some(Ok(list)) = &paged.list {
+                if let Some(exp) = list.iter().find(|e| e.id == o.universe_id) {
+                    let trimmed = exp.name.trim();
+                    if !trimmed.is_empty() {
+                        fresh_exp = Some((trimmed, exp.root_place_id));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let exp_name = fresh_exp.map(|(n, _)| n).unwrap_or(o.experience.as_str());
+    let is_root = (o.root_place_id > 0 && o.place_id == o.root_place_id)
+        || fresh_exp.and_then(|(_, r)| r) == Some(o.place_id);
+    let place_name = if is_root
+        && !is_placeholder_place_name(exp_name)
+        && (is_placeholder_place_name(&o.name) || fresh_exp.is_some())
+    {
+        exp_name
+    } else if o.name.trim().is_empty() && !exp_name.trim().is_empty() {
+        exp_name
+    } else {
+        o.name.as_str()
+    };
+    (place_name, exp_name)
+}
+
 fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
     let recent: Vec<RecentPlace> = c.cache.recent();
     if recent.is_empty() {
@@ -5441,15 +5630,16 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
     }
     for r in &recent {
         let o = &r.origin;
+        let (display_name, display_exp) = picker_recent_display_names(c, o);
         let cached = c.cache.cached_versions(o.place_id);
         ui.horizontal(|ui| {
             icon(ui, c, o.universe_id);
             ui.vertical(|ui| {
-                ui.label(RichText::new(&o.name).strong());
+                ui.label(RichText::new(display_name).strong());
                 ui.label(
                     RichText::new(format!(
                         "{} by {}  ·  place {}  ·  {}",
-                        o.experience,
+                        display_exp,
                         o.creator_label(),
                         o.place_id,
                         match cached.first() {
@@ -5466,7 +5656,7 @@ fn recent_list(ui: &mut egui::Ui, c: &CloudUi, todo: &mut Vec<PickerDo>) {
                     todo.push(PickerDo::Forget(o.place_id));
                 }
                 if ui.small_button("Versions…").clicked() {
-                    todo.push(PickerDo::Versions(o.universe_id, o.place_id, o.name.clone()));
+                    todo.push(PickerDo::Versions(o.universe_id, o.place_id, display_name.to_string()));
                 }
                 if ui
                     .small_button("Open")

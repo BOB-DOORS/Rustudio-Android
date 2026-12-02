@@ -836,6 +836,86 @@ mod gpu_tests {
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
+    /// GPU skinning (`skin_mesh` + compute pass) accepts a >64-bone `v4` palette
+    /// (split across multiple 26-bone subsets) without truncating bones >= 26 or >= 64.
+    #[test]
+    fn skin_mesh_supports_over_64_bones_palette() {
+        use rustudio_core::mesh::{encode_mesh_v4_skinned, SkinBoneInput, SkinWeightInput};
+
+        const NUM_BONES: usize = 68;
+        let bones: Vec<SkinBoneInput> = (0..NUM_BONES)
+            .map(|i| SkinBoneInput {
+                name: format!("Bone_{i:02}"),
+                parent: i.checked_sub(1),
+                rot: glam::Mat3::IDENTITY,
+                pos: Vec3::new(0.0, i as f32 * 0.1, 0.0),
+            })
+            .collect();
+        let mut positions = Vec::with_capacity(NUM_BONES * 3);
+        let mut normals = Vec::with_capacity(NUM_BONES * 3);
+        let mut uvs = Vec::with_capacity(NUM_BONES * 3);
+        let mut weights = Vec::with_capacity(NUM_BONES * 3);
+        for b in 0..NUM_BONES {
+            let y = b as f32 * 0.1;
+            positions.push(Vec3::new(0.0, y, 0.0));
+            positions.push(Vec3::new(1.0, y, 0.0));
+            positions.push(Vec3::new(0.0, y + 0.05, 1.0));
+            normals.extend_from_slice(&[Vec3::Z; 3]);
+            uvs.extend_from_slice(&[glam::Vec2::ZERO; 3]);
+            let w = SkinWeightInput {
+                bones: [b as u16, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            weights.extend_from_slice(&[w; 3]);
+        }
+        let mesh_bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let key = "rbxtemp://test/render_v4_skinned_68_bones.mesh";
+        let base = crate::skin::base(key, &mesh_bytes).expect("parse 68-bone v4 skinned mesh");
+
+        let mut palette = vec![
+            rustudio_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+            NUM_BONES
+        ];
+        palette[67].pos = Vec3::new(0.0, 2.0, 0.0);
+
+        // Verify CPU reference deform first (always runs even without a GPU adapter).
+        let (deformed, _) = crate::skin::deform(&base, &palette, Vec3::ONE, Vec3::ZERO);
+        let expected_67 = base.positions[67 * 3] + Vec3::new(0.0, 2.0 / base.extent.y, 0.0);
+        assert!(deformed[67 * 3].abs_diff_eq(expected_67, 1e-4));
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter: skin_mesh_supports_over_64_bones_palette GPU check skipped");
+            return;
+        };
+        let desc = wgpu::DeviceDescriptor {
+            required_limits: crate::gpu_caps::required_limits(&adapter.limits()),
+            ..Default::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let req = crate::skin_gpu::Request {
+            key,
+            base: &base,
+            palette: &palette,
+            scale: Vec3::ONE,
+            origin: Vec3::ZERO,
+        };
+        let slot = r.skin_mesh(&device, &queue, None, &req);
+        let m = &r.meshes[slot as usize + BUILTIN_MESHES];
+        assert!(m.storage);
+        assert_eq!(m.count as usize, base.positions.len());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("skin_mesh_68_test"),
+        });
+        r.skin.encode(&mut encoder);
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        assert!(pollster::block_on(scope.pop()).is_none());
+    }
+
     use super::gpu_check::build_and_draw;
 
 }

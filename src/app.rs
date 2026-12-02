@@ -1792,7 +1792,16 @@ impl Editor {
                         let _ = write!(&mut hex, "{b:02x}");
                     }
                     let id = format!("rbxtemp://rustudio/import/{prefix}/{seq}/{hex}");
-                    rustudio_core::assets::register_generated(&id, data.to_vec());
+                    let is_png = data.starts_with(b"\x89PNG\r\n\x1a\n");
+                    let is_jpeg = data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+                    let bytes_out = if is_png || is_jpeg {
+                        data.to_vec()
+                    } else {
+                        crate::import_studio::normalize_image_bytes(std::path::Path::new("tex"), data.to_vec())
+                            .map(|(_, norm)| norm)
+                            .unwrap_or_else(|_| data.to_vec())
+                    };
+                    rustudio_core::assets::register_generated(&id, bytes_out);
                     id
                 })
                 .clone()
@@ -1827,11 +1836,10 @@ impl Editor {
                         if part.mesh.positions.len() < 3 {
                             continue;
                         }
-                        let raw_size = (part.mesh.max - part.mesh.min).max(Vec3::splat(0.001));
-                        let size = (raw_size * import_scale).max(Vec3::splat(0.001));
+                        let size = ((part.mesh.max - part.mesh.min) * import_scale).max(Vec3::splat(0.001));
                         let centre = (part.mesh.max + part.mesh.min) * 0.5;
                         let pos = centre * import_scale + offset;
-                        let centered: Vec<Vec3> = part.mesh.positions.iter().map(|pt| *pt - centre).collect();
+                        let centered: Vec<Vec3> = part.mesh.positions.iter().map(|pt| (*pt - centre) * import_scale).collect();
                         let mesh_id = format!("rbxtemp://rustudio/import/obj/{seq}/{i}");
                         let colors_u8: Vec<[u8; 4]> = part
                             .mesh
@@ -1854,7 +1862,12 @@ impl Editor {
                         );
                         rustudio_core::assets::register_generated(&mesh_id, v2);
                         let part_name = if parts.len() == 1 { stem.clone() } else { part.name.clone() };
-                        let color = part.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                        let default_color = if part.diffuse_texture.is_some() {
+                            [1.0, 1.0, 1.0]
+                        } else {
+                            [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]
+                        };
+                        let color = part.color.unwrap_or(default_color);
                         let color_u8 = Color3uint8::new(
                             (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                             (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -1865,8 +1878,8 @@ impl Editor {
                             .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
                             .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
                             .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                            .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
-                            .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                            .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
+                            .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
                             .with_property(
                                 "CFrame",
                                 CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
@@ -1896,6 +1909,9 @@ impl Editor {
                                 sa = sa
                                     .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
                                     .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                            }
+                            if let Some(c) = part.color {
+                                sa = sa.with_property("Color", Color3::new(c[0], c[1], c[2]));
                             }
                             if let Some(norm) = &part.normal_texture {
                                 let nid = register_tex_dedup("obj_n", norm);
@@ -1965,6 +1981,7 @@ impl Editor {
                         )
                         .with_property("Anchored", import_anchored);
                     let r = self.game.doc.insert(target_parent, builder);
+                    let bone_scale = size / raw_size;
                     if let Some(skin) = &m.skin {
                         if !skin.bones.is_empty() {
                             let mut bone_refs: Vec<Option<Ref>> = vec![None; skin.bones.len()];
@@ -1990,9 +2007,9 @@ impl Editor {
                                     let (local_rot, local_pos) = if let Some(pi) = b.parent.filter(|&pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
                                         let pb = &skin.bones[pi];
                                         let inv_rot = pb.rot.transpose();
-                                        (inv_rot * b.rot, inv_rot * (b.pos - pb.pos) * import_scale)
+                                        (inv_rot * b.rot, inv_rot * ((b.pos - pb.pos) * bone_scale))
                                     } else {
-                                        (b.rot, (b.pos - centre) * import_scale)
+                                        (b.rot, (b.pos - centre) * bone_scale)
                                     };
                                     let cf = CFrame::new(
                                         Vector3::new(local_pos.x, local_pos.y, local_pos.z),
@@ -2013,7 +2030,7 @@ impl Editor {
                                 if !progressed {
                                     for idx in next_rem {
                                         let b = &skin.bones[idx];
-                                        let local_pos = (b.pos - centre) * import_scale;
+                                        let local_pos = (b.pos - centre) * bone_scale;
                                         let cf = CFrame::new(
                                             Vector3::new(local_pos.x, local_pos.y, local_pos.z),
                                             Matrix3::new(
@@ -2059,36 +2076,32 @@ impl Editor {
                     let mut max_all = Vec3::splat(f32::MIN);
                     let mut any_skinned = false;
                     let mut mesh_count = 0usize;
-                    for (i, node) in nodes.iter().enumerate() {
+                    for node in &nodes {
                         if let Some(g) = &node.mesh {
                             if g.positions.len() < 3 {
                                 continue;
                             }
-                            mesh_count += 1;
+                            let mut has_finite = false;
                             for pt in &g.positions {
                                 if pt.is_finite() {
                                     min_all = min_all.min(*pt);
                                     max_all = max_all.max(*pt);
+                                    has_finite = true;
                                 }
                             }
-                            let mesh_bytes = if let Some(skin) = &node.skin {
-                                any_skinned = true;
-                                rustudio_core::fbx::mesh_v4_skinned(g, skin)
-                            } else {
-                                rustudio_core::fbx::mesh_v2(g)
-                            };
-                            rustudio_core::assets::register_generated(
-                                &format!("rbxtemp://rustudio/import/fbx/{seq}/{i}"),
-                                mesh_bytes,
-                            );
+                            if has_finite {
+                                mesh_count += 1;
+                                if node.skin.is_some() {
+                                    any_skinned = true;
+                                }
+                            }
                         }
                     }
-                    if mesh_count == 0 || !min_all.is_finite() || !max_all.is_finite() {
+                    if mesh_count == 0 || !min_all.is_finite() || !max_all.is_finite() || min_all.x > max_all.x {
                         self.error(format!("FBX file {} contains no visible geometry", path.display()));
                         return;
                     }
                     let offset = placement_offset(min_all, max_all);
-                    rustudio_core::assets::bump_mesh_generation();
                     let root_model = self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(stem.clone()));
                     let mut has_mesh_in_subtree = vec![false; nodes.len()];
                     let mut has_bone_in_subtree = vec![false; nodes.len()];
@@ -2130,28 +2143,71 @@ impl Editor {
                                         hi = hi.max(*pt);
                                     }
                                 }
-                                if !lo.is_finite() || !hi.is_finite() {
+                                if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x {
                                     made.push(None);
                                     continue;
                                 }
-                                let raw_size = (hi - lo).max(Vec3::splat(0.001));
-                                let size = (raw_size * import_scale).max(Vec3::splat(0.001));
+                                let size = ((hi - lo) * import_scale).max(Vec3::splat(0.001));
                                 let centre = (hi + lo) * 0.5;
                                 let pos = centre * import_scale + offset;
-                                let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                                let centered_geom = rustudio_core::fbx::Geometry {
+                                    positions: g
+                                        .positions
+                                        .iter()
+                                        .map(|pt| if pt.is_finite() { (*pt - centre) * import_scale } else { Vec3::ZERO })
+                                        .collect(),
+                                    normals: g
+                                        .normals
+                                        .iter()
+                                        .map(|nn| {
+                                            if nn.is_finite() && nn.length_squared() > 1e-12 {
+                                                nn.normalize()
+                                            } else {
+                                                Vec3::Y
+                                            }
+                                        })
+                                        .collect(),
+                                    uvs: g.uvs.clone(),
+                                };
+                                let mesh_id = format!("rbxtemp://rustudio/import/fbx/{seq}/{i}");
+                                let mesh_bytes = if let Some(skin) = &n.skin {
+                                    let scaled_skin = rustudio_core::fbx::FbxSkin {
+                                        bones: skin
+                                            .bones
+                                            .iter()
+                                            .map(|bone| rustudio_core::fbx::FbxBone {
+                                                name: bone.name.clone(),
+                                                parent: bone.parent,
+                                                rot: bone.rot,
+                                                pos: (bone.pos - centre) * import_scale,
+                                            })
+                                            .collect(),
+                                        corner_bones: skin.corner_bones.clone(),
+                                        corner_weights: skin.corner_weights.clone(),
+                                    };
+                                    rustudio_core::fbx::mesh_v4_skinned(&centered_geom, &scaled_skin)
+                                } else {
+                                    rustudio_core::fbx::mesh_v2(&centered_geom)
+                                };
+                                rustudio_core::assets::register_generated(&mesh_id, mesh_bytes);
+                                let default_color = if n.texture.is_some() {
+                                    [1.0, 1.0, 1.0]
+                                } else {
+                                    [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]
+                                };
+                                let color = n.color.unwrap_or(default_color);
                                 let color_u8 = Color3uint8::new(
                                     (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                                     (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                                     (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
                                 );
-                                let mesh_id = format!("rbxtemp://rustudio/import/fbx/{seq}/{i}");
                                 let mut b = InstanceBuilder::new("MeshPart")
                                     .with_name(n.name.clone())
                                     .with_property("MeshId", Variant::ContentId(mesh_id.clone().into()))
                                     .with_property("MeshContent", Variant::Content(Content::from_uri(mesh_id)))
                                     .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                                    .with_property("InitialSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
-                                    .with_property("MeshSize", Vector3::new(raw_size.x, raw_size.y, raw_size.z))
+                                    .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
+                                    .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
                                     .with_property(
                                         "CFrame",
                                         CFrame::new(Vector3::new(pos.x, pos.y, pos.z), Matrix3::identity()),
@@ -2178,6 +2234,9 @@ impl Editor {
                                         sa = sa
                                             .with_property("ColorMap", Variant::ContentId(cid.clone().into()))
                                             .with_property("ColorMapContent", Variant::Content(Content::from_uri(cid.clone())));
+                                    }
+                                    if let Some(c) = n.color {
+                                        sa = sa.with_property("Color", Color3::new(c[0], c[1], c[2]));
                                     }
                                     if let Some((_, norm)) = &n.normal_texture {
                                         let nid = register_tex_dedup("fbx_n", norm);
@@ -2279,6 +2338,7 @@ impl Editor {
                         };
                         made.push(r);
                     }
+                    rustudio_core::assets::bump_mesh_generation();
                     let mut imported_anims = 0usize;
                     if any_skinned {
                         let ac = self.game.doc.insert(
@@ -2447,8 +2507,10 @@ impl Editor {
                                         .parent
                                         .and_then(|pi| bone_refs.get(pi).and_then(|o| *o))
                                         .unwrap_or(part_ref);
-                                    let (lrot, lpos) = if bone.parent.is_some_and(|pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
-                                        (bone.local_rot, bone.local_pos * import_scale)
+                                    let (lrot, lpos) = if let Some(pi) = bone.parent.filter(|&pi| pi < skin.bones.len() && pi != idx && bone_refs[pi].is_some()) {
+                                        let pb = &skin.bones[pi];
+                                        let inv = pb.rot.transpose();
+                                        (inv * bone.rot, inv * (bone.pos - pb.pos) * import_scale)
                                     } else {
                                         (bone.rot, (bone.pos - centre) * import_scale)
                                     };

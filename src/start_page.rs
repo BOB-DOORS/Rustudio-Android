@@ -146,6 +146,26 @@ impl StartPage {
         }
     }
 
+    /// Finds a freshly loaded experience name for `universe_id`.
+    fn fresh_experience_name(&self, universe_id: u64) -> Option<&str> {
+        if universe_id == 0 {
+            return None;
+        }
+        for paged in self.lists.values() {
+            if let Some(Ok(list)) = &paged.list {
+                for exp in list {
+                    if exp.id == universe_id {
+                        let name = exp.name.trim();
+                        if !name.is_empty() {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Finds a freshly loaded experience name for `(universe_id, place_id)`
     /// when `place_id` is that experience's root place.
     fn fresh_root_experience_name(&self, universe_id: u64, place_id: u64) -> Option<&str> {
@@ -182,6 +202,9 @@ impl StartPage {
             && is_stale_default_place_name(&o.name, o.place_id)
             && !is_stale_default_place_name(&o.experience, o.place_id)
         {
+            return o.experience.as_str();
+        }
+        if o.name.trim().is_empty() && !o.experience.trim().is_empty() {
             return o.experience.as_str();
         }
         o.name.as_str()
@@ -289,12 +312,16 @@ impl StartPage {
         });
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self, ctx: &egui::Context) -> Vec<Experience> {
+        let mut arrived_experiences = Vec::new();
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Page(gen, src, page, r) => {
                     if gen != self.gen {
                         continue;
+                    }
+                    if let Ok((rows, _)) = &r {
+                        arrived_experiences.extend(rows.iter().cloned());
                     }
                     if let Some(p) = self.lists.get_mut(&src) {
                         p.arrived(page, r);
@@ -322,6 +349,7 @@ impl StartPage {
                 Msg::Done => self.jobs = self.jobs.saturating_sub(1),
             }
         }
+        arrived_experiences
     }
 
     /// The account's groups: each one's first page is already on its way
@@ -387,6 +415,14 @@ impl Editor {
         self.start.visible = true;
         self.start.doc_id = self.game.doc.id;
         self.start.url_error = None;
+    }
+
+    /// Refreshes Start Page experience lists in the background if they have
+    /// already been loaded for the signed-in account.
+    pub fn refresh_start_page_lists(&mut self) {
+        if self.start.loaded_signed_in && self.game.account.signed_in() {
+            self.start_load_all();
+        }
     }
 
     fn start_client(&self) -> (Option<rustudio_core::assets::SharedClient>, rustudio_account::Endpoints) {
@@ -663,7 +699,10 @@ impl Editor {
         }
         let ctx = ui.ctx().clone();
         self.game.account.restore();
-        self.start.poll(&ctx);
+        let arrived = self.start.poll(&ctx);
+        if !arrived.is_empty() {
+            let _ = self.cloud.cache.sync_experience_names(&arrived);
+        }
         if let Some(Ok(groups)) = &self.start.groups {
             // Only groups that list something (the others stay hidden).
             let shown = groups.iter().map(|g| g.id).filter(|id| {
@@ -1214,7 +1253,7 @@ impl Editor {
                     let display_name = self.start.recent_display_name(o);
                     let exp_title = self
                         .start
-                        .fresh_root_experience_name(o.universe_id, o.place_id)
+                        .fresh_experience_name(o.universe_id)
                         .unwrap_or(o.experience.as_str());
                     let sub = format!("Opened {}", ago(now, recent[i].opened_at));
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
@@ -2343,6 +2382,108 @@ mod tests {
 
         sp.rename_experience(500, "Dungeon Crawler 2");
         assert_eq!(sp.recent_display_name(&stale_root), "Dungeon Crawler 2");
+        assert_eq!(sp.fresh_experience_name(500), Some("Dungeon Crawler 2"));
+
+        // Subplace keeps its own name while tooltip/experience resolves fresh experience name.
+        let subplace = rustudio_account::CloudOrigin {
+            universe_id: 500,
+            place_id: 502,
+            version: 1,
+            name: "Boss Room".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 501,
+            creator_id: 1,
+            creator_type: rustudio_account::CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        assert_eq!(sp.recent_display_name(&subplace), "Boss Room");
+        assert_eq!(sp.fresh_experience_name(500), Some("Dungeon Crawler 2"));
+    }
+
+    #[test]
+    fn poll_returns_fresh_pages_for_recent_cache_sync_and_drops_stale_gen() {
+        let mut sp = StartPage { gen: 3, ..Default::default() };
+        sp.lists.insert(ExperienceSource::Mine, Paged::fresh());
+        sp.lists.get_mut(&ExperienceSource::Mine).unwrap().next_page();
+        let ctx = egui::Context::default();
+
+        // Stale generation message must be ignored.
+        sp.tx
+            .send(Msg::Page(
+                2,
+                ExperienceSource::Mine,
+                0,
+                Ok((
+                    vec![Experience {
+                        id: 600,
+                        name: "Old Name".into(),
+                        root_place_id: Some(601),
+                        creator_id: 1,
+                        creator_type: CreatorKind::User,
+                        creator_name: "goy_dev".into(),
+                        updated: String::new(),
+                        team_create: None,
+                    }],
+                    false,
+                )),
+            ))
+            .unwrap();
+        // Current generation message is returned for persisting into PlaceCache.
+        sp.tx
+            .send(Msg::Page(
+                3,
+                ExperienceSource::Mine,
+                0,
+                Ok((
+                    vec![Experience {
+                        id: 600,
+                        name: "Fresh Name".into(),
+                        root_place_id: Some(601),
+                        creator_id: 1,
+                        creator_type: CreatorKind::User,
+                        creator_name: "goy_dev".into(),
+                        updated: String::new(),
+                        team_create: None,
+                    }],
+                    false,
+                )),
+            ))
+            .unwrap();
+
+        let arrived = sp.poll(&ctx);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].name, "Fresh Name");
+
+        let root = std::env::temp_dir().join(format!(
+            "rustudio-start-page-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = rustudio_account::PlaceCache { root: root.clone() };
+        cache
+            .remember(&rustudio_account::CloudOrigin {
+                universe_id: 600,
+                place_id: 601,
+                version: 1,
+                name: "goy_dev's Place: 113020".into(),
+                experience: "Baseplate".into(),
+                root_place_id: 601,
+                creator_id: 1,
+                creator_type: CreatorKind::User,
+                creator_name: "goy_dev".into(),
+                team_create: None,
+                local_copy: false,
+            })
+            .unwrap();
+        assert!(cache.sync_experience_names(&arrived).unwrap());
+        let recent = cache.recent();
+        assert_eq!(recent[0].origin.name, "Fresh Name");
+        assert_eq!(recent[0].origin.experience, "Fresh Name");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Checks `doc` against values read from Studio's DataModel after it

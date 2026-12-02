@@ -1063,6 +1063,32 @@ pub fn lz4_block(src: &[u8]) -> Option<Vec<u8>> {
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const MAX_COMPRESSED_DEPTH: usize = 2;
+const COMPRESSED_LOG_BURST: usize = 5;
+const COMPRESSED_LOG_INTERVAL: usize = 50;
+
+static COMPRESSED_OK_LOGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static COMPRESSED_ERR_LOGS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn should_log_compressed(counter: &std::sync::atomic::AtomicUsize) -> Option<usize> {
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= COMPRESSED_LOG_BURST || n % COMPRESSED_LOG_INTERVAL == 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Formats up to the first 16 bytes of a packet payload as lowercase hex for
+/// rate-limited diagnostics (never includes session secrets).
+pub(crate) fn hex_prefix_16(data: &[u8]) -> String {
+    data.iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn is_known_packet_id(id: u8) -> bool {
     matches!(
@@ -1094,6 +1120,147 @@ fn read_leb128_usize(data: &[u8]) -> Option<(usize, usize)> {
         shift += 7;
     }
     None
+}
+
+/// Attempts to split `data` into a contiguous sequence of length-prefixed
+/// frames where every frame is non-empty, starts with a known top-level packet
+/// id, and the sequence consumes `data` to the exact last byte.
+fn split_length_prefixed_frames(data: &[u8]) -> Option<Vec<&[u8]>> {
+    if data.len() < 2 {
+        return None;
+    }
+    // 1) rtcio-style: <u32 BE (0x80000000 | len)> <bytes>
+    if data.len() >= 5 && (data[0] & 0x80) != 0 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let word = u32::from_be_bytes(data[o..o + 4].try_into().unwrap());
+            let len = (word & 0x7fff_ffff) as usize;
+            if (word >> 31) == 0 || len == 0 || o + 4 + len > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..o + 4 + len];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o += 4 + len;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 2) u32 LE length-prefixed: <u32 LE len> <bytes>
+    if data.len() >= 5 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let len = u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+            if len == 0 || o + 4 + len > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..o + 4 + len];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o += 4 + len;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 3) u32 BE length-prefixed: <u32 BE len> <bytes>
+    if data.len() >= 5 {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            if o + 4 > data.len() {
+                ok = false;
+                break;
+            }
+            let len = u32::from_be_bytes(data[o..o + 4].try_into().unwrap()) as usize;
+            if len == 0 || o + 4 + len > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + 4..o + 4 + len];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o += 4 + len;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 4) LEB128 varint length-prefixed: <varint len> <bytes>
+    {
+        let mut out = Vec::new();
+        let mut o = 0;
+        let mut ok = true;
+        while o < data.len() {
+            let Some((len, vlen)) = read_leb128_usize(&data[o..]) else {
+                ok = false;
+                break;
+            };
+            if len == 0 || o + vlen + len > data.len() {
+                ok = false;
+                break;
+            }
+            let msg = &data[o + vlen..o + vlen + len];
+            if !is_known_packet_id(msg[0]) {
+                ok = false;
+                break;
+            }
+            out.push(msg);
+            o += vlen + len;
+        }
+        if ok && o == data.len() && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn is_valid_unwrapped_payload(out: &[u8]) -> bool {
+    !out.is_empty()
+        && (is_known_packet_id(out[0]) || split_length_prefixed_frames(out).is_some())
+}
+
+/// Splits an already-decompressed `0xa9` payload into one or more inner
+/// `[packet_id, body...]` frames.
+///
+/// Handles both a single `[packet_id, body...]` frame and length-prefixed
+/// multi-message streams (`0x80000000|len` BE, `u32` LE/BE, or LEB128 varint).
+pub fn split_unwrapped_frames(data: &[u8]) -> Vec<&[u8]> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    if is_known_packet_id(data[0]) {
+        return vec![data];
+    }
+    if let Some(frames) = split_length_prefixed_frames(data) {
+        return frames;
+    }
+    vec![data]
 }
 
 fn decompress_sized(payload: &[u8], expected_len: usize) -> Option<Vec<u8>> {
@@ -1128,117 +1295,121 @@ fn decompress_unsized(payload: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+fn try_unwrap_header_variants(
+    slice: &[u8],
+    consider: &mut impl FnMut(Option<Vec<u8>>, bool) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    // 8-byte header pairs: (comp_len, uncomp_len) and (uncomp_len, comp_len) in LE & BE
+    if slice.len() > 8 {
+        let payload = &slice[8..];
+        let payload_len = payload.len();
+        let a_le = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+        let b_le = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
+        if a_le == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, b_le), false) {
+                return Some(out);
+            }
+        }
+        if b_le == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, a_le), false) {
+                return Some(out);
+            }
+        }
+        let a_be = u32::from_be_bytes(slice[0..4].try_into().unwrap()) as usize;
+        let b_be = u32::from_be_bytes(slice[4..8].try_into().unwrap()) as usize;
+        if a_be == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, b_be), false) {
+                return Some(out);
+            }
+        }
+        if b_be == payload_len {
+            if let Some(out) = consider(decompress_sized(payload, a_be), false) {
+                return Some(out);
+            }
+        }
+    }
+
+    // 4-byte header: (u32 LE uncomp_len) or (u32 BE uncomp_len)
+    if slice.len() > 4 {
+        let payload = &slice[4..];
+        let uncomp_le = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+        if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
+            return Some(out);
+        }
+        let uncomp_be = u32::from_be_bytes(slice[0..4].try_into().unwrap()) as usize;
+        if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
+            return Some(out);
+        }
+    }
+
+    // LEB128 varint header(s): (comp_len, uncomp_len) or (uncomp_len)
+    if let Some((first, v1)) = read_leb128_usize(slice) {
+        if v1 < slice.len() {
+            if let Some((second, v2)) = read_leb128_usize(&slice[v1..]) {
+                let hdr = v1 + v2;
+                if hdr < slice.len() && first == slice.len() - hdr {
+                    if let Some(out) = consider(decompress_sized(&slice[hdr..], second), false) {
+                        return Some(out);
+                    }
+                }
+            }
+            if let Some(out) = consider(decompress_sized(&slice[v1..], first), false) {
+                return Some(out);
+            }
+        }
+    }
+
+    None
+}
+
 /// Unwrap the body of a `packet_id::COMPRESSED` (`0xa9`) packet into the
-/// decompressed inner `[packet_id, body...]` frame.
+/// decompressed inner payload (either a single `[packet_id, body...]` frame or
+/// a length-prefixed multi-frame stream).
 ///
 /// Validates decompressed sizes strictly against `MAX_NET_ASSET_BYTES` and
 /// supports standard length-prefixed LZ4 block (and zstd when magic
-/// `28 B5 2F FD` is present) headers, preferring candidates whose first byte
-/// is a known top-level Roblox packet id.
+/// `28 B5 2F FD` is present) headers, preferring candidates that start with a
+/// known top-level Roblox packet id or a valid length-prefixed message stream.
 pub fn unwrap_compressed_packet(body: &[u8]) -> Option<Vec<u8>> {
     if body.is_empty() {
         return None;
     }
 
     let mut fallback: Option<Vec<u8>> = None;
-    let mut consider = |candidate: Option<Vec<u8>>, require_known_id: bool| -> Option<Vec<u8>> {
+    let mut consider = |candidate: Option<Vec<u8>>, require_valid_payload: bool| -> Option<Vec<u8>> {
         let out = candidate?;
         if out.is_empty() || out.len() > MAX_NET_ASSET_BYTES {
             return None;
         }
-        if is_known_packet_id(out[0]) {
+        if is_valid_unwrapped_payload(&out) {
             return Some(out);
         }
-        if !require_known_id && fallback.is_none() {
+        if !require_valid_payload && fallback.is_none() {
             fallback = Some(out);
         }
         None
     };
 
-    // (a) (u32 LE comp_len, u32 LE uncomp_len) or (u32 BE comp_len, u32 BE uncomp_len)
-    if body.len() > 8 {
-        let payload = &body[8..];
-        let payload_len = payload.len();
-        let comp_le = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-        let uncomp_le = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
-        if comp_le == payload_len {
-            if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
-                return Some(out);
-            }
-        }
-        let comp_be = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
-        let uncomp_be = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
-        if comp_be == payload_len {
-            if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
-                return Some(out);
-            }
-        }
+    // (a), (b), (c): direct header variants on `body`
+    if let Some(out) = try_unwrap_header_variants(body, &mut consider) {
+        return Some(out);
     }
 
-    // (b) (u32 LE uncomp_len) or (u32 BE uncomp_len) + compressed payload
-    if body.len() > 4 {
-        let payload = &body[4..];
-        let uncomp_le = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-        if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
-            return Some(out);
-        }
-        let uncomp_be = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
-        if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
-            return Some(out);
-        }
-    }
-
-    // (c) (LEB128 varint uncomp_len) + compressed payload
-    if let Some((uncomp_len, varint_len)) = read_leb128_usize(body) {
-        if varint_len < body.len() {
-            if let Some(out) = consider(decompress_sized(&body[varint_len..], uncomp_len), false) {
-                return Some(out);
-            }
-        }
-    }
-
-    // (d) (u8 flags/kind) + (u32 pair / u32 LE/BE / LEB128 varint uncomp_len) + compressed payload
+    // (d): (u8 flags/algo) + header variants OR raw zstd frame
     if body.len() > 1 {
         let rest = &body[1..];
-        if rest.len() > 8 {
-            let payload = &rest[8..];
-            let payload_len = payload.len();
-            let comp_le = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
-            let uncomp_le = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
-            if comp_le == payload_len {
-                if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
-                    return Some(out);
-                }
-            }
-            let comp_be = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
-            let uncomp_be = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
-            if comp_be == payload_len {
-                if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
-                    return Some(out);
-                }
-            }
+        if let Some(out) = try_unwrap_header_variants(rest, &mut consider) {
+            return Some(out);
         }
-        if rest.len() > 4 {
-            let payload = &rest[4..];
-            let uncomp_le = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
-            if let Some(out) = consider(decompress_sized(payload, uncomp_le), false) {
+        if rest.starts_with(&ZSTD_MAGIC) {
+            if let Some(out) = consider(decompress_unsized(rest), false) {
                 return Some(out);
-            }
-            let uncomp_be = u32::from_be_bytes(rest[0..4].try_into().unwrap()) as usize;
-            if let Some(out) = consider(decompress_sized(payload, uncomp_be), false) {
-                return Some(out);
-            }
-        }
-        if let Some((uncomp_len, varint_len)) = read_leb128_usize(rest) {
-            if varint_len < rest.len() {
-                if let Some(out) = consider(decompress_sized(&rest[varint_len..], uncomp_len), false) {
-                    return Some(out);
-                }
             }
         }
     }
 
-    // (e) Raw LZ4 block (or raw zstd) fallback, strictly requiring a known packet id
+    // (e): Raw zstd frame (`28 B5 2F FD`) or raw LZ4 block fallback, strictly
+    // requiring a known packet id or valid length-prefixed message stream.
     if let Some(out) = consider(decompress_unsized(body), true) {
         return Some(out);
     }
@@ -1247,19 +1418,110 @@ pub fn unwrap_compressed_packet(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn unwrap_compressed_body(body: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let mut current = unwrap_compressed_packet(body)
-        .ok_or("failed to decompress 0xa9 packet")?;
+    let mut current = match unwrap_compressed_packet(body) {
+        Some(out) => out,
+        None => {
+            if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                log::warn!(
+                    "Failed to unwrap 0xa9 packet (count={count}, bytes={}, prefix=[{}])",
+                    body.len(),
+                    hex_prefix_16(body)
+                );
+            }
+            return Err("failed to decompress 0xa9 packet");
+        }
+    };
     for _ in 1..MAX_COMPRESSED_DEPTH {
         if current[0] != packet_id::COMPRESSED {
             break;
         }
-        current = unwrap_compressed_packet(&current[1..])
-            .ok_or("failed to decompress nested 0xa9 packet")?;
+        current = match unwrap_compressed_packet(&current[1..]) {
+            Some(out) => out,
+            None => {
+                if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                    log::warn!(
+                        "Failed to unwrap nested 0xa9 packet (count={count}, bytes={}, prefix=[{}])",
+                        current.len().saturating_sub(1),
+                        hex_prefix_16(&current[1..])
+                    );
+                }
+                return Err("failed to decompress nested 0xa9 packet");
+            }
+        };
     }
     if current[0] == packet_id::COMPRESSED {
         return Err("0xa9 packet nesting depth exceeded");
     }
+    if let Some(count) = should_log_compressed(&COMPRESSED_OK_LOGS) {
+        let sub_count = split_unwrapped_frames(&current).len();
+        log::info!(
+            "Unwrapped 0xa9 packet (count={count}, raw_bytes={}, prefix=[{}], unwrapped_bytes={}, first_byte={:#04x}, sub_frames={sub_count})",
+            body.len(),
+            hex_prefix_16(body),
+            current.len(),
+            current[0]
+        );
+    }
     Ok(current)
+}
+
+/// Unwrap the body of a `packet_id::COMPRESSED` (`0xa9`) frame into one or
+/// more decoded inner `[packet_id, body...]` frames, recursively unwrapping
+/// nested `0xa9` sub-frames up to `MAX_COMPRESSED_DEPTH`.
+pub fn unwrap_compressed_frames(body: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+    fn collect(body: &[u8], depth: usize, out: &mut Vec<Vec<u8>>) -> Result<(), &'static str> {
+        if depth >= MAX_COMPRESSED_DEPTH {
+            return Err("0xa9 packet nesting depth exceeded");
+        }
+        let inner = match unwrap_compressed_packet(body) {
+            Some(v) => v,
+            None => {
+                if let Some(count) = should_log_compressed(&COMPRESSED_ERR_LOGS) {
+                    log::warn!(
+                        "Failed to unwrap 0xa9 packet (count={count}, depth={depth}, bytes={}, prefix=[{}])",
+                        body.len(),
+                        hex_prefix_16(body)
+                    );
+                }
+                return Err(if depth == 0 {
+                    "failed to decompress 0xa9 packet"
+                } else {
+                    "failed to decompress nested 0xa9 packet"
+                });
+            }
+        };
+        let parts = split_unwrapped_frames(&inner);
+        if depth == 0 {
+            if let Some(count) = should_log_compressed(&COMPRESSED_OK_LOGS) {
+                let first = parts.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                log::info!(
+                    "Unwrapped 0xa9 packet (count={count}, raw_bytes={}, prefix=[{}], unwrapped_bytes={}, first_id={:#04x}, sub_frames={})",
+                    body.len(),
+                    hex_prefix_16(body),
+                    inner.len(),
+                    first,
+                    parts.len()
+                );
+            }
+        }
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            if part[0] == packet_id::COMPRESSED {
+                collect(&part[1..], depth + 1, out)?;
+            } else {
+                out.push(part.to_vec());
+            }
+        }
+        Ok(())
+    }
+    let mut frames = Vec::new();
+    collect(body, 0, &mut frames)?;
+    if frames.is_empty() {
+        return Err("empty unwrapped 0xa9 packet");
+    }
+    Ok(frames)
 }
 
 /// Recursively unwrap `packet_id::COMPRESSED` (`0xa9`) frames (up to depth 2)
@@ -1459,6 +1721,7 @@ pub struct Decoder {
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
     pub(crate) initial_data_complete: bool,
+    pub(crate) seen_marker: bool,
     /// Items or values the decoder could not parse (kept for diagnostics).
     pub errors: Vec<String>,
     /// Count of corrupt/unreadable items, properties, or chunks recovered by
@@ -1491,8 +1754,16 @@ impl Decoder {
     /// Decode one message (`packet_id` = its first byte, `body` = the rest).
     pub fn decode_frame(&mut self, packet_id: u8, body: &[u8]) -> Vec<RepOp> {
         if packet_id == packet_id::COMPRESSED {
-            return match unwrap_compressed_body(body) {
-                Ok(inner) => self.decode_frame(inner[0], &inner[1..]),
+            return match unwrap_compressed_frames(body) {
+                Ok(frames) => {
+                    let mut ops = Vec::new();
+                    for inner in frames {
+                        if !inner.is_empty() {
+                            ops.extend(self.decode_frame(inner[0], &inner[1..]));
+                        }
+                    }
+                    ops
+                }
                 Err(reason) => {
                     self.errors.push(format!("packet 0xa9: {reason}"));
                     self.recovered_errors += 1;
@@ -1501,9 +1772,20 @@ impl Decoder {
             };
         }
         let mut ops = Vec::new();
+        let mut trailing_frame: Option<&[u8]> = None;
         let r = match packet_id {
             packet_id::NEW_SCHEMA => self.schema_msg(body),
-            packet_id::DATA => self.data_msg(body, &mut ops),
+            packet_id::DATA => match self.data_msg(body, &mut ops) {
+                Ok(trailing) => {
+                    trailing_frame = trailing;
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            packet_id::MARKER => {
+                self.seen_marker = true;
+                Ok(())
+            }
             packet_id::SOLID_MESH => self.net_asset_msg(body, &mut ops),
             packet_id::TERRAIN => terrain_packet(body, self.terrain_streaming).map(|op| ops.push(op)),
             packet_id::SET_GLOBALS => {
@@ -1535,6 +1817,11 @@ impl Decoder {
                 }
                 RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
                 _ => {}
+            }
+        }
+        if let Some(trailing) = trailing_frame {
+            if !trailing.is_empty() && is_known_packet_id(trailing[0]) {
+                ops.extend(self.decode_frame(trailing[0], &trailing[1..]));
             }
         }
         ops
@@ -1627,16 +1914,22 @@ impl Decoder {
         Ok(())
     }
 
-    fn data_msg(&mut self, body: &[u8], ops: &mut Vec<RepOp>) -> R<()> {
+    fn data_msg<'a>(&mut self, body: &'a [u8], ops: &mut Vec<RepOp>) -> R<Option<&'a [u8]>> {
         let mut c = Cur::new(body);
         while c.left() > 0 && c.peek()? != 0 {
             if let Err(e) = self.item(&mut c, ops) {
                 self.errors.push(format!("packet 0x83: {e:?}"));
                 self.recovered_errors += 1;
-                break;
+                return Ok(None);
             }
         }
-        Ok(())
+        if c.left() > 0 && c.peek()? == 0 {
+            let _ = c.u8();
+            if c.left() > 0 && is_known_packet_id(c.peek()?) {
+                return Ok(Some(&body[c.o..]));
+            }
+        }
+        Ok(None)
     }
 
     fn schema(&self) -> R<&Schema> {
@@ -3260,5 +3553,113 @@ mod tests {
         // Decoder remains usable for subsequent valid packets.
         let ops3 = dec.decode_frame(packet_id::DATA, &[0x01, 1, 0x22, 0, 0, 0, 0]);
         assert!(matches!(ops3.as_slice(), [RepOp::DeleteInstance { id: 0x22 }]));
+    }
+
+    #[test]
+    fn compressed_0xa9_comp_uncomp_and_uncomp_only_layouts_decode_tag_13() {
+        let inner_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let lz4 = lz4_encode_literals(&inner_tag13);
+
+        // Layout 1: [u32 LE compressed_len][u32 LE uncompressed_len][lz4_block]
+        let mut dec1 = decoder();
+        let mut body1 = Vec::new();
+        body1.extend_from_slice(&(lz4.len() as u32).to_le_bytes());
+        body1.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        body1.extend_from_slice(&lz4);
+        let ops1 = dec1.decode_frame(packet_id::COMPRESSED, &body1);
+        assert!(ops1.is_empty());
+        assert!(dec1.errors.is_empty(), "{:?}", dec1.errors);
+        assert!(dec1.initial_data_complete);
+
+        // Layout 2: [u32 LE uncompressed_len][lz4_block]
+        let mut dec2 = decoder();
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(&(inner_tag13.len() as u32).to_le_bytes());
+        body2.extend_from_slice(&lz4);
+        let ops2 = dec2.decode_frame(packet_id::COMPRESSED, &body2);
+        assert!(ops2.is_empty());
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(dec2.initial_data_complete);
+
+        // Layout 3: [u8 flags][zstd frame (28 B5 2F FD)]
+        let mut dec3 = decoder();
+        let zstd_frame = zstd::bulk::compress(&inner_tag13, 1).unwrap();
+        let mut body3 = vec![0x01];
+        body3.extend_from_slice(&zstd_frame);
+        let ops3 = dec3.decode_frame(packet_id::COMPRESSED, &body3);
+        assert!(ops3.is_empty());
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
+        assert!(dec3.initial_data_complete);
+
+        // Layout 4: [varint comp_len][varint uncomp_len][lz4_block]
+        let mut dec4 = decoder();
+        let mut body4 = encode_leb128(lz4.len());
+        body4.extend_from_slice(&encode_leb128(inner_tag13.len()));
+        body4.extend_from_slice(&lz4);
+        let ops4 = dec4.decode_frame(packet_id::COMPRESSED, &body4);
+        assert!(ops4.is_empty());
+        assert!(dec4.errors.is_empty(), "{:?}", dec4.errors);
+        assert!(dec4.initial_data_complete);
+    }
+
+    #[test]
+    fn compressed_0xa9_multi_message_length_prefixed_and_concatenated_streams() {
+        let msg_delete = [packet_id::DATA, 0x01, 1, 0x42, 0, 0, 0, 0x00];
+        let msg_tag13 = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0x00];
+        let msg_marker = [packet_id::MARKER, 0x01, 0x00, 0x00, 0x00];
+
+        // 1) rtcio length-prefixed stream inside 0xa9: [0x80000000|len][msg]...
+        let mut stream_rtcio = Vec::new();
+        for msg in [&msg_delete[..], &msg_tag13[..], &msg_marker[..]] {
+            stream_rtcio.extend_from_slice(&(0x8000_0000u32 | msg.len() as u32).to_be_bytes());
+            stream_rtcio.extend_from_slice(msg);
+        }
+        let lz4_rtcio = lz4_encode_literals(&stream_rtcio);
+        let mut body_rtcio = Vec::new();
+        body_rtcio.extend_from_slice(&(lz4_rtcio.len() as u32).to_le_bytes());
+        body_rtcio.extend_from_slice(&(stream_rtcio.len() as u32).to_le_bytes());
+        body_rtcio.extend_from_slice(&lz4_rtcio);
+
+        let mut dec1 = decoder();
+        let ops1 = dec1.decode_frame(packet_id::COMPRESSED, &body_rtcio);
+        assert!(dec1.errors.is_empty(), "{:?}", dec1.errors);
+        assert!(matches!(ops1.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec1.initial_data_complete);
+        assert!(dec1.seen_marker);
+
+        // 2) u32 LE length-prefixed stream inside 0xa9
+        let mut stream_le = Vec::new();
+        for msg in [&msg_delete[..], &msg_tag13[..]] {
+            stream_le.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+            stream_le.extend_from_slice(msg);
+        }
+        let lz4_le = lz4_encode_literals(&stream_le);
+        let mut body_le = Vec::new();
+        body_le.extend_from_slice(&(stream_le.len() as u32).to_le_bytes());
+        body_le.extend_from_slice(&lz4_le);
+
+        let mut dec2 = decoder();
+        let ops2 = dec2.decode_frame(packet_id::COMPRESSED, &body_le);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(matches!(ops2.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec2.initial_data_complete);
+
+        // 3) Concatenated frames inside 0xa9: 0x83 ... 0x00 followed directly by 0x83 [Tag 13] 0x00 and 0x84
+        let mut concat = Vec::new();
+        concat.extend_from_slice(&msg_delete);
+        concat.extend_from_slice(&msg_tag13);
+        concat.extend_from_slice(&msg_marker);
+        let lz4_concat = lz4_encode_literals(&concat);
+        let mut body_concat = Vec::new();
+        body_concat.extend_from_slice(&(lz4_concat.len() as u32).to_le_bytes());
+        body_concat.extend_from_slice(&(concat.len() as u32).to_le_bytes());
+        body_concat.extend_from_slice(&lz4_concat);
+
+        let mut dec3 = decoder();
+        let ops3 = dec3.decode_frame(packet_id::COMPRESSED, &body_concat);
+        assert!(dec3.errors.is_empty(), "{:?}", dec3.errors);
+        assert!(matches!(ops3.as_slice(), [RepOp::DeleteInstance { id: 0x42 }]));
+        assert!(dec3.initial_data_complete);
+        assert!(dec3.seen_marker);
     }
 }

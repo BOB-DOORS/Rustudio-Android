@@ -340,7 +340,7 @@ fn is_transient_patch_status(status: Option<u16>) -> bool {
     status.is_none() || matches!(status, Some(403 | 404 | 429) | Some(500..=599))
 }
 
-fn is_placeholder_place_name(name: &str) -> bool {
+pub fn is_placeholder_place_name(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("baseplate")
@@ -382,8 +382,16 @@ fn patch_place_metadata(
     if patch.is_empty() {
         return Ok(());
     }
+    let mut normalized = patch.clone();
+    if let Some(name_val) = normalized.get("name") {
+        let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+        if trimmed.is_empty() {
+            return Err(Error::new("Enter a name for the place"));
+        }
+        normalized.insert("name".into(), Value::String(trimmed.to_string()));
+    }
     let patch_url = format!("{}/v2/places/{place_id}", ep.develop);
-    let patch_value = Value::Object(patch.clone());
+    let patch_value = Value::Object(normalized.clone());
 
     let (first_status, first_err) = match write_json_with_retry(session, "PATCH", &patch_url, action, &patch_value) {
         Ok(_) => return Ok(()),
@@ -412,8 +420,13 @@ fn patch_place_metadata(
                         }
                     }
                 }
-                for (k, v) in patch {
+                for (k, v) in &normalized {
                     merged.insert(k.clone(), v.clone());
+                }
+                if let Some(name_str) = merged.get("name").and_then(Value::as_str).map(str::trim) {
+                    if !name_str.is_empty() {
+                        merged.insert("name".into(), Value::String(name_str.to_string()));
+                    }
                 }
                 existing_obj = Some(existing);
                 if write_json_status(session, "PATCH", &patch_url, action, &Value::Object(merged)).is_ok() {
@@ -423,13 +436,15 @@ fn patch_place_metadata(
         }
     }
 
-    // Final fallback: develop v1 POST when updating name/description.
-    if patch.contains_key("name") || patch.contains_key("description") {
-        let v1_name = patch
+    // Final fallback: develop v1 POST when the patch only updates name/description.
+    if normalized.keys().all(|k| k == "name" || k == "description") {
+        let v1_name = normalized
             .get("name")
             .and_then(Value::as_str)
-            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("name")).and_then(Value::as_str));
-        let v1_desc = patch
+            .or_else(|| existing_obj.as_ref().and_then(|o| o.get("name")).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let v1_desc = normalized
             .get("description")
             .and_then(Value::as_str)
             .or_else(|| existing_obj.as_ref().and_then(|o| o.get("description")).and_then(Value::as_str))
@@ -453,7 +468,8 @@ pub(crate) fn create_experience(
     description: &str,
     group: Option<u64>,
 ) -> Result<(u64, u64)> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the experience"));
     }
 
@@ -514,7 +530,8 @@ fn create_place_with_description(
     name: &str,
     description: &str,
 ) -> Result<CreatePlaceOutcome> {
-    if name.trim().is_empty() {
+    let name = name.trim();
+    if name.is_empty() {
         return Err(Error::new("Enter a name for the place"));
     }
     if universe == 0 {
@@ -865,10 +882,11 @@ impl CloudApi {
         }
         let mut body = serde_json::Map::new();
         if let Some(name) = &patch.name {
-            if name.trim().is_empty() {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
                 return Err(Error::new("Enter a name for the place"));
             }
-            body.insert("name".into(), json!(name));
+            body.insert("name".into(), json!(trimmed));
         }
         if let Some(description) = &patch.description {
             body.insert("description".into(), json!(description));
@@ -981,11 +999,20 @@ impl CloudApi {
                     }
                 });
         }
-        if place_id == origin.root_place_id
-            && is_placeholder_place_name(&origin.name)
-            && !is_placeholder_place_name(&exp.name)
-        {
-            origin.name = exp.name;
+        if is_placeholder_place_name(&origin.name) {
+            if let Ok(cfg) = self.get_place_config(place_id) {
+                let cfg_name = cfg.name.trim();
+                if !is_placeholder_place_name(cfg_name) {
+                    origin.name = cfg_name.to_string();
+                }
+            }
+        }
+        if place_id == origin.root_place_id {
+            if is_placeholder_place_name(&origin.name) && !is_placeholder_place_name(&exp.name) {
+                origin.name = exp.name;
+            } else if is_placeholder_place_name(&origin.experience) && !is_placeholder_place_name(&origin.name) {
+                origin.experience = origin.name.clone();
+            }
         }
         Ok(origin)
     }
@@ -1660,10 +1687,17 @@ impl CloudApi {
         if universe_id == 0 {
             return Err(Error::new("Missing universe ID"));
         }
-        let payload = match patch {
+        let mut payload = match patch {
             Value::Object(updates) => updates,
             _ => serde_json::Map::new(),
         };
+        if let Some(name_val) = payload.get("name") {
+            let trimmed = name_val.as_str().map(str::trim).unwrap_or("");
+            if trimmed.is_empty() {
+                return Err(Error::new("Enter a name for the experience"));
+            }
+            payload.insert("name".into(), Value::String(trimmed.to_string()));
+        }
         self.patch_universe_config_map(
             universe_id,
             &format!("Update universe {universe_id} configuration"),
@@ -2185,6 +2219,109 @@ impl PlaceCache {
         }
 
         Ok(())
+    }
+
+    /// Syncs cached `recent.json` and matching `origin.json` entries from a freshly
+    /// fetched list of [`Experience`] records (preserving order and `opened_at`).
+    /// Backfills missing `root_place_id` values on legacy entries and updates root-place
+    /// names whenever the authoritative experience name is non-placeholder.
+    pub fn sync_experience_names(&self, experiences: &[Experience]) -> Result<bool> {
+        use std::collections::HashMap;
+        let by_universe: HashMap<u64, (&str, Option<u64>)> = experiences
+            .iter()
+            .filter_map(|e| {
+                let name = e.name.trim();
+                if e.id == 0 || name.is_empty() {
+                    None
+                } else {
+                    Some((e.id, (name, e.root_place_id)))
+                }
+            })
+            .collect();
+        if by_universe.is_empty() {
+            return Ok(false);
+        }
+
+        let mut list = self.recent();
+        let mut recent_changed = false;
+        let mut synced_place_ids: Vec<(u64, String, Option<String>, Option<u64>)> = Vec::new();
+
+        for entry in &mut list {
+            let Some(&(exp_name, root_place_id)) = by_universe.get(&entry.origin.universe_id) else {
+                continue;
+            };
+            let mut entry_changed = false;
+            if entry.origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id.filter(|&r| r > 0) {
+                    entry.origin.root_place_id = rid;
+                    entry_changed = true;
+                }
+            }
+            if entry.origin.experience != exp_name {
+                entry.origin.experience = exp_name.to_string();
+                entry_changed = true;
+            }
+            let is_root = (entry.origin.root_place_id > 0
+                && entry.origin.place_id == entry.origin.root_place_id)
+                || root_place_id == Some(entry.origin.place_id);
+            let mut new_place_name = None;
+            if is_root
+                && !is_placeholder_place_name(exp_name)
+                && entry.origin.name != exp_name
+            {
+                entry.origin.name = exp_name.to_string();
+                new_place_name = Some(exp_name.to_string());
+                entry_changed = true;
+            }
+            if entry_changed {
+                recent_changed = true;
+                if entry.origin.place_id > 0 {
+                    synced_place_ids.push((
+                        entry.origin.place_id,
+                        exp_name.to_string(),
+                        new_place_name,
+                        root_place_id.filter(|&r| r > 0),
+                    ));
+                }
+            }
+        }
+
+        if recent_changed {
+            std::fs::create_dir_all(&self.root)?;
+            std::fs::write(self.recent_path(), serde_json::to_string_pretty(&list)?)?;
+        }
+
+        for (pid, exp_name, new_place_name, root_place_id) in synced_place_ids {
+            let origin_path = self.dir(pid).join("origin.json");
+            let Ok(text) = std::fs::read_to_string(&origin_path) else {
+                continue;
+            };
+            let Ok(mut origin) = serde_json::from_str::<CloudOrigin>(&text) else {
+                continue;
+            };
+            let mut changed = false;
+            if origin.root_place_id == 0 {
+                if let Some(rid) = root_place_id {
+                    origin.root_place_id = rid;
+                    changed = true;
+                }
+            }
+            if origin.experience != exp_name {
+                origin.experience = exp_name;
+                changed = true;
+            }
+            if let Some(pname) = new_place_name {
+                if origin.name != pname {
+                    origin.name = pname;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::write(&origin_path, serde_json::to_string_pretty(&origin)?);
+            }
+        }
+
+        Ok(recent_changed)
     }
 }
 
@@ -3096,6 +3233,204 @@ mod tests {
         let (loaded, _, _) = cache.load(101, None).unwrap();
         assert_eq!(loaded.name, "Renamed Game");
         assert_eq!(loaded.experience, "Renamed Game");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patch_place_metadata_trims_and_rejects_empty_names_and_guards_v1_fallback() {
+        let seen_v2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v2_srv = seen_v2.clone();
+        let seen_v1 = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_v1_srv = seen_v1.clone();
+
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PATCH", "/develop/v2/places/501") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v2_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/502") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Bad request"}]}"#)
+                }
+                ("GET", "/develop/v2/places/502") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/502") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                ("PATCH", "/develop/v2/places/503") => {
+                    MockReply::json(400, r#"{"errors":[{"message":"Invalid maxPlayerCount"}]}"#)
+                }
+                ("GET", "/develop/v2/places/503") => MockReply::json(500, "{}"),
+                ("POST", "/develop/v1/places/503") => {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                    seen_v1_srv.lock().unwrap().push(body);
+                    MockReply::json(200, "{}")
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+
+        // Whitespace-only name is rejected before any network call.
+        let mut empty_patch = serde_json::Map::new();
+        empty_patch.insert("name".into(), json!("   "));
+        assert!(patch_place_metadata(&a.session, &a.ep, 501, "Rename", &empty_patch).is_err());
+
+        // Leading/trailing whitespace is trimmed on v2 PATCH.
+        a.update_place(
+            501,
+            &PlaceUpdate {
+                name: Some("  Trimmed Lobby  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_v2.lock().unwrap().as_slice(), &[json!({ "name": "Trimmed Lobby" })]);
+
+        // v1 POST fallback trims name and succeeds when patch only has name/description.
+        a.update_place(
+            502,
+            &PlaceUpdate {
+                name: Some("  Harbor Bay  ".into()),
+                description: Some("Docks".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen_v1.lock().unwrap().as_slice(),
+            &[json!({ "name": "Harbor Bay", "description": "Docks" })]
+        );
+
+        // When patch also includes maxPlayerCount, v1 POST must NOT silently succeed and drop it.
+        let err = a.update_place(
+            503,
+            &PlaceUpdate {
+                name: Some("Arena".into()),
+                max_player_count: Some(20),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(seen_v1.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_develop_v2_place_when_multiget_is_placeholder() {
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/apis/universes/v1/places/402/universe") => {
+                    MockReply::json(200, r#"{"universeId":900}"#)
+                }
+                ("GET", "/develop/v1/universes/900") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":900,"name":"Main Experience","rootPlaceId":401,"creatorType":"User","creatorTargetId":7,"creatorName":"goy_dev"}"#,
+                    )
+                }
+                ("GET", "/games/v1/games/multiget-place-details?placeIds=402") => {
+                    MockReply::json(200, r#"[{"placeId":402,"name":"goy_dev's Place: 113020"}]"#)
+                }
+                ("GET", "/develop/v2/places/402") => {
+                    MockReply::json(
+                        200,
+                        r#"{"id":402,"universeId":900,"name":"Boss Arena","description":"","maxPlayerCount":20,"allowCopying":false}"#,
+                    )
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        let resolved = a.resolve(402).unwrap();
+        assert_eq!(resolved.name, "Boss Arena");
+        assert_eq!(resolved.experience, "Main Experience");
+    }
+
+    #[test]
+    fn place_cache_sync_experience_names_updates_legacy_recent_and_origin() {
+        let root = tmp("sync-exp-names");
+        let cache = PlaceCache { root: root.clone() };
+        // Legacy root-place entry with root_place_id == 0 and stale placeholder names.
+        let legacy_root = CloudOrigin {
+            universe_id: 700,
+            place_id: 701,
+            version: 2,
+            name: "goy_dev's Place: 113020".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 0,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        // Subplace entry under the same universe: should keep its own subplace name while updating experience.
+        let subplace = CloudOrigin {
+            universe_id: 700,
+            place_id: 702,
+            version: 1,
+            name: "Boss Arena".into(),
+            experience: "Baseplate".into(),
+            root_place_id: 701,
+            creator_id: 7,
+            creator_type: CreatorKind::User,
+            creator_name: "goy_dev".into(),
+            team_create: None,
+            local_copy: false,
+        };
+        cache.store(&legacy_root, b"<roblox!root").unwrap();
+        cache.remember(&legacy_root).unwrap();
+        cache.remember(&subplace).unwrap();
+        let before_times: Vec<u64> = cache.recent().iter().map(|r| r.opened_at).collect();
+
+        let changed = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "  EXFIL [Release]  ".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(changed);
+
+        let after = cache.recent();
+        assert_eq!(after.iter().map(|r| r.opened_at).collect::<Vec<_>>(), before_times);
+        assert_eq!(after[0].origin.place_id, 702);
+        assert_eq!(after[0].origin.name, "Boss Arena");
+        assert_eq!(after[0].origin.experience, "EXFIL [Release]");
+        assert_eq!(after[1].origin.place_id, 701);
+        assert_eq!(after[1].origin.root_place_id, 701);
+        assert_eq!(after[1].origin.name, "EXFIL [Release]");
+        assert_eq!(after[1].origin.experience, "EXFIL [Release]");
+
+        let (loaded, _, _) = cache.load(701, None).unwrap();
+        assert_eq!(loaded.name, "EXFIL [Release]");
+        assert_eq!(loaded.experience, "EXFIL [Release]");
+        assert_eq!(loaded.root_place_id, 701);
+
+        // Second sync with identical data is a no-op.
+        let changed_again = cache
+            .sync_experience_names(&[Experience {
+                id: 700,
+                name: "EXFIL [Release]".into(),
+                root_place_id: Some(701),
+                creator_type: CreatorKind::User,
+                creator_id: 7,
+                creator_name: "goy_dev".into(),
+                updated: "2026-12-02T00:00:00Z".into(),
+                team_create: Some(true),
+            }])
+            .unwrap();
+        assert!(!changed_again);
 
         let _ = std::fs::remove_dir_all(&root);
     }

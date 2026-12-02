@@ -855,7 +855,11 @@ impl Scene {
         if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
-                if p.skinned {
+                if p.skinned
+                    || (p.mesh_asset.is_some()
+                        && doc.class_of(p.r).is_some_and(|c| c == "MeshPart")
+                        && crate::skin::has_bones(doc, p.r))
+                {
                     full.insert(p.r);
                 }
             }
@@ -1878,5 +1882,151 @@ mod tests {
         assert_eq!(scene.parts.len(), 1);
         assert_eq!(scene.parts[0].r, part);
         assert_eq!(scene.parts[0].layer, Some(live));
+    }
+
+    #[test]
+    fn v4_skinned_over_26_bones_and_duplicate_bone_names_isolated_per_meshpart() {
+        use rustudio_core::mesh::{encode_mesh_v4_skinned, SkinBoneInput, SkinWeightInput};
+
+        const NUM_BONES: usize = 68;
+        let bones: Vec<SkinBoneInput> = (0..NUM_BONES)
+            .map(|i| SkinBoneInput {
+                name: format!("Bip01_Bone_{i:02}"),
+                parent: i.checked_sub(1),
+                rot: Mat3::IDENTITY,
+                pos: Vec3::new(0.0, i as f32 * 0.1, 0.0),
+            })
+            .collect();
+
+        // One triangle per bone so encode_mesh_v4_skinned splits into 3+ <=26-bone subsets.
+        let mut positions = Vec::with_capacity(NUM_BONES * 3);
+        let mut normals = Vec::with_capacity(NUM_BONES * 3);
+        let mut uvs = Vec::with_capacity(NUM_BONES * 3);
+        let mut weights = Vec::with_capacity(NUM_BONES * 3);
+        for b in 0..NUM_BONES {
+            let y = b as f32 * 0.1;
+            positions.push(Vec3::new(0.0, y, 0.0));
+            positions.push(Vec3::new(1.0, y, 0.0));
+            positions.push(Vec3::new(0.0, y + 0.05, 1.0));
+            normals.extend_from_slice(&[Vec3::Z; 3]);
+            uvs.extend_from_slice(&[glam::Vec2::ZERO; 3]);
+            let w = SkinWeightInput {
+                bones: [b as u16, 0, 0, 0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+            };
+            weights.extend_from_slice(&[w; 3]);
+        }
+
+        let mesh_bytes = encode_mesh_v4_skinned(&positions, &normals, &uvs, None, &bones, &weights);
+        let mesh_id = "rbxtemp://test/v4_skinned_68_bones.mesh";
+        let base = crate::skin::base(mesh_id, &mesh_bytes).expect("parse 68-bone v4 skinned mesh");
+        assert_eq!(base.skin.bones.len(), NUM_BONES);
+        assert_eq!(base.skin.corner_bones[0][0], 0);
+        assert_eq!(base.skin.corner_bones[26 * 3][0], 26);
+        assert_eq!(base.skin.corner_bones[67 * 3][0], 67);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("RiggedCharacter"));
+
+        let body_cf = Xform { pos: Vec3::new(0.0, 3.35, 0.0), rot: Mat3::IDENTITY };
+        let prop_cf = Xform { pos: Vec3::new(15.0, 20.0, -8.0), rot: Mat3::from_rotation_y(1.2) };
+        let extent = base.extent;
+        let v3 = |v: Vec3| rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z);
+
+        let make_part = |doc: &mut Document, name: &str, xf: Xform| {
+            doc.insert(
+                model,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(name)
+                    .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                    .with_property("CFrame", xf.to_cframe())
+                    .with_property("Size", v3(extent))
+                    .with_property("InitialSize", v3(extent)),
+            )
+        };
+        let body = make_part(&mut doc, "Body", body_cf);
+        let prop = make_part(&mut doc, "Prop", prop_cf);
+
+        // Attach identically named 68-bone hierarchies under BOTH MeshParts.
+        // Prop's bones are intentionally offset by (+50, -30, +25) so any cross-part
+        // name collision would violently shift Body's skinning matrices.
+        let attach_bones = |doc: &mut Document, part: Ref, extra_root_offset: Vec3| -> Vec<Ref> {
+            let mut refs = Vec::with_capacity(NUM_BONES);
+            for i in 0..NUM_BONES {
+                let parent = if i == 0 { part } else { refs[i - 1] };
+                let local_pos = if i == 0 {
+                    (bones[0].pos - base.center) + extra_root_offset
+                } else {
+                    bones[i].pos - bones[i - 1].pos
+                };
+                let cf = Xform { pos: local_pos, rot: Mat3::IDENTITY }.to_cframe();
+                let br = doc.insert(
+                    parent,
+                    InstanceBuilder::new("Bone")
+                        .with_name(bones[i].name.clone())
+                        .with_property("CFrame", cf),
+                );
+                refs.push(br);
+            }
+            refs
+        };
+        let body_bones = attach_bones(&mut doc, body, Vec3::ZERO);
+        let prop_bones = attach_bones(&mut doc, prop, Vec3::new(50.0, -30.0, 25.0));
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        let sp_body = scene.get(body).expect("Body in scene");
+        let sp_prop = scene.get(prop).expect("Prop in scene");
+        assert!(sp_body.skinned);
+        assert!(sp_prop.skinned);
+
+        // Verify Scene dependency tracking keeps Body's and Prop's identically named Bones isolated.
+        for &br in &body_bones {
+            assert!(sp_body.deps.contains(&br));
+            assert!(!sp_prop.deps.contains(&br));
+        }
+        for &pr in &prop_bones {
+            assert!(sp_prop.deps.contains(&pr));
+            assert!(!sp_body.deps.contains(&pr));
+        }
+
+        // Verify bone lookup resolves all 68 bones on Body to Body's own Bones, and rest pose is identity.
+        let look = crate::skin::lookup(&doc, body, &base);
+        for (i, &br) in body_bones.iter().enumerate() {
+            assert_eq!(look.bones[i], Some(crate::skin::Target::Bone(br)));
+        }
+        assert!(
+            crate::skin::pose(&doc, body, &base).is_none(),
+            "Body at rest must stay at bind pose with no collision from Prop's offset Bones"
+        );
+
+        // Move bone 67 (well past both 26-bone subset and 64-bone boundaries) on Body only.
+        let shift = Xform { pos: Vec3::new(0.0, 2.5, 0.0), rot: Mat3::IDENTITY };
+        doc.dom
+            .get_by_ref_mut(body_bones[67])
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Transform"), Variant::CFrame(shift.to_cframe()));
+        doc.mark_prop(body_bones[67], rbx_dom_weak::ustr("Transform"));
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.changed.contains(&body));
+        assert!(!changes.changed.contains(&prop));
+
+        let (mats, scale, origin) = crate::skin::pose(&doc, body, &base).expect("Body deformed");
+        assert_eq!(mats.len(), NUM_BONES);
+        let (deformed, _) = crate::skin::deform(&base, &mats, scale, origin);
+        // Bone 0 and Bone 26 vertices stay put; Bone 67 vertex shifts by +2.5 studs in Y.
+        assert!(deformed[0].abs_diff_eq(base.positions[0], 1e-5));
+        assert!(deformed[26 * 3].abs_diff_eq(base.positions[26 * 3], 1e-5));
+        let expected_67 = base.positions[67 * 3] + Vec3::new(0.0, 2.5 / extent.y, 0.0);
+        assert!(
+            deformed[67 * 3].abs_diff_eq(expected_67, 1e-4),
+            "bone 67 vertex {:?} != expected {:?}",
+            deformed[67 * 3],
+            expected_67
+        );
     }
 }

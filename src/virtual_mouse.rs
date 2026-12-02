@@ -45,6 +45,13 @@ fn apply_opacity(c: Color32, opacity: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+fn with_opacity(c: Color32, base_alpha: u8, opacity: f32) -> Color32 {
+    let a = ((base_alpha as f32) * (c.a() as f32 / 255.0) * opacity)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PadButton {
     Lmb,
@@ -799,20 +806,23 @@ impl VirtualMousePad {
                 .fixed_pos(pill_rect.min)
                 .interactable(true)
                 .show(ctx, |ui| {
+                    let pal = crate::studio_ui::theme::current();
                     let (rect, resp) = ui.allocate_exact_size(PILL_SIZE, egui::Sense::click());
                     let down_on = resp.is_pointer_button_down_on() || self.pill_touch.is_some();
                     let bg = if down_on {
-                        apply_opacity(Color32::from_rgba_unmultiplied(54, 66, 86, 242), opacity)
+                        with_opacity(pal.selection, 242, opacity)
                     } else if resp.hovered() {
-                        apply_opacity(Color32::from_rgba_unmultiplied(46, 52, 64, 238), opacity)
+                        with_opacity(pal.pill_hover, 238, opacity)
                     } else {
-                        apply_opacity(Color32::from_rgba_unmultiplied(28, 32, 40, 224), opacity)
+                        with_opacity(pal.pill_bg, 232, opacity)
                     };
+                    let stroke_col = if down_on { pal.accent } else { pal.border_strong };
+                    let text_col = if down_on { pal.selection_text } else { pal.text };
                     ui.painter().rect(
                         rect,
                         CornerRadius::same(14),
                         bg,
-                        Stroke::new(1.0, apply_opacity(Color32::from_rgb(86, 134, 196), opacity)),
+                        Stroke::new(1.0, apply_opacity(stroke_col, opacity)),
                         StrokeKind::Inside,
                     );
                     ui.painter().text(
@@ -820,7 +830,7 @@ impl VirtualMousePad {
                         Align2::CENTER_CENTER,
                         "Mouse",
                         FontId::proportional(11.0),
-                        apply_opacity(Color32::from_rgb(230, 236, 245), opacity),
+                        apply_opacity(text_col, opacity),
                     );
                     let (released, at) = ui.input(|i| (i.pointer.any_released(), i.pointer.interact_pos()));
                     let let_go = released && self.pill_pressed && at.is_some_and(|pt| rect.expand(8.0).contains(pt));
@@ -918,13 +928,14 @@ impl VirtualMousePad {
             .fixed_pos(pad_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
+                let pal = crate::studio_ui::theme::current();
                 let _ = ui.allocate_exact_size(pad_size, egui::Sense::click_and_drag());
                 let painter = ui.painter();
         painter.rect(
             pad_rect,
             CornerRadius::same(10),
-            apply_opacity(Color32::from_rgba_unmultiplied(26, 29, 36, 226), opacity),
-            Stroke::new(1.0, apply_opacity(Color32::from_rgb(72, 78, 92), opacity)),
+            with_opacity(pal.panel, 236, opacity),
+            Stroke::new(1.0, apply_opacity(pal.border_strong, opacity)),
             StrokeKind::Inside,
         );
 
@@ -932,12 +943,12 @@ impl VirtualMousePad {
         painter.rect(
             grip_rect,
             CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 },
-            apply_opacity(Color32::from_rgba_unmultiplied(36, 40, 50, 235), opacity),
+            with_opacity(pal.chrome, 242, opacity),
             Stroke::NONE,
             StrokeKind::Inside,
         );
         // Grip dots
-        let dot_color = apply_opacity(Color32::from_rgb(132, 140, 156), opacity);
+        let dot_color = apply_opacity(pal.text_dim, opacity);
         for row in 0..2 {
             for col in 0..3 {
                 let c = Pos2::new(
@@ -952,15 +963,15 @@ impl VirtualMousePad {
             Align2::LEFT_CENTER,
             "Virtual Mouse",
             FontId::proportional(11.0),
-            apply_opacity(Color32::from_rgb(205, 212, 224), opacity),
+            apply_opacity(pal.text, opacity),
         );
 
         // Hide button ("—")
         painter.rect(
             hide_rect,
             CornerRadius::same(5),
-            apply_opacity(Color32::from_rgba_unmultiplied(54, 60, 74, 220), opacity),
-            Stroke::new(1.0, apply_opacity(Color32::from_rgb(82, 90, 108), opacity)),
+            with_opacity(pal.pill_bg, 232, opacity),
+            Stroke::new(1.0, apply_opacity(pal.border, opacity)),
             StrokeKind::Inside,
         );
         painter.text(
@@ -968,19 +979,19 @@ impl VirtualMousePad {
             Align2::CENTER_CENTER,
             "—",
             FontId::proportional(12.0),
-            apply_opacity(Color32::from_rgb(225, 230, 240), opacity),
+            apply_opacity(pal.text, opacity),
         );
 
-        // Recessed trackpad surface (with active-blue border highlight during double-tap drag)
+        // Recessed trackpad surface (with active accent border highlight during double-tap drag)
         let tp_border = if tap_dragging {
-            Stroke::new(1.8, apply_opacity(Color32::from_rgb(76, 168, 255), opacity))
+            Stroke::new(1.8, apply_opacity(pal.accent, opacity))
         } else {
-            Stroke::new(1.0, apply_opacity(Color32::from_rgb(56, 62, 76), opacity))
+            Stroke::new(1.0, apply_opacity(pal.border, opacity))
         };
         painter.rect(
             trackpad_rect,
             CornerRadius::same(7),
-            apply_opacity(Color32::from_rgba_unmultiplied(18, 20, 26, 222), opacity),
+            with_opacity(pal.input_bg, 232, opacity),
             tp_border,
             StrokeKind::Inside,
         );
@@ -990,32 +1001,32 @@ impl VirtualMousePad {
                 Align2::CENTER_CENTER,
                 "Slide • Tap • 2-Finger Scroll",
                 FontId::proportional(10.0),
-                apply_opacity(Color32::from_rgb(104, 112, 128), opacity),
+                apply_opacity(pal.text_muted, opacity),
             );
         } else {
             for tp in active_tp {
                 let p = trackpad_rect.clamp(tp);
-                painter.circle_filled(p, 9.0, apply_opacity(Color32::from_rgba_unmultiplied(64, 156, 255, 70), opacity));
-                painter.circle_stroke(p, 9.0, Stroke::new(1.2, apply_opacity(Color32::from_rgb(96, 176, 255), opacity)));
+                painter.circle_filled(p, 9.0, with_opacity(pal.accent, 70, opacity));
+                painter.circle_stroke(p, 9.0, Stroke::new(1.2, apply_opacity(pal.accent_hover, opacity)));
             }
         }
 
         // Bottom padded button row: LMB, Lock, RMB, MMB
         let paint_btn = |rect: Rect, label: &str, active: bool| {
             let fill = if active {
-                apply_opacity(Color32::from_rgb(0, 122, 204), opacity)
+                apply_opacity(pal.accent, opacity)
             } else {
-                apply_opacity(Color32::from_rgba_unmultiplied(44, 48, 60, 230), opacity)
+                with_opacity(pal.pill_bg, 236, opacity)
             };
             let border = if active {
-                apply_opacity(Color32::from_rgb(100, 180, 255), opacity)
+                apply_opacity(pal.accent_hover, opacity)
             } else {
-                apply_opacity(Color32::from_rgb(76, 82, 98), opacity)
+                apply_opacity(pal.border, opacity)
             };
             let text_col = if active {
-                apply_opacity(Color32::WHITE, opacity)
+                apply_opacity(pal.text_on_accent, opacity)
             } else {
-                apply_opacity(Color32::from_rgb(218, 224, 236), opacity)
+                apply_opacity(pal.text, opacity)
             };
             painter.rect(rect, CornerRadius::same(6), fill, Stroke::new(1.0, border), StrokeKind::Inside);
             painter.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.0), text_col);
@@ -1029,9 +1040,9 @@ impl VirtualMousePad {
         // Crisp diagonal resize grip ticks in the bottom-right corner.
         let grip_col = apply_opacity(
             if resizing {
-                Color32::from_rgb(112, 188, 255)
+                pal.accent
             } else {
-                Color32::from_rgb(138, 146, 164)
+                pal.text_dim
             },
             opacity,
         );

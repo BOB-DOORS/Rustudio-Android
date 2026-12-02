@@ -164,7 +164,23 @@ impl crate::app::Editor {
         let pal = theme::current();
         let pending = |n: usize| if n == 0 { String::new() } else { format!(" · {n} not on the server") };
         let (text, color, tip) = match &state {
-            Indicator::Joining => ("● Team Create: joining…".to_string(), pal.warning, "Downloading the live place".to_string()),
+            Indicator::Joining => {
+                let detail = self.cloud.join.as_ref().map(|j| {
+                    let secs = j.elapsed().as_secs();
+                    if j.instances > 0 || j.packets > 0 {
+                        format!(" ({} inst · {}s)", j.instances, secs)
+                    } else if secs > 0 {
+                        format!(" ({secs}s)")
+                    } else {
+                        String::new()
+                    }
+                }).unwrap_or_default();
+                (
+                    format!("● Team Create: downloading…{detail}"),
+                    pal.warning,
+                    "Downloading the live place (use Cancel or Retry in the dialog if stalled)".to_string(),
+                )
+            }
             Indicator::Connected { pending: n } => (
                 format!("● Team Create: connected{}", pending(*n)),
                 if *n == 0 { pal.success } else { pal.warning },

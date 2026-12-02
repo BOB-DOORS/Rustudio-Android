@@ -17,6 +17,8 @@ const STALL: Duration = Duration::from_secs(20);
 pub struct JoinProgress {
     pub place: u64,
     pub universe: u64,
+    pub version: Option<u64>,
+    pub as_copy: bool,
     pub name: String,
     pub experience: String,
     started: Instant,
@@ -28,7 +30,9 @@ pub struct JoinProgress {
     done: Vec<(JoinStage, Duration)>,
     waiting: Option<(u32, String)>,
     last_waiting_msg: Option<String>,
+    pub packets: usize,
     pub instances: usize,
+    pub recovered_errors: usize,
     batches: usize,
     last_data: Option<Instant>,
     pub error: Option<String>,
@@ -41,6 +45,8 @@ impl JoinProgress {
         JoinProgress {
             place,
             universe: 0,
+            version: None,
+            as_copy: false,
             name: String::new(),
             experience: String::new(),
             started: now,
@@ -50,12 +56,34 @@ impl JoinProgress {
             done: Vec::new(),
             waiting: None,
             last_waiting_msg: None,
+            packets: 0,
             instances: 0,
+            recovered_errors: 0,
             batches: 0,
             last_data: None,
             error: None,
             failed_after: None,
         }
+    }
+
+    pub fn with_open_options(mut self, version: Option<u64>, as_copy: bool) -> Self {
+        self.version = version;
+        self.as_copy = as_copy;
+        self
+    }
+
+    pub fn progress(&mut self, packets: usize, instances: usize, recovered_errors: usize) {
+        if packets > 0 {
+            self.stage(JoinStage::Receiving);
+        }
+        self.packets = self.packets.max(packets);
+        self.instances = self.instances.max(instances);
+        self.recovered_errors = self.recovered_errors.max(recovered_errors);
+        self.last_data = Some(Instant::now());
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// The place was looked up and has Team Create on.
@@ -187,11 +215,17 @@ impl Editor {
         let Some(j) = &self.cloud.join else { return };
         let icon = self.cloud.icon(j.universe);
         let place_id = j.place;
+        let version = j.version;
+        let as_copy = j.as_copy;
+        let stalled = j.error.is_none() && j.quiet() > STALL;
+        let show_retry = j.error.is_some() || stalled;
         let show_local_copy = j.joining()
+            && !as_copy
             && (j.error.is_some()
-                || (j.stage == Some(JoinStage::Matchmaking)
-                    && j.stage_started.elapsed() >= Duration::from_secs(15)));
+                || j.stage_started.elapsed() >= Duration::from_secs(15)
+                || j.quiet() >= Duration::from_secs(12));
         let mut cancel = false;
+        let mut retry = false;
         let mut open_local_copy = false;
         egui::Modal::new(egui::Id::new("join_modal"))
             .frame(
@@ -270,10 +304,15 @@ impl Editor {
                                     None => "Requesting a server for this place".into(),
                                 }),
                                 JoinStage::Handshake if now => Some("Waiting for the server to start sending the place".into()),
-                                JoinStage::Receiving if now || j.batches > 0 => Some(format!(
-                                    "{} instances · {} batches{}",
+                                JoinStage::Receiving if now || j.batches > 0 || j.packets > 0 => Some(format!(
+                                    "{} instances · {} packets{}{}",
                                     thousands(j.instances),
-                                    thousands(j.batches),
+                                    thousands(j.packets.max(j.batches)),
+                                    if j.recovered_errors > 0 {
+                                        format!(" · {} corrupt item{} skipped", j.recovered_errors, if j.recovered_errors == 1 { "" } else { "s" })
+                                    } else {
+                                        String::new()
+                                    },
                                     j.last_data.filter(|_| now).map(|t| format!(" · last data {} ago", secs(t.elapsed()))).unwrap_or_default()
                                 )),
                                 _ => None,
@@ -295,6 +334,27 @@ impl Editor {
                 if let Some(e) = &j.error {
                     ui.add_space(10.0);
                     ui.add(egui::Label::new(RichText::new(e).size(12.5).color(theme::ERROR)).wrap());
+                    let lower = e.to_ascii_lowercase();
+                    if lower.contains("401")
+                        || lower.contains("403")
+                        || lower.contains("cannot collaborate")
+                        || lower.contains("sign-in")
+                        || lower.contains("sign in")
+                        || lower.contains("won't give")
+                        || lower.contains("cookie")
+                    {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Your Roblox session may have expired or this account lacks Team Create edit access. Try signing in again, or use Open Local Copy."
+                                )
+                                .size(12.0)
+                                .color(theme::WARN),
+                            )
+                            .wrap(),
+                        );
+                    }
                 }
 
                 // Footer.
@@ -305,6 +365,16 @@ impl Editor {
                         let label = if j.error.is_some() { "Close" } else { "Cancel" };
                         if ui.add(egui::Button::new(label).min_size(egui::vec2(76.0, 26.0))).clicked() {
                             cancel = true;
+                        }
+                        if show_retry {
+                            ui.add_space(8.0);
+                            if ui
+                                .add(egui::Button::new("Retry").min_size(egui::vec2(72.0, 26.0)))
+                                .on_hover_text("Cancel this stalled or failed attempt and try opening again")
+                                .clicked()
+                            {
+                                retry = true;
+                            }
                         }
                         if show_local_copy {
                             ui.add_space(8.0);
@@ -320,7 +390,10 @@ impl Editor {
                 });
             });
         ctx.request_repaint_after(Duration::from_millis(100));
-        if open_local_copy {
+        if retry {
+            self.cancel_join();
+            self.open_cloud(place_id, version, as_copy);
+        } else if open_local_copy {
             self.cancel_join();
             self.open_cloud(place_id, None, true);
         } else if cancel {

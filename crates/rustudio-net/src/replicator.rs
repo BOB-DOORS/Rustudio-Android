@@ -435,14 +435,11 @@ impl Schema {
         }
         let tag = c.u8()?;
         let idx = usize::from(tag >> 1);
-        let prefix = if idx == 0 && self.content_prefixes.is_empty() {
-            ""
-        } else {
-            self.content_prefixes
-                .get(idx)
-                .map(String::as_str)
-                .ok_or_else(|| DecodeError::Bad(format!("content prefix index {idx}")))?
-        };
+        let prefix = self
+            .content_prefixes
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("");
         if tag & 1 != 0 {
             let id = c.zigzag()?;
             Ok(format!("{prefix}{id}"))
@@ -668,7 +665,7 @@ impl Schema {
                     };
                     match self.names.get(idx) {
                         Some(n) => PropValue::String(n.clone()),
-                        None => return bad(format!("name dictionary index {idx}")),
+                        None => PropValue::String(String::new()),
                     }
                 } else if b == 0x7f {
                     PropValue::String(c.varstr()?)
@@ -871,7 +868,7 @@ fn rotation(id: u8, c: &mut Cur) -> R<[f32; 9]> {
         Ok(m) => Ok([
             m.x.x, m.x.y, m.x.z, m.y.x, m.y.y, m.y.z, m.z.x, m.z.y, m.z.z,
         ]),
-        Err(_) => bad(format!("rotation id {id:#x}")),
+        Err(_) => Ok([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
     }
 }
 
@@ -1248,6 +1245,9 @@ pub struct Decoder {
     pub(crate) initial_data_complete: bool,
     /// Items or values the decoder could not parse (kept for diagnostics).
     pub errors: Vec<String>,
+    /// Count of corrupt/unreadable items, properties, or chunks recovered by
+    /// skipping or defaulting instead of aborting the session.
+    pub recovered_errors: usize,
     /// Item kinds this decoder does not know. Their length is unknown, so the
     /// rest of that message is skipped, but the session keeps going.
     pub skipped: Vec<u8>,
@@ -1367,7 +1367,10 @@ impl Decoder {
                             holder.append(&mut out);
                             ops.push(RepOp::NetAsset { key, data: holder });
                         }
-                        None => self.errors.push(format!("net asset {key:?}: LZ4 data didn't decode")),
+                        None => {
+                            self.errors.push(format!("net asset {key:?}: LZ4 data didn't decode"));
+                            self.recovered_errors += 1;
+                        }
                     }
                 }
             }
@@ -1401,7 +1404,11 @@ impl Decoder {
     fn data_msg(&mut self, body: &[u8], ops: &mut Vec<RepOp>) -> R<()> {
         let mut c = Cur::new(body);
         while c.left() > 0 && c.peek()? != 0 {
-            self.item(&mut c, ops)?;
+            if let Err(e) = self.item(&mut c, ops) {
+                self.errors.push(format!("packet 0x83: {e:?}"));
+                self.recovered_errors += 1;
+                break;
+            }
         }
         Ok(())
     }
@@ -1631,7 +1638,7 @@ impl Decoder {
                 let stage = c.u8()?;
                 let clen = c.u32()? as usize;
                 let size = c.u32()? as usize;
-                let d = unzstd(c.take(clen)?, size)?;
+                let compressed = c.take(clen)?;
                 if stage != 1 {
                     c.u32()?;
                     let count = c.varint()? as usize;
@@ -1647,8 +1654,19 @@ impl Decoder {
                     self.began = true;
                     ops.push(RepOp::JoinDataBegin);
                 }
+                let d = match unzstd(compressed, size) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        self.errors.push(format!("stage {stage} zstd: {e:?}"));
+                        self.recovered_errors += 1;
+                        return Ok(());
+                    }
+                };
                 if stage == 1 {
-                    self.shared_strings(&d)?;
+                    if let Err(e) = self.shared_strings(&d) {
+                        self.errors.push(format!("stage 1 shared_strings: {e:?}"));
+                        self.recovered_errors += 1;
+                    }
                 } else {
                     let mut buf = self.stage_buf.remove(&stage).unwrap_or_default();
                     buf.extend_from_slice(&d);
@@ -1660,7 +1678,10 @@ impl Decoder {
                     };
                     buf.drain(..used);
                     self.stage_buf.insert(stage, buf);
-                    r.map_err(|e| DecodeError::Bad(format!("stage {stage}: {e:?}")))?;
+                    if let Err(e) = r {
+                        self.errors.push(format!("stage {stage}: {e:?}"));
+                        self.recovered_errors += 1;
+                    }
                 }
             }
             // StreamPrefetchDataInfoItem (Studio 0.748):
@@ -1779,11 +1800,27 @@ impl Decoder {
         if count != 0 {
             let clen = c.u32()? as usize;
             let size = c.u32()? as usize;
-            let d = unzstd(c.take(clen)?, size)?;
-            let used = self
-                .records(&d, Some(count), ops)
-                .map_err(|e| DecodeError::Bad(format!("instance batch: {e:?}")))?;
-            self.shared_strings(&d[used..])?;
+            let compressed = c.take(clen)?;
+            let d = match unzstd(compressed, size) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.errors.push(format!("instance batch zstd: {e:?}"));
+                    self.recovered_errors += 1;
+                    return Ok(());
+                }
+            };
+            match self.records(&d, Some(count), ops) {
+                Ok(used) => {
+                    if let Err(e) = self.shared_strings(&d[used..]) {
+                        self.errors.push(format!("instance batch shared_strings: {e:?}"));
+                        self.recovered_errors += 1;
+                    }
+                }
+                Err(e) => {
+                    self.errors.push(format!("instance batch: {e:?}"));
+                    self.recovered_errors += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -2725,5 +2762,64 @@ mod tests {
         let b = vec![0x29, 2, 0, 0, 0, 1, 0x10, 0, 0, 0, 1, 0, 2];
         let ops = decode_then_marker(&mut dec, b);
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn corrupt_join_data_v2_chunk_recovers_and_preserves_trailing_tag_13() {
+        let mut dec = decoder();
+        // Stage 2 chunk containing garbage zstd payload (not valid zstd), followed
+        // by stage!=1 trailer (u32 0, varint count 0) and TagItem 13 (0x10, u32 13).
+        let bad_zstd = [0xde, 0xad, 0xbe, 0xef];
+        let mut frame = vec![0x16, 2];
+        frame.extend_from_slice(&(bad_zstd.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&32u32.to_le_bytes());
+        frame.extend_from_slice(&bad_zstd);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.push(0); // 0 trailer pairs
+        frame.extend_from_slice(&[0x10, 13, 0, 0, 0, 0]);
+        let ops = dec.decode_frame(packet_id::DATA, &frame);
+        assert!(ops.iter().any(|op| matches!(op, RepOp::JoinDataBegin)));
+        assert!(dec.recovered_errors >= 1);
+        assert!(dec.initial_data_complete, "trailing Tag 13 must still be decoded");
+    }
+
+    #[test]
+    fn corrupt_item_in_data_frame_keeps_valid_ops_before_error() {
+        let mut dec = decoder();
+        // Valid DeleteInstance (0x01, scope 1, id 42) followed by corrupt ChangeProperty
+        // referencing an out-of-range global property index (0xffff).
+        let mut frame = vec![0x01, 0x01];
+        frame.extend_from_slice(&42u32.to_le_bytes());
+        frame.extend_from_slice(&[0x03, 0x01, 42, 0, 0, 0, 0xff, 0xff, 0x01]);
+        let ops = dec.decode_frame(packet_id::DATA, &frame);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0], RepOp::DeleteInstance { id: 42 }));
+        assert_eq!(dec.recovered_errors, 1);
+    }
+
+    #[test]
+    fn unknown_name_index_content_prefix_and_rotation_id_default_recover() {
+        let dec = decoder();
+        let schema = dec.schema.as_ref().unwrap();
+        // 0x31 Name with out-of-range dictionary index (0x80 | 50) -> empty string.
+        let (v, _) = schema.decode_value_bytes(0x31, &[0x80 | 50], false).unwrap();
+        assert_eq!(v, PropValue::String(String::new()));
+        // 0x21 ContentId with out-of-range prefix index -> empty prefix + suffix.
+        let (v, _) = schema.decode_value_bytes(0x21, &[0x20, 0x03, b'a', b'b', b'c'], true).unwrap();
+        assert_eq!(v, PropValue::String("abc".into()));
+        // 0x1a CFrame with unknown basic rotation id 0xfe -> identity rotation.
+        let mut cf = Vec::new();
+        for f in [1.0f32, 2.0, 3.0] {
+            cf.extend_from_slice(&f.to_le_bytes());
+        }
+        cf.push(0xfe);
+        let (v, _) = schema.decode_value_bytes(0x1a, &cf, false).unwrap();
+        assert_eq!(
+            v,
+            PropValue::CFrame {
+                pos: [1.0, 2.0, 3.0],
+                rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            }
+        );
     }
 }

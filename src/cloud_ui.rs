@@ -792,83 +792,135 @@ impl CloudUi {
     ) {
         self.open_error = None;
         self.opening += 1;
-        self.join = Some(crate::join_ui::JoinProgress::new(place));
+        self.join = Some(crate::join_ui::JoinProgress::new(place).with_open_options(version, as_copy));
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {
-            let what = match version {
-                Some(v) => format!("place {place} version {v}"),
-                None => format!("place {place}"),
-            };
-            let _ = tx.send(Msg::Log(Level::Info, format!("Opening {what} from Roblox…")));
-            // A cached Team Create place opens as a copy: the live session
-            // can't be what's on disk.
-            let from_cache = |why: String| -> Option<Opened> {
-                let (mut origin, bytes, path) = cache.load(place, version)?;
-                origin.local_copy = as_copy || origin.team_create == Some(true);
-                Some(Opened {
-                    origin,
-                    bytes,
-                    offline: Some(why),
-                    cache_file: Some(path),
-                })
-            };
-            let Some(a) = a else {
-                let msg = match from_cache("signed out".into()) {
-                    Some(o) => Msg::Opened(Box::new(o)),
-                    None => Msg::OpenFailed(format!("Could not open {what}: {}", Self::signed_out())),
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let what = match version {
+                    Some(v) => format!("place {place} version {v}"),
+                    None => format!("place {place}"),
                 };
-                let _ = tx.send(msg);
-                return;
-            };
-            let refused = |e: &str| e.contains("won't give") || e.contains("has no place");
-            let mut origin = match a.resolve(place) {
-                Ok(o) => o,
-                Err(e) => {
-                    let msg = match (!refused(&e.0)).then(|| from_cache(e.0.clone())).flatten() {
+                let _ = tx.send(Msg::Log(Level::Info, format!("Opening {what} from Roblox…")));
+                // A cached Team Create place opens as a copy: the live session
+                // can't be what's on disk.
+                let from_cache = |why: String| -> Option<Opened> {
+                    let (mut origin, bytes, path) = cache.load(place, version)?;
+                    origin.local_copy = as_copy || origin.team_create == Some(true);
+                    Some(Opened {
+                        origin,
+                        bytes,
+                        offline: Some(why),
+                        cache_file: Some(path),
+                    })
+                };
+                let Some(mut a) = a else {
+                    let msg = match from_cache("signed out".into()) {
                         Some(o) => Msg::Opened(Box::new(o)),
-                        None => Msg::OpenFailed(format!("Could not open {what}: {e}")),
+                        None => Msg::OpenFailed(format!("Could not open {what}: {}", Self::signed_out())),
                     };
                     let _ = tx.send(msg);
                     return;
-                }
-            };
-            let mut st = a.team_create(origin.universe_id);
-            st.enabled = st.enabled.or(origin.team_create);
-            origin.team_create = st.enabled;
-            let _ = tx.send(Msg::Status(origin.universe_id, st.clone()));
-            let download_copy = as_copy || version.is_some();
-            if open_mode(st.enabled, download_copy) == OpenMode::JoinTeamCreate {
-                // Live Team Create sessions count as opened too.
-                let _ = cache.remember(&origin);
-                let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
-                return;
-            }
-            origin.local_copy = download_copy && st.enabled == Some(true);
-            let opened = match a.download(place, version) {
-                Ok((bytes, v)) => {
-                    origin.version = v;
-                    let cache_file = cache.store(&origin, &bytes).ok();
-                    Opened {
-                        origin,
-                        bytes,
-                        offline: None,
-                        cache_file,
-                    }
-                }
-                Err(e) => {
-                    // Roblox refused (no access, no such place): say so. A
-                    // network failure falls back to the cache.
-                    match (!refused(&e.0)).then(|| from_cache(e.0.clone())).flatten() {
-                        Some(o) => o,
-                        None => {
-                            let _ = tx.send(Msg::OpenFailed(format!("Could not open {what}: {e}")));
-                            return;
+                };
+                a.session = a.session.with_timeout(std::time::Duration::from_secs(20));
+                let refused = |e: &str| {
+                    let l = e.to_ascii_lowercase();
+                    l.contains("won't give")
+                        || l.contains("has no place")
+                        || l.contains("http 401")
+                        || l.contains("http 403")
+                        || l.contains("http 404")
+                        || l.contains("unauthorized")
+                        || l.contains("forbidden")
+                };
+                let mut resolved = Err(String::new());
+                for attempt in 0..3u32 {
+                    match a.resolve(place) {
+                        Ok(o) => {
+                            resolved = Ok(o);
+                            break;
+                        }
+                        Err(e) => {
+                            let is_refused = refused(&e.0);
+                            resolved = Err(e.0);
+                            if is_refused || attempt == 2 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1u64 << attempt));
                         }
                     }
                 }
-            };
-            let _ = cache.remember(&opened.origin);
-            let _ = tx.send(Msg::Opened(Box::new(opened)));
+                let mut origin = match resolved {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let msg = match (!refused(&e)).then(|| from_cache(e.clone())).flatten() {
+                            Some(o) => Msg::Opened(Box::new(o)),
+                            None => Msg::OpenFailed(format!("Could not open {what}: {e}")),
+                        };
+                        let _ = tx.send(msg);
+                        return;
+                    }
+                };
+                let mut st = a.team_create(origin.universe_id);
+                st.enabled = st.enabled.or(origin.team_create);
+                origin.team_create = st.enabled;
+                let _ = tx.send(Msg::Status(origin.universe_id, st.clone()));
+                let download_copy = as_copy || version.is_some();
+                if open_mode(st.enabled, download_copy) == OpenMode::JoinTeamCreate {
+                    // Live Team Create sessions count as opened too.
+                    let _ = cache.remember(&origin);
+                    let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
+                    return;
+                }
+                origin.local_copy = download_copy && st.enabled == Some(true);
+                a.session = a.session.with_timeout(std::time::Duration::from_secs(45));
+                let mut downloaded = Err(String::new());
+                for attempt in 0..3u32 {
+                    match a.download(place, version) {
+                        Ok(pair) => {
+                            downloaded = Ok(pair);
+                            break;
+                        }
+                        Err(e) => {
+                            let is_refused = refused(&e.0);
+                            downloaded = Err(e.0);
+                            if is_refused || attempt == 2 {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(1u64 << attempt));
+                        }
+                    }
+                }
+                let opened = match downloaded {
+                    Ok((bytes, v)) => {
+                        origin.version = v;
+                        let cache_file = cache.store(&origin, &bytes).ok();
+                        Opened {
+                            origin,
+                            bytes,
+                            offline: None,
+                            cache_file,
+                        }
+                    }
+                    Err(e) => {
+                        // Roblox refused (no access, no such place): say so. A
+                        // network failure falls back to the cache.
+                        match (!refused(&e)).then(|| from_cache(e.clone())).flatten() {
+                            Some(o) => o,
+                            None => {
+                                let _ = tx.send(Msg::OpenFailed(format!("Could not open {what}: {e}")));
+                                return;
+                            }
+                        }
+                    }
+                };
+                let _ = cache.remember(&opened.origin);
+                let _ = tx.send(Msg::Opened(Box::new(opened)));
+            }));
+            if res.is_err() {
+                let _ = tx.send(Msg::OpenFailed(format!(
+                    "Background loader stopped unexpectedly while opening place {place}; click Retry to try again"
+                )));
+            }
         });
     }
 
@@ -936,6 +988,146 @@ impl CloudUi {
 
     pub fn take_opened(&mut self) -> Option<Opened> {
         self.opened.take()
+    }
+}
+
+/// Resilient Roblox Studio-style decoder for downloaded cloud place bytes:
+/// tries standard `Document::from_place_bytes` first, then falls back to
+/// transparent gzip/zstd decompression, XML control-character sanitization with
+/// unknown-property tolerance, or binary RBXL chunk recovery (trimming trailing
+/// garbage / skipping corrupt non-structural chunks).
+fn decode_place_bytes_resilient(bytes: &[u8], title: &str) -> Result<(Document, Option<String>), String> {
+    match Document::from_place_bytes(bytes, title.to_string()) {
+        Ok(doc) => return Ok((doc, None)),
+        Err(primary_err) => {
+            // 1. Transparent gzip or zstd wrapper around a place file.
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                use std::io::Read;
+                let mut dec = flate2::read::GzDecoder::new(bytes);
+                let mut out = Vec::new();
+                if dec.read_to_end(&mut out).is_ok() {
+                    if let Ok(doc) = Document::from_place_bytes(&out, title.to_string()) {
+                        return Ok((doc, Some("decompressed gzip-wrapped place payload".into())));
+                    }
+                }
+            } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                if let Ok(out) = zstd::stream::decode_all(bytes) {
+                    if let Ok(doc) = Document::from_place_bytes(&out, title.to_string()) {
+                        return Ok((doc, Some("decompressed zstd-wrapped place payload".into())));
+                    }
+                }
+            }
+
+            // 2. Resilient XML (.rbxlx) recovery: strip invalid XML 1.0 control
+            //    chars and decode with unknown-property tolerance.
+            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let first_non_ws = trimmed.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(trimmed.len());
+            if trimmed[first_non_ws..].starts_with(b"<") {
+                let mut sanitized = Vec::with_capacity(trimmed.len());
+                let mut stripped = 0usize;
+                for &b in &trimmed[first_non_ws..] {
+                    if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+                        stripped += 1;
+                    } else {
+                        sanitized.push(b);
+                    }
+                }
+                let opts = rbx_xml::DecodeOptions::new()
+                    .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+                if let Ok(dom) = rbx_xml::from_reader(sanitized.as_slice(), opts) {
+                    let doc = Document::from_play_dom(dom, title.to_string());
+                    let note = if stripped > 0 {
+                        format!("sanitized {stripped} invalid XML control byte(s) and loaded with unknown-property tolerance")
+                    } else {
+                        "loaded XML place with unknown-property tolerance".into()
+                    };
+                    return Ok((doc, Some(note)));
+                }
+            }
+
+            // 3. Resilient Binary (.rbxl) recovery: salvage valid chunks and
+            //    skip corrupt non-structural chunks or trailing garbage.
+            if bytes.starts_with(b"<roblox!\x89\xff\x0d\x0a\x1a\x0a") && bytes.len() >= 32 {
+                if let Some((rebuilt, skipped_chunks)) = salvage_binary_place_chunks(bytes) {
+                    if let Ok(dom) = rbx_binary::from_reader(rebuilt.as_slice()) {
+                        let doc = Document::from_play_dom(dom, title.to_string());
+                        let note = if skipped_chunks > 0 {
+                            format!("skipped {skipped_chunks} corrupt binary chunk(s)")
+                        } else {
+                            "trimmed trailing corrupt bytes after END chunk".into()
+                        };
+                        return Ok((doc, Some(note)));
+                    }
+                }
+            }
+
+            Err(primary_err)
+        }
+    }
+}
+
+/// Walks a Roblox binary (.rbxl) chunk stream and rebuilds a clean stream,
+/// dropping trailing garbage after `END\0` and skipping corrupt compressed
+/// non-structural chunks (`PROP`/`META`/`SSTR`) whose payloads fail to decode.
+fn salvage_binary_place_chunks(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if bytes.len() < 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..32]);
+    let mut pos = 32usize;
+    let mut skipped = 0usize;
+    let mut saw_end = false;
+    while pos + 16 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let comp_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let uncomp_len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().ok()?) as usize;
+        let payload_len = if comp_len == 0 { uncomp_len } else { comp_len };
+        let next = pos.checked_add(16)?.checked_add(payload_len)?;
+        if next > bytes.len() {
+            // Truncated trailing chunk: stop here and append a clean END chunk.
+            skipped += 1;
+            break;
+        }
+        let payload = &bytes[pos + 16..next];
+        if tag == b"END\0" {
+            out.extend_from_slice(&bytes[pos..next]);
+            saw_end = true;
+            pos = next;
+            break;
+        }
+        // Validate compressed non-structural chunks so a single corrupt PROP/META/SSTR
+        // chunk doesn't poison rbx_binary::from_reader.
+        let non_structural = matches!(tag, b"PROP" | b"META" | b"SSTR");
+        let chunk_ok = if comp_len > 0 && non_structural {
+            if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                zstd::stream::decode_all(payload).is_ok_and(|d| d.len() == uncomp_len)
+            } else {
+                // LZ4-compressed chunk: let rbx_binary handle valid ones; only skip
+                // obviously empty/corrupt payloads.
+                !payload.is_empty()
+            }
+        } else {
+            true
+        };
+        if chunk_ok {
+            out.extend_from_slice(&bytes[pos..next]);
+        } else {
+            skipped += 1;
+        }
+        pos = next;
+    }
+    if !saw_end {
+        out.extend_from_slice(b"END\0");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"</roblox>");
+    }
+    if skipped > 0 || pos < bytes.len() {
+        Some((out, skipped))
+    } else {
+        None
     }
 }
 
@@ -1346,8 +1538,11 @@ impl Editor {
         } else {
             origin.name.clone()
         };
-        match Document::from_place_bytes(&bytes, title) {
-            Ok(mut d) => {
+        match decode_place_bytes_resilient(&bytes, &title) {
+            Ok((mut d, recovery_note)) => {
+                if let Some(note) = recovery_note {
+                    self.warn(format!("Recovered broken experience (place {}): {note}", origin.place_id));
+                }
                 apply_cloud_ids(&mut d, Some(&origin), origin.place_id, origin.universe_id);
                 d.cloud = Some(origin.clone());
                 let n = d.dom.descendants().count();
@@ -1397,7 +1592,15 @@ impl Editor {
             Err(e) => {
                 let msg = format!("Place {} was downloaded but could not be read: {e}", origin.place_id);
                 self.error(msg.clone());
-                self.cloud.open_error = Some(msg);
+                self.cloud.open_error = Some(msg.clone());
+                let mut j = crate::join_ui::JoinProgress::new(origin.place_id)
+                    .with_open_options(
+                        (origin.version > 0).then_some(origin.version),
+                        origin.local_copy,
+                    );
+                j.found(origin.universe_id, &origin.name, &origin.experience);
+                j.fail(msg);
+                self.cloud.join = Some(j);
             }
         }
     }
@@ -1801,6 +2004,14 @@ impl Editor {
             }
         }
         // Limit UI work per frame while retaining the stream's batch ordering.
+        if live.document_id.is_none() {
+            let p = live.session.progress();
+            if p.packets > 0 || p.instances > 0 || p.recovered_errors > 0 {
+                if let Some(j) = self.cloud.join.as_mut() {
+                    j.progress(p.packets, p.instances, p.recovered_errors);
+                }
+            }
+        }
         let started = std::time::Instant::now();
         let budget = std::time::Duration::from_millis(if live.backlogged { 60 } else { 12 });
         live.backlogged = true;
@@ -1812,6 +2023,11 @@ impl Editor {
                     break;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if live.document_id.is_none() {
+                        if let Some(j) = self.cloud.join.as_mut() {
+                            j.fail("Team Create connection ended unexpectedly before finishing the download; click Retry or Open Local Copy".into());
+                        }
+                    }
                     self.warn("Team Create connection ended"); self.note_live_ended(&live, "the connection ended"); self.report_live_loss(&live); keep = false; break;
                 }
             };

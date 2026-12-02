@@ -22,9 +22,11 @@ use crate::app::{Editor, Harness, Tab};
 use crate::panels::{Home, Panels, Popped};
 use crate::studio_ui::{RibbonTab, RunType};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// How often a changed layout is written while running (and on exit).
 const SAVE_EVERY: Duration = Duration::from_secs(2);
+/// Minimum interval between full JSON change checks in `Saver::tick`.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SavedTab {
@@ -207,11 +209,32 @@ pub fn enabled(h: &Harness) -> bool {
     h.plain() && !window_arg && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
 }
 
+/// Migrates an older saved layout to the current schema version.
+///
+/// v2 -> v3 resets the dock tree, saved homes, popped windows, and minimized tray so
+/// upgraded users automatically receive the organized default dock layout (Explorer/Toolbox
+/// top-left, Output bottom-left, Properties/Asset Manager right, RuANIMATOR bottom), while
+/// preserving all user preferences (zoom, grid, snapping, dragger, joystick, virtual mouse,
+/// window geometry) and future user rearrangements.
+pub fn migrate_layout(mut layout: Layout) -> Option<Layout> {
+    match layout.version {
+        VERSION => Some(layout),
+        2 => {
+            layout.version = VERSION;
+            layout.dock = None;
+            layout.homes.clear();
+            layout.popped.clear();
+            layout.minimized.clear();
+            Some(layout)
+        }
+        _ => None,
+    }
+}
+
 pub fn load() -> Option<Layout> {
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<Layout>(&text) {
-        Ok(l) if l.version == VERSION => Some(l),
-        Ok(_) => None,
+        Ok(l) => migrate_layout(l),
         Err(e) => {
             eprintln!("rustudio: ignoring {}: {e}", path().display());
             None
@@ -412,15 +435,19 @@ pub struct Saver {
     last: Option<String>,
     /// When the file was last written.
     written: Instant,
+    /// When `tick()` last serialized the layout to check for changes.
+    last_check: Instant,
     /// The last un-maximized, windowed geometry (what to restore to).
     normal: Option<WindowGeom>,
 }
 
 impl Saver {
     pub fn new(loaded: Option<&Layout>) -> Self {
+        let now = Instant::now();
         Saver {
             last: loaded.and_then(|l| serde_json::to_string_pretty(l).ok()),
-            written: Instant::now() - SAVE_EVERY,
+            written: now - SAVE_EVERY,
+            last_check: now - CHECK_EVERY,
             normal: loaded.and_then(|l| l.window),
         }
     }
@@ -436,6 +463,10 @@ impl Saver {
         ed: &Editor,
     ) {
         self.track_window(ctx);
+        if self.last_check.elapsed() < CHECK_EVERY {
+            return;
+        }
+        self.last_check = Instant::now();
         let text = self.text(dock, panels, mobile_windows, ed);
         if self.last.as_deref() == Some(text.as_str()) {
             return;
@@ -641,5 +672,28 @@ mod tests {
         assert!(layout.panels(&main).popped.is_empty());
         let old: Layout = serde_json::from_str(r#"{"version":1,"zoom":1.25}"#).unwrap();
         assert!(old.popped.is_empty() && old.homes.is_empty());
+        assert!(migrate_layout(old).is_none());
+    }
+
+    #[test]
+    fn v2_layout_migrates_to_v3_preserving_preferences() {
+        let mut homes = HashMap::new();
+        homes.insert("output".into(), Home::With(vec!["explorer".into()]));
+        let v2 = Layout {
+            version: 2,
+            dock: Some(saved_dock(&default_dock())),
+            homes,
+            zoom: Some(1.35),
+            show_grid: Some(false),
+            minimized: vec![SavedTab::Output],
+            ..Default::default()
+        };
+        let migrated = migrate_layout(v2).expect("v2 should migrate to v3");
+        assert_eq!(migrated.version, VERSION);
+        assert!(migrated.dock.is_none(), "v2 dock should reset to organized default");
+        assert!(migrated.homes.is_empty());
+        assert!(migrated.minimized.is_empty());
+        assert_eq!(migrated.zoom, Some(1.35));
+        assert_eq!(migrated.show_grid, Some(false));
     }
 }

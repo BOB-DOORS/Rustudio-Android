@@ -67,8 +67,21 @@ pub struct QuicTarget {
     cert_hashes: Vec<[u8; 32]>,
 }
 
+/// Bounded timeout for establishing the QUIC/TLS handshake to a single relay.
+pub const QUIC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl QuicTarget {
     pub fn from_join(js: &JoinScript) -> Result<QuicTarget> {
+        Self::all_from_join(js)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| NetError::JoinScript("no usable QUIC endpoint".into()))
+    }
+
+    /// Returns all candidate QUIC targets (each UDMUX relay in order, or direct
+    /// RCC if no UDMUX relays were provided) so the caller can fail over if one
+    /// relay is unreachable or stalls during handshake.
+    pub fn all_from_join(js: &JoinScript) -> Result<Vec<QuicTarget>> {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD;
         let port = js
@@ -78,13 +91,6 @@ impl QuicTarget {
             .machine_address
             .parse()
             .map_err(|_| NetError::JoinScript("MachineAddress is not IPv4".into()))?;
-        let relay_ip: std::net::IpAddr = match js.udmux_endpoints.first() {
-            Some(e) => e
-                .address
-                .parse()
-                .map_err(|_| NetError::JoinScript("bad UDMUX address".into()))?,
-            None => std::net::IpAddr::V4(rcc_ip),
-        };
         let tok = b64
             .decode(js.net_stack_token_value.expose())
             .map_err(|_| NetError::JoinScript("NetStackTokenValue is not base64".into()))?;
@@ -92,7 +98,7 @@ impl QuicTarget {
             .as_slice()
             .try_into()
             .map_err(|_| NetError::JoinScript(format!("NetStackTokenValue is {} bytes, not 16", tok.len())))?;
-        let cert_hashes = js
+        let cert_hashes: Vec<[u8; 32]> = js
             .net_stack_config
             .as_ref()
             .map(|c| {
@@ -102,12 +108,29 @@ impl QuicTarget {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(QuicTarget {
-            relay: std::net::SocketAddr::new(relay_ip, port),
-            rcc: (rcc_ip, port),
-            token,
-            cert_hashes,
-        })
+        let mut relays: Vec<std::net::SocketAddr> = Vec::new();
+        for e in &js.udmux_endpoints {
+            let ip: std::net::IpAddr = e
+                .address
+                .parse()
+                .map_err(|_| NetError::JoinScript("bad UDMUX address".into()))?;
+            let addr = std::net::SocketAddr::new(ip, if e.port != 0 { e.port } else { port });
+            if !relays.contains(&addr) {
+                relays.push(addr);
+            }
+        }
+        if relays.is_empty() {
+            relays.push(std::net::SocketAddr::new(std::net::IpAddr::V4(rcc_ip), port));
+        }
+        Ok(relays
+            .into_iter()
+            .map(|relay| QuicTarget {
+                relay,
+                rcc: (rcc_ip, port),
+                token,
+                cert_hashes: cert_hashes.clone(),
+            })
+            .collect())
     }
 }
 
@@ -167,6 +190,14 @@ pub const ALPN: &[u8] = b"rbx-rtcio";
 pub async fn connect_quic(
     t: &QuicTarget,
 ) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+    connect_quic_with_timeout(t, QUIC_CONNECT_TIMEOUT).await
+}
+
+/// Like [`connect_quic`], with an explicit bounded handshake timeout.
+pub async fn connect_quic_with_timeout(
+    t: &QuicTarget,
+    timeout: std::time::Duration,
+) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
     use std::sync::Arc;
     let provider = rustls::crypto::ring::default_provider();
     let algs = provider.signature_verification_algorithms;
@@ -216,10 +247,18 @@ pub async fn connect_quic(
     .map_err(|e| NetError::Other(format!("endpoint: {e}")))?;
     ep.set_default_client_config(cfg);
     let server_name = t.rcc.0.to_string();
-    let conn = ep
+    let connecting = ep
         .connect(t.relay, &server_name)
-        .map_err(|e| NetError::Other(format!("connect: {e}")))?
+        .map_err(|e| NetError::Other(format!("connect: {e}")))?;
+    let conn = tokio::time::timeout(timeout, connecting)
         .await
+        .map_err(|_| {
+            NetError::Other(format!(
+                "QUIC handshake to {} timed out after {}s",
+                t.relay,
+                timeout.as_secs()
+            ))
+        })?
         .map_err(|e| NetError::Other(format!("QUIC handshake: {e}")))?;
     Ok((ep, conn, sock))
 }
@@ -324,5 +363,49 @@ mod tests {
         let p = DialPlan::from_join(&js);
         assert_eq!(p.choice, TransportChoice::RbxTransport);
         assert_eq!(p.port, 2000);
+    }
+
+    #[test]
+    fn quic_target_all_from_join_collects_multiple_relays() {
+        let js = JoinScript::parse(
+            r#"{"MachineAddress":"10.1.2.3","ServerPort":100,"NetStackPort":64852,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"128.116.63.33","Port":64852},{"Address":"128.116.63.34","Port":64853}],
+                "NetStackConfig":"{\"pubKey\":\"\",\"port\":64852,\"caps\":\"\",\"certHashes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]}"}"#,
+        )
+        .unwrap();
+        let all = QuicTarget::all_from_join(&js).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].relay.to_string(), "128.116.63.33:64852");
+        assert_eq!(all[1].relay.to_string(), "128.116.63.34:64853");
+    }
+
+    #[test]
+    fn connect_quic_with_timeout_bounds_unresponsive_peer() {
+        let js = JoinScript::parse(
+            r#"{"MachineAddress":"127.0.0.1","ServerPort":100,"NetStackPort":65432,
+                "NetStackTokenValue":"MDEyMzQ1Njc4OWFiY2RlZg==",
+                "UdmuxEndpoints":[{"Address":"127.0.0.1","Port":65432}],
+                "NetStackConfig":"{\"pubKey\":\"\",\"port\":65432,\"caps\":\"\",\"certHashes\":[\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"]}"}"#,
+        )
+        .unwrap();
+        let target = QuicTarget::from_join(&js).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = rt
+            .block_on(connect_quic_with_timeout(
+                &target,
+                std::time::Duration::from_millis(80),
+            ))
+            .err()
+            .expect("must fail against silent port");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(
+            err.to_string().contains("timed out") || err.to_string().contains("QUIC handshake"),
+            "{err}"
+        );
     }
 }

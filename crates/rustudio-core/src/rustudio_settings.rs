@@ -1828,6 +1828,24 @@ pub fn set_active_theme(id: &str) {
     }
 }
 
+/// Last app version whose post-update changelog the user has seen/dismissed.
+pub fn last_seen_version() -> Option<String> {
+    saved("last_seen_version")
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
+}
+
+/// Persists the last app version seen by the user (suppresses re-showing the
+/// post-update changelog on subsequent launches of the same version).
+pub fn set_last_seen_version(version: &str) {
+    let v = version.trim();
+    if v.is_empty() {
+        set("last_seen_version", None);
+    } else {
+        set("last_seen_version", Some(Value::String(v.to_string())));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2242,6 +2260,16 @@ mod tests {
         assert_eq!(file_for(true, true, None), None);
         assert_eq!(file_for(false, true, Some("/x.json".into())), None);
         assert_eq!(file_for(false, false, Some("/x.json".into())), Some(PathBuf::from("/x.json")));
+    }
+
+    #[test]
+    fn last_seen_version_persists() {
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
+        set_last_seen_version("1.0.9-r5");
+        assert_eq!(last_seen_version().as_deref(), Some("1.0.9-r5"));
+        set_last_seen_version("");
+        assert_eq!(last_seen_version(), None);
     }
 
     #[test]

@@ -423,6 +423,7 @@ pub enum PendingAction {
 pub struct RustudioApp {
     watchdog: crate::frame_watchdog::Watchdog,
     updater: crate::update::Updater,
+    changelog_screen: crate::changelog_screen::ChangelogScreen,
     crash_dialog: crate::crash_dialog::CrashDialogState,
     pub(crate) last_ui_frame: Option<Instant>,
     last_plugin_tick: Instant,
@@ -809,6 +810,27 @@ impl RustudioApp {
         RustudioApp {
             watchdog: crate::frame_watchdog::Watchdog::new(egui_ctx.clone()),
             updater: crate::update::Updater::start(),
+            changelog_screen: {
+                let current_ver = env!("CARGO_PKG_VERSION");
+                let last_seen = rustudio_core::rustudio_settings::last_seen_version();
+                let has_prior = crate::changelog_screen::has_existing_user_data();
+                if !crate::changelog_screen::should_show_post_update_changelog(
+                    last_seen.as_deref(),
+                    current_ver,
+                    has_prior,
+                ) {
+                    if last_seen.is_none() {
+                        rustudio_core::rustudio_settings::set_last_seen_version(current_ver);
+                    }
+                    crate::changelog_screen::ChangelogScreen::hidden()
+                } else {
+                    crate::changelog_screen::ChangelogScreen::start(
+                        last_seen.as_deref(),
+                        current_ver,
+                        has_prior,
+                    )
+                }
+            },
             crash_dialog: crate::crash_dialog::CrashDialogState::from_pending_crash(),
             last_ui_frame: None,
             last_plugin_tick: Instant::now(),
@@ -5235,6 +5257,14 @@ impl RustudioApp {
             if let crate::update::Action::Restart = self.updater.show(&ctx) {
                 ed.request(PendingAction::Restart);
             }
+            if self.changelog_screen.is_visible() {
+                ed.game.touch.zones.ui.push(ctx.content_rect());
+            }
+            if let crate::changelog_screen::ChangelogAction::Finished =
+                self.changelog_screen.show(&ctx)
+            {
+                rustudio_core::rustudio_settings::set_last_seen_version(env!("CARGO_PKG_VERSION"));
+            }
         }
         ed.game.frame_no += 1;
         if ed.game.frame_no >= 4 {
@@ -5605,7 +5635,7 @@ impl RustudioApp {
                             RichText::new("rustudio")
                                 .size(14.0)
                                 .strong()
-                                .color(egui::Color32::WHITE),
+                                .color(theme::current().text),
                         );
                         ui.add_space(6.0);
                         ed.studio_menu_bar(ui);

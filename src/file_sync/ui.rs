@@ -19,7 +19,6 @@
 //! - Log: Output's look and filter bar.
 
 use egui::{Align, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use rustudio_engine::theme;
 
 use super::diff::{self, Row};
 use super::plan::{Line, MapRow};
@@ -61,10 +60,10 @@ fn ago(t: std::time::Instant) -> String {
 
 fn status_color(s: Status) -> Color32 {
     match s {
-        Status::Off => theme::TEXT_DIM,
+        Status::Off => crate::studio_ui::theme::current().text_dim,
         Status::Synced => GREEN,
-        Status::Pending => theme::WARN,
-        Status::Error => theme::ERROR,
+        Status::Pending => crate::studio_ui::theme::current().warning,
+        Status::Error => crate::studio_ui::theme::current().danger,
     }
 }
 
@@ -77,7 +76,7 @@ fn letter(kind: &str) -> (&'static str, Color32) {
     match kind {
         "create" => ("A", ADD),
         "set" => ("M", MOD),
-        "replace" => ("R", theme::WARN),
+        "replace" => ("R", crate::studio_ui::theme::current().warning),
         _ => ("D", DEL),
     }
 }
@@ -270,11 +269,11 @@ impl Editor {
                     Some(p) => format!("Attach {}", project_label(&p)),
                     None => "Attach…".into(),
                 };
-                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(theme::ACCENT));
+                let r = ui.add_enabled(blocked.is_none(), egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(crate::studio_ui::theme::current().accent));
                 r.on_disabled_hover_text(blocked.map(|b| format!("Can't attach now: {b}")).unwrap_or_default()).clicked()
             }
             Action::Apply => {
-                let r = accent_button(ui, "Apply", if live { LIVE } else { theme::ACCENT });
+                let r = accent_button(ui, "Apply", if live { LIVE } else { crate::studio_ui::theme::current().accent });
                 let r = if live { r.on_hover_text("Applies to the live Team Create place: every collaborator gets it") } else { r };
                 r.clicked()
             }
@@ -295,14 +294,14 @@ impl Editor {
         let (col, text) = self.file_sync_status_text();
         let waiting = self.file_sync.pending.as_ref().map(|p| p.lines.len()).unwrap_or(0);
         let label = if waiting > 0 { format!("File Sync {waiting}") } else { "File Sync".into() };
-        let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), theme::TEXT);
+        let galley = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), crate::studio_ui::theme::current().text);
         let size = Vec2::new(galley.size().x + 26.0, 24.0);
         let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-        let bg = if self.file_sync.popover { theme::ACTIVE_TAB } else if resp.hovered() { theme::HOVER_BG } else { Color32::TRANSPARENT };
+        let bg = if self.file_sync.popover { crate::studio_ui::theme::current().tab_active } else if resp.hovered() { crate::studio_ui::theme::current().hover } else { Color32::TRANSPARENT };
         ui.painter().rect_filled(r, 4.0, bg);
-        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, theme::DIVIDER), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, crate::studio_ui::theme::current().divider), egui::StrokeKind::Inside);
         ui.painter().circle_filled(egui::pos2(r.min.x + 10.0, r.center().y), 4.0, col);
-        ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - galley.size().y / 2.0), galley, theme::TEXT);
+        ui.painter().galley(egui::pos2(r.min.x + 18.0, r.center().y - galley.size().y / 2.0), galley, crate::studio_ui::theme::current().text);
         self.ui_rects.insert("filesync.button", r);
         let resp = if self.file_sync.popover { resp } else { resp.on_hover_text(format!("File Sync: {text}")) };
         if resp.clicked() {
@@ -347,9 +346,9 @@ impl Editor {
                         ui.painter().circle_filled(r.center(), 4.0, status_color(status));
                         ui.label(RichText::new(&word).strong());
                         if let Some(a) = &self.file_sync.att {
-                            ui.label(RichText::new(&a.st.name).color(theme::TEXT_DIM)).on_hover_text(self.file_sync_details());
+                            ui.label(RichText::new(&a.st.name).color(crate::studio_ui::theme::current().text_dim)).on_hover_text(self.file_sync_details());
                         } else if let Some(p) = &self.project {
-                            ui.label(RichText::new(&p.name).color(theme::TEXT_DIM)).on_hover_text(p.file.display().to_string());
+                            ui.label(RichText::new(&p.name).color(crate::studio_ui::theme::current().text_dim)).on_hover_text(p.file.display().to_string());
                         }
                     });
                     if action == Action::ShowFolder {
@@ -357,13 +356,13 @@ impl Editor {
                             egui::Label::new(
                                 RichText::new("This place was opened from its project folder, so the files are the truth: edits sync both ways and Ctrl+S writes them. File Sync isn't needed.")
                                     .size(12.0)
-                                    .color(theme::TEXT_DIM),
+                                    .color(crate::studio_ui::theme::current().text_dim),
                             )
                             .wrap(),
                         );
                     }
                     if let (None, Some(e)) = (&self.file_sync.att, &self.file_sync.error) {
-                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::ERROR)).wrap());
+                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(crate::studio_ui::theme::current().danger)).wrap());
                     }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -382,7 +381,7 @@ impl Editor {
                     if action == Action::Attach {
                         if !recent.is_empty() {
                             ui.add_space(4.0);
-                            ui.label(RichText::new("Recent projects").size(11.5).color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Recent projects").size(11.5).color(crate::studio_ui::theme::current().text_dim));
                             for p in &recent {
                                 let name = project_label(p);
                                 let r = ui.add_enabled(
@@ -443,7 +442,7 @@ impl Editor {
             ui.label(RichText::new("Live place: changes will be sent to the server without asking. Continue?").strong());
             if deletes_ask {
                 ui.add_space(2.0);
-                ui.label(RichText::new("Deletes still ask first (Safety › Ask Before Deletes).").size(12.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new("Deletes still ask first (Safety › Ask Before Deletes).").size(12.0).color(crate::studio_ui::theme::current().text_dim));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -451,7 +450,7 @@ impl Editor {
                     if ui.button("Cancel").clicked() {
                         answer = Some(false);
                     }
-                    if accent_button(ui, "Continue", theme::ACCENT).clicked() {
+                    if accent_button(ui, "Continue", crate::studio_ui::theme::current().accent).clicked() {
                         answer = Some(true);
                     }
                 });
@@ -542,13 +541,13 @@ impl Editor {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 4.0, status_color(status));
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(&word).size(13.0).color(if status == Status::Off { theme::TEXT } else { status_color(status) })).truncate());
+                ui.add(egui::Label::new(RichText::new(&word).size(13.0).color(if status == Status::Off { crate::studio_ui::theme::current().text } else { status_color(status) })).truncate());
                 if let Some(a) = &self.file_sync.att {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(&a.st.name).size(13.0).color(theme::TEXT_DIM)).truncate()).on_hover_text(self.file_sync_details());
+                    ui.add(egui::Label::new(RichText::new(&a.st.name).size(13.0).color(crate::studio_ui::theme::current().text_dim)).truncate()).on_hover_text(self.file_sync_details());
                 } else if let Some(p) = &self.project {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(&p.name).size(13.0).color(theme::TEXT_DIM)).truncate()).on_hover_text(p.file.display().to_string());
+                    ui.add(egui::Label::new(RichText::new(&p.name).size(13.0).color(crate::studio_ui::theme::current().text_dim)).truncate()).on_hover_text(p.file.display().to_string());
                 }
             });
         });
@@ -556,7 +555,7 @@ impl Editor {
         if let (None, Some(e)) = (&self.file_sync.att, &self.file_sync.error) {
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
-                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(theme::ERROR)).wrap());
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(crate::studio_ui::theme::current().danger)).wrap());
             });
             ui.add_space(4.0);
         }
@@ -597,7 +596,7 @@ impl Editor {
         let mut tab = fs.tab;
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
         // The labels fit the panel: the gaps shrink first, then the type.
-        let width = |px: f32| tabs.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.clone(), FontId::proportional(px), theme::TEXT).size().x + 8.0).sum::<f32>();
+        let width = |px: f32| tabs.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.clone(), FontId::proportional(px), crate::studio_ui::theme::current().text).size().x + 8.0).sum::<f32>();
         let (mut px, mut gap) = (12.5, 12.0);
         let room = row.width() - 8.0;
         if width(px) + gap * 3.0 > room {
@@ -609,13 +608,13 @@ impl Editor {
         let mut x = row.min.x + 8.0;
         for (t, label) in tabs {
             let on = tab == t;
-            let galley = ui.painter().layout_no_wrap(label, FontId::proportional(px), theme::TEXT);
+            let galley = ui.painter().layout_no_wrap(label, FontId::proportional(px), crate::studio_ui::theme::current().text);
             let r = Rect::from_min_size(Pos2::new(x - 4.0, row.min.y), Vec2::new(galley.size().x + 8.0, row.height()));
             let resp = ui.interact(r, egui::Id::new(("filesync_tab", t as u8)), Sense::click());
-            let c = if on || resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+            let c = if on || resp.hovered() { crate::studio_ui::theme::current().text } else { crate::studio_ui::theme::current().text_dim };
             ui.painter().galley(Pos2::new(x, row.center().y - galley.size().y / 2.0), galley, c);
             if on {
-                ui.painter().line_segment([Pos2::new(r.min.x, row.max.y - 1.0), Pos2::new(r.max.x, row.max.y - 1.0)], Stroke::new(2.0, theme::SELECT));
+                ui.painter().line_segment([Pos2::new(r.min.x, row.max.y - 1.0), Pos2::new(r.max.x, row.max.y - 1.0)], Stroke::new(2.0, crate::studio_ui::theme::current().selection));
             }
             if resp.clicked() {
                 tab = t;
@@ -635,7 +634,7 @@ impl Editor {
                     egui::Label::new(
                         RichText::new("This place was opened from its project folder: the files are the truth, edits sync both ways and Ctrl+S writes them. Nothing to attach.")
                             .size(12.5)
-                            .color(theme::TEXT_DIM),
+                            .color(crate::studio_ui::theme::current().text_dim),
                     )
                     .wrap(),
                 );
@@ -656,12 +655,12 @@ impl Editor {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
             let painter = ui.painter_at(rect);
             if resp.hovered() {
-                painter.rect_filled(rect, 0.0, theme::HOVER_BG);
+                painter.rect_filled(rect, 0.0, crate::studio_ui::theme::current().hover);
             }
             let x0 = rect.min.x + 4.0;
             if script {
                 let tri = Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0));
-                rustudio_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, theme::TEXT_DIM);
+                rustudio_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, crate::studio_ui::theme::current().text_dim);
             }
             let (ch, col) = letter(l.kind);
             painter.text(Pos2::new(x0 + 19.0, rect.center().y), egui::Align2::CENTER_CENTER, ch, FontId::new(11.5, egui::FontFamily::Name("mono-bold".into())), col);
@@ -670,7 +669,7 @@ impl Editor {
             if let Some(prop) = l.prop.as_ref().filter(|p| *p != "Source") {
                 name += &format!(".{prop}");
             }
-            let name_end = painter.text(Pos2::new(x0 + 48.0, rect.center().y), egui::Align2::LEFT_CENTER, &name, FontId::proportional(13.0), if l.kind == "delete unknown" || l.kind == "delete" { theme::TEXT_DIM } else { theme::TEXT }).max.x;
+            let name_end = painter.text(Pos2::new(x0 + 48.0, rect.center().y), egui::Align2::LEFT_CENTER, &name, FontId::proportional(13.0), if l.kind == "delete unknown" || l.kind == "delete" { crate::studio_ui::theme::current().text_dim } else { crate::studio_ui::theme::current().text }).max.x;
             let mut right = rect.max.x - 6.0;
             if let (true, Some(old), Some(new)) = (script, &l.old, &l.new) {
                 let (plus, minus) = diff::stat(&diff::diff(old, new, 0));
@@ -678,7 +677,7 @@ impl Editor {
                 right = r.min.x - 4.0;
                 painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER, format!("+{plus}"), FontId::proportional(11.5), ADD);
             } else if l.instances > 1 {
-                painter.text(Pos2::new(name_end + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{} inside", l.instances - 1), FontId::proportional(11.5), theme::TEXT_DIM);
+                painter.text(Pos2::new(name_end + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, format!("{} inside", l.instances - 1), FontId::proportional(11.5), crate::studio_ui::theme::current().text_dim);
             }
             let file = l.file.as_ref().and_then(|f| self.file_sync.att.as_ref().map(|a| a.rel(f)));
             let what = match l.kind {
@@ -705,10 +704,10 @@ impl Editor {
                     }
                     budget -= 1;
                     let (t, fg, bg) = match r {
-                        Row::Same(t) => (format!("  {t}"), theme::TEXT_DIM, Color32::TRANSPARENT),
+                        Row::Same(t) => (format!("  {t}"), crate::studio_ui::theme::current().text_dim, Color32::TRANSPARENT),
                         Row::Add(t) => (format!("+ {t}"), ADD, ADD_BG),
                         Row::Del(t) => (format!("- {t}"), DEL, DEL_BG),
-                        Row::Fold(k) => (format!("  ⋯ {k} unchanged"), theme::TEXT_DIM, Color32::TRANSPARENT),
+                        Row::Fold(k) => (format!("  ⋯ {k} unchanged"), crate::studio_ui::theme::current().text_dim, Color32::TRANSPARENT),
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
                     let painter = ui.painter_at(r);
@@ -738,7 +737,7 @@ impl Editor {
             ui.allocate_ui_with_layout(Vec2::new(w, ROW_H), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_min_size(Vec2::new(w, ROW_H));
                 ui.add_space(14.0);
-                ui.label(RichText::new("!").font(FontId::new(11.5, egui::FontFamily::Name("mono-bold".into()))).color(theme::ERROR));
+                ui.label(RichText::new("!").font(FontId::new(11.5, egui::FontFamily::Name("mono-bold".into()))).color(crate::studio_ui::theme::current().danger));
                 ui.add_space(6.0);
                 let class = self.game.doc.class_of(r).map(|c| c.to_string()).unwrap_or_default();
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -782,7 +781,7 @@ impl Editor {
             let field_w = v.width() - 26.0;
             let mut field = egui::TextEdit::singleline(&mut self.file_sync.pick).hint_text("default.project.json").desired_width(field_w).font(FontId::proportional(FONT));
             if !ok {
-                field = field.text_color(theme::WARN);
+                field = field.text_color(crate::studio_ui::theme::current().warning);
             }
             ui.add(field);
             let more = ui.add(egui::Button::new("⋯").min_size(Vec2::new(22.0, 18.0)));
@@ -848,28 +847,28 @@ impl Editor {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
             let painter = ui.painter_at(rect);
             let x0 = rect.min.x + 4.0;
-            rustudio_engine::ti::paint(&painter, Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0)), "caret-down-filled", theme::TEXT_DIM);
+            rustudio_engine::ti::paint(&painter, Rect::from_center_size(Pos2::new(x0 + 6.0, rect.center().y), Vec2::splat(12.0)), "caret-down-filled", crate::studio_ui::theme::current().text_dim);
             crate::icons::paint_class_icon(&painter, Rect::from_center_size(Pos2::new(x0 + 22.0, rect.center().y), Vec2::splat(16.0)), &service);
-            painter.text(Pos2::new(x0 + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, &service, FontId::proportional(13.0), theme::TEXT);
+            painter.text(Pos2::new(x0 + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, &service, FontId::proportional(13.0), crate::studio_ui::theme::current().text);
             for m in rows {
                 let rest = m.place.strip_prefix(&service).unwrap_or(&m.place).trim_start_matches('.');
                 let depth = 1 + rest.matches('.').count();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::hover());
                 let painter = ui.painter_at(rect);
                 if resp.hovered() {
-                    painter.rect_filled(rect, 0.0, theme::HOVER_BG);
+                    painter.rect_filled(rect, 0.0, crate::studio_ui::theme::current().hover);
                 }
                 let x0 = rect.min.x + 4.0 + depth as f32 * INDENT;
                 crate::icons::paint_class_icon(&painter, Rect::from_center_size(Pos2::new(x0 + 22.0, rect.center().y), Vec2::splat(16.0)), &m.class);
-                let name_end = painter.text(Pos2::new(x0 + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, leaf(rest), FontId::proportional(13.0), if m.has { theme::TEXT } else { theme::TEXT_DIM }).max.x;
+                let name_end = painter.text(Pos2::new(x0 + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, leaf(rest), FontId::proportional(13.0), if m.has { crate::studio_ui::theme::current().text } else { crate::studio_ui::theme::current().text_dim }).max.x;
                 let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
-                painter.circle_filled(dot, 3.5, if m.has { GREEN } else { theme::WARN });
-                let disk = painter.layout_no_wrap(m.disk.clone(), FontId::proportional(12.0), theme::TEXT_DIM);
+                painter.circle_filled(dot, 3.5, if m.has { GREEN } else { crate::studio_ui::theme::current().warning });
+                let disk = painter.layout_no_wrap(m.disk.clone(), FontId::proportional(12.0), crate::studio_ui::theme::current().text_dim);
                 let room = dot.x - 10.0 - (name_end + 12.0);
                 if room > 30.0 {
                     let clip = Rect::from_min_max(Pos2::new(name_end + 12.0, rect.min.y), Pos2::new(dot.x - 10.0, rect.max.y));
                     let x = (clip.max.x - disk.size().x).max(clip.min.x);
-                    ui.painter_at(clip).galley(Pos2::new(x, rect.center().y - disk.size().y / 2.0), disk, theme::TEXT_DIM);
+                    ui.painter_at(clip).galley(Pos2::new(x, rect.center().y - disk.size().y / 2.0), disk, crate::studio_ui::theme::current().text_dim);
                 }
                 resp.on_hover_text(format!(
                     "{} ← {}\n{} file{}{}",
@@ -1008,7 +1007,7 @@ impl Editor {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (r, c) = ui.allocate_exact_size(Vec2::new(24.0, 20.0), Sense::click());
-                rustudio_engine::ti::paint(ui.painter(), r.shrink(2.0), "clear-all", theme::TEXT);
+                rustudio_engine::ti::paint(ui.painter(), r.shrink(2.0), "clear-all", crate::studio_ui::theme::current().text);
                 clear = c.on_hover_text("Clear the log").clicked();
                 ui.add(egui::TextEdit::singleline(&mut text).hint_text("Filter...").desired_width((ui.available_width() - 4.0).clamp(60.0, 240.0)));
             });
@@ -1038,19 +1037,19 @@ impl Editor {
             let col = match (e.level, e.ok) {
                 (LogLevel::Error, _) | (_, Some(false)) => crate::output_panel::ERROR,
                 (LogLevel::Warn, _) => crate::output_panel::WARN,
-                (LogLevel::Verbose, _) => theme::TEXT_DIM,
+                (LogLevel::Verbose, _) => crate::studio_ui::theme::current().text_dim,
                 _ if e.file.is_some() => crate::output_panel::PRINT,
                 _ => crate::output_panel::INFO,
             };
             let mut job = egui::text::LayoutJob::default();
             let fmt = |c: Color32| egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() };
-            job.append(&format!("{}  ", e.at), 0.0, fmt(theme::TEXT_DIM));
+            job.append(&format!("{}  ", e.at), 0.0, fmt(crate::studio_ui::theme::current().text_dim));
             job.append(&e.text, 0.0, fmt(col));
             if let Some(f) = &e.file {
-                job.append(&format!("  {f}"), 0.0, fmt(theme::TEXT_DIM));
+                job.append(&format!("  {f}"), 0.0, fmt(crate::studio_ui::theme::current().text_dim));
             }
             if let Some(s) = &e.status {
-                job.append(&format!("  [{s}]"), 0.0, fmt(if e.ok == Some(false) { crate::output_panel::ERROR } else { theme::TEXT_DIM }));
+                job.append(&format!("  [{s}]"), 0.0, fmt(if e.ok == Some(false) { crate::output_panel::ERROR } else { crate::studio_ui::theme::current().text_dim }));
             }
             ui.horizontal(|ui| {
                 ui.add_space(4.0);

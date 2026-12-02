@@ -16,7 +16,7 @@ use crate::rtcio::{self, lane_tag, CH_CONTROL0, CH_PING, CH_REPLICATION, TAG_CTR
 use crate::sessioncrypto::Hello;
 use crate::transport::{connect_quic, QuicTarget};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,6 +51,20 @@ fn initial_stream_request(schema: &Schema, player: u64) -> std::result::Result<V
 const BATCH_SIZE: usize = 512;
 const MAX_FRAME_SIZE: usize = 64 << 20;
 const QUIET_PERIOD: Duration = Duration::from_millis(1500);
+/// Bounded timeout for opening QUIC channels and sending the initial handshake.
+const LANE_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for reading a new incoming QUIC stream's channel header.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout waiting for the server to send NEW_SCHEMA after handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+/// If schema + instances/services arrived and the stream goes completely quiet
+/// for this long without a completion tag (e.g. broken/corrupt place), enter
+/// the place cleanly instead of hanging forever on "Downloading...".
+const RECEIVING_STALL_COMPLETE: Duration = Duration::from_secs(12);
+/// Hard stall timeout when schema arrived but zero instances/services arrived.
+const RECEIVING_HARD_STALL: Duration = Duration::from_secs(30);
+/// Maximum total connection attempts for transient connect/handshake stalls.
+const MAX_JOIN_ATTEMPTS: u32 = 3;
 /// Edits written to the replication stream per 20 ms tick, at most: a
 /// plugin's burst (hundreds of creates, megabytes of Source) goes out over
 /// several ticks, so pings and replication control keep their turn.
@@ -159,11 +173,28 @@ impl LiveEdit {
     }
 }
 
+/// Live download counters exposed via [`LiveSession::progress`] without
+/// altering [`LiveEvent`] exhaustiveness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub packets: usize,
+    pub instances: usize,
+    pub recovered_errors: usize,
+}
+
+#[derive(Default)]
+struct SharedProgress {
+    packets: AtomicUsize,
+    instances: AtomicUsize,
+    recovered_errors: AtomicUsize,
+}
+
 pub struct LiveSession {
     pub events: mpsc::Receiver<LiveEvent>,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Sender<LiveEdit>,
     next_id: Arc<AtomicU64>,
+    progress: Arc<SharedProgress>,
 }
 
 impl LiveSession {
@@ -187,25 +218,41 @@ impl LiveSession {
         let worker_cancel = cancel.clone();
         let next_id = Arc::new(AtomicU64::new(0));
         let worker_id = next_id.clone();
+        let progress = Arc::new(SharedProgress::default());
+        let worker_progress = progress.clone();
         std::thread::Builder::new()
             .name("rustudio-team-create".into())
             .spawn(move || {
                 log::info!("Team Create join started (place={place}, universe={universe})");
-                let result = prepare_and_run(
-                    universe,
-                    place,
-                    account,
-                    &tx,
-                    worker_cancel.clone(),
-                    command_rx,
-                    worker_id,
-                );
-                if let Err(error) = result {
-                    if !worker_cancel.load(Ordering::Acquire) {
-                        // Errors created by this module contain fixed context,
-                        // never response bodies or secret-bearing packet bytes.
-                        log::error!("Team Create worker failed (place={place}): {error}");
-                        let _ = tx.send(LiveEvent::Error(error.to_string()));
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_and_run(
+                        universe,
+                        place,
+                        account,
+                        &tx,
+                        worker_cancel.clone(),
+                        command_rx,
+                        worker_id,
+                        worker_progress,
+                    )
+                }));
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if !worker_cancel.load(Ordering::Acquire) {
+                            // Errors created by this module contain fixed context,
+                            // never response bodies or secret-bearing packet bytes.
+                            log::error!("Team Create worker failed (place={place}): {error}");
+                            let _ = tx.send(LiveEvent::Error(error.to_string()));
+                        }
+                    }
+                    Err(_) => {
+                        if !worker_cancel.load(Ordering::Acquire) {
+                            log::error!("Team Create worker panicked (place={place})");
+                            let _ = tx.send(LiveEvent::Error(
+                                "Team Create background worker stopped unexpectedly; click Retry to reconnect".into(),
+                            ));
+                        }
                     }
                 }
             })
@@ -215,7 +262,17 @@ impl LiveSession {
             cancel,
             commands,
             next_id,
+            progress,
         })
+    }
+
+    /// Snapshot of packets/instances received and corrupt items recovered.
+    pub fn progress(&self) -> DownloadProgress {
+        DownloadProgress {
+            packets: self.progress.packets.load(Ordering::Relaxed),
+            instances: self.progress.instances.load(Ordering::Relaxed),
+            recovered_errors: self.progress.recovered_errors.load(Ordering::Relaxed),
+        }
     }
     pub fn send_property(
         &self,
@@ -236,7 +293,7 @@ impl LiveSession {
     }
     pub fn allocate_id(&self) -> Result<u64> {
         self.next_id
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
                 (id != 0 && id as u32 != u32::MAX).then_some(id + 1)
             })
             .map_err(|_| NetError::Other("Team Create instance namespace is unavailable".into()))
@@ -298,6 +355,7 @@ fn prepare_and_run(
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
+    progress: Arc<SharedProgress>,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -368,29 +426,80 @@ fn prepare_and_run(
     );
     let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
         .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
-    let target = QuicTarget::from_join(&joined.join)
-        .map_err(|_| NetError::Other("Roblox returned unsupported transport information".into()))?;
+    let targets = QuicTarget::all_from_join(&joined.join)
+        .map_err(|e| NetError::Other(format!("Roblox returned unsupported transport information ({e})")))?;
     let (sync, ticket) = templates();
-    let opening = vec![
-        Hello::from_client_ticket(joined.join.client_ticket.expose())
-            .and_then(|hello| hello.encode())
-            .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?,
-        handshake::shared_string_cache_message(&[])?,
-        handshake::protocol_sync(&sync, &raw),
-        handshake::fresh_place_verification()?,
-        handshake::submit_ticket(&ticket, &joined.join, &raw),
-        vec![0x8f, 0],
-    ];
+    let hello_bytes = Hello::from_client_ticket(joined.join.client_ticket.expose())
+        .and_then(|hello| hello.encode())
+        .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?;
+    let shared_cache = handshake::shared_string_cache_message(&[])?;
+    let sync_bytes = handshake::protocol_sync(&sync, &raw);
+    let ticket_bytes = handshake::submit_ticket(&ticket, &joined.join, &raw);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
-    runtime
-        .block_on(run(place, target, opening, tx.clone(), cancel, commands, next_id, session.profile.id))
-        .map_err(|_| NetError::Other("The Team Create network session failed".into()))
+
+    let mut commands = commands;
+    let mut last_error: Option<NetError> = None;
+    for attempt in 1..=MAX_JOIN_ATTEMPTS {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let opening = vec![
+            hello_bytes.clone(),
+            shared_cache.clone(),
+            sync_bytes.clone(),
+            handshake::fresh_place_verification()?,
+            ticket_bytes.clone(),
+            vec![0x8f, 0],
+        ];
+        match runtime.block_on(run(
+            place,
+            &targets,
+            opening,
+            tx.clone(),
+            cancel.clone(),
+            &mut commands,
+            next_id.clone(),
+            progress.clone(),
+            session.profile.id,
+        )) {
+            Ok(RunOutcome::Finished) => return Ok(()),
+            Ok(RunOutcome::RetryableBeforeReady(err)) if attempt < MAX_JOIN_ATTEMPTS => {
+                let backoff_secs = 1u64 << (attempt - 1);
+                log::warn!(
+                    "Team Create join attempt {attempt}/{MAX_JOIN_ATTEMPTS} stalled/failed (place={place}): {err}; retrying in {backoff_secs}s"
+                );
+                let _ = tx.send(LiveEvent::Waiting(
+                    attempt + 1,
+                    format!("Connection stalled ({err}); retrying in {backoff_secs}s (attempt {}/{MAX_JOIN_ATTEMPTS})…", attempt + 1),
+                ));
+                last_error = Some(NetError::Other(err));
+                let wait_end = Instant::now() + Duration::from_secs(backoff_secs);
+                while Instant::now() < wait_end {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Ok(RunOutcome::RetryableBeforeReady(err)) => {
+                return Err(NetError::Other(err));
+            }
+            Err(err) => {
+                return Err(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| NetError::Other("The Team Create network session failed".into())))
 }
 
-#[derive(Default)]
+enum RunOutcome {
+    Finished,
+    RetryableBeforeReady(String),
+}
+
 struct InitialState {
     streaming: bool,
     local_user: u64,
@@ -398,19 +507,89 @@ struct InitialState {
     schema: bool,
     marker: bool,
     instances: bool,
+    services: bool,
     initial_data_complete: bool,
     last_batch: Option<Instant>,
+    last_activity: Option<Instant>,
+    handshake_at: Instant,
+    packets: usize,
+    instances_count: usize,
+    recovered_errors: usize,
     delivering: bool,
 }
 
+impl Default for InitialState {
+    fn default() -> Self {
+        Self {
+            streaming: false,
+            local_user: 0,
+            local_player: None,
+            schema: false,
+            marker: false,
+            instances: false,
+            services: false,
+            initial_data_complete: false,
+            last_batch: None,
+            last_activity: None,
+            handshake_at: Instant::now(),
+            packets: 0,
+            instances_count: 0,
+            recovered_errors: 0,
+            delivering: false,
+        }
+    }
+}
+
 impl InitialState {
+    /// Normal completion: schema + Tag(13) initial_data_complete arrived and
+    /// the stream has settled for QUIET_PERIOD.
+    /// Graceful stall completion: schema + at least some instances/services
+    /// arrived, but the server stopped sending for RECEIVING_STALL_COMPLETE
+    /// without delivering Tag(13)/MARKER (e.g. a broken/partially corrupted
+    /// experience). Lets the user enter the place instead of hanging forever.
     fn can_finish(&self, now: Instant) -> bool {
-        self.schema
-            && self.marker
-            && self.instances
-            && self.initial_data_complete
-            && !self.delivering
-            && self.last_batch.is_some_and(|at| now.duration_since(at) >= QUIET_PERIOD)
+        if !self.schema || self.delivering {
+            return false;
+        }
+        let settled_at = self.last_batch.or(self.last_activity);
+        if self.initial_data_complete {
+            return settled_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= QUIET_PERIOD);
+        }
+        if self.instances || self.services {
+            return settled_at.is_some_and(|at| {
+                now.saturating_duration_since(at) >= RECEIVING_STALL_COMPLETE
+            });
+        }
+        false
+    }
+
+    /// Returns a bounded timeout error when the join stalls before receiving
+    /// usable place data, so the caller can retry or surface an error instead
+    /// of trapping the user on "Downloading...".
+    fn stall_error(&self, now: Instant) -> Option<String> {
+        if self.delivering {
+            return None;
+        }
+        if !self.schema {
+            if now.saturating_duration_since(self.handshake_at) >= HANDSHAKE_TIMEOUT {
+                return Some(format!(
+                    "Timed out waiting for the Team Create server to send the place schema ({}s)",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ));
+            }
+            return None;
+        }
+        if !self.instances && !self.services && !self.initial_data_complete {
+            let since = self.last_activity.unwrap_or(self.handshake_at);
+            if now.saturating_duration_since(since) >= RECEIVING_HARD_STALL {
+                return Some(format!(
+                    "Timed out waiting for place data from the Team Create server ({}s)",
+                    RECEIVING_HARD_STALL.as_secs()
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -460,8 +639,11 @@ async fn receive_lane(
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
     next_id: Arc<AtomicU64>,
+    progress: Arc<SharedProgress>,
 ) {
-    let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
+    let Ok(Some((channel, tag))) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, rtcio::read_header(&mut stream)).await
+    else {
         return;
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
@@ -580,55 +762,78 @@ async fn receive_lane(
             .await;
         }
         if decoder.errors.len() != errors {
-            if frame[0] == packet_id::TERRAIN {
+            let new_err_count = decoder.errors.len() - errors;
+            // Only an unreadable initial schema is genuinely fatal because no
+            // subsequent class or property indices can be interpreted without it.
+            if frame[0] == packet_id::NEW_SCHEMA && decoder.schema.is_none() {
+                let err_text = decoder
+                    .errors
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "corrupt schema".into());
+                log::error!("Team Create fatal schema decode error (place={place}): {err_text}");
                 initial.lock().unwrap_or_else(|e| e.into_inner()).delivering = false;
+                emit(
+                    &tx,
+                    &cancel,
+                    LiveEvent::Error(format!(
+                        "Could not decode the Team Create place schema: {err_text}"
+                    )),
+                )
+                .await;
+                lane_ended.store(true, Ordering::Release);
+                return;
+            }
+            if frame[0] == packet_id::TERRAIN {
                 if !warned_terrain {
                     let error = decoder.errors.last().unwrap();
                     log::warn!("Team Create skipped an unreadable terrain packet (place={place}): {error}");
                     warned_terrain = true;
                 }
-                decoder.errors.truncate(errors);
-                continue;
-            }
-            if let Some(error) = decoder.errors.last() {
-                eprintln!("Team Create decode error: {error}");
-                log::error!(
-                    "Team Create decode error (place={place}, channel={channel}, lane={tag:02x?}, packet={:#04x}, bytes={}): {error}",
-                    frame[0],
-                    frame.len()
-                );
-            }
-            if let Ok(path) = std::env::var("RUSTUDIO_TC_BAD_FRAME") {
-                use std::io::Write;
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
+            } else {
+                let total_recovered = {
+                    let mut st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                    st.recovered_errors += new_err_count;
+                    st.recovered_errors
+                };
+                if total_recovered <= 5 {
+                    if let Some(error) = decoder.errors.last() {
+                        log::warn!(
+                            "Team Create recovered corrupt packet (place={place}, packet={:#04x}, bytes={}, ops_kept={}, total_recovered={total_recovered}): {error}",
+                            frame[0],
+                            frame.len(),
+                            ops.len()
+                        );
+                    }
                 }
-                if let Ok(mut file) = options.open(path) {
-                    let _ = file.write_all(&[6, 1, 4, 0, 0, 0, 1]);
-                    let _ = file.write_all(&rtcio::frame(&schema_frame));
-                    let _ = file.write_all(&rtcio::frame(&frame));
+                if let Ok(path) = std::env::var("RUSTUDIO_TC_BAD_FRAME") {
+                    use std::io::Write;
+                    let mut options = std::fs::OpenOptions::new();
+                    options.write(true).create(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
+                    }
+                    if let Ok(mut file) = options.open(path) {
+                        let _ = file.write_all(&[6, 1, 4, 0, 0, 0, 1]);
+                        let _ = file.write_all(&rtcio::frame(&schema_frame));
+                        let _ = file.write_all(&rtcio::frame(&frame));
+                    }
                 }
             }
-            emit(
-                &tx,
-                &cancel,
-                LiveEvent::Error(
-                    "Some live place data could not be decoded; the session was stopped".into(),
-                ),
-            )
-            .await;
-            lane_ended.store(true, Ordering::Release);
-            return;
+            decoder.errors.truncate(errors);
         }
         if frame[0] == packet_id::NEW_SCHEMA {
             *shared_schema.lock().unwrap_or_else(|e| e.into_inner()) = decoder.schema.clone();
+            if decoder.schema.is_some() {
+                emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Receiving)).await;
+            }
         }
         reserve_seen_ids(&next_id, &ops);
-        let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
+        let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
+        let instances = new_instances > 0;
+        let services = ops.iter().any(|op| matches!(op, RepOp::Services(_)));
         {
             let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
             if state.local_player.is_none() {
@@ -662,15 +867,25 @@ async fn receive_lane(
         if !pending.is_empty() && !emit(&tx, &cancel, LiveEvent::Batch(pending)).await {
             return;
         }
-        let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
-        state.schema |= decoder.schema.is_some();
-        state.marker |= frame[0] == packet_id::MARKER;
-        if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
-            state.last_batch = Some(Instant::now());
+        {
+            let mut state = initial.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            state.packets += 1;
+            state.instances_count += new_instances;
+            state.last_activity = Some(now);
+            state.schema |= decoder.schema.is_some();
+            state.marker |= frame[0] == packet_id::MARKER;
+            if instances || services || (decoder.initial_data_complete && !state.initial_data_complete) {
+                state.last_batch = Some(now);
+            }
+            state.instances |= instances;
+            state.services |= services;
+            state.initial_data_complete = decoder.initial_data_complete;
+            state.delivering = false;
+            progress.packets.store(state.packets, Ordering::Relaxed);
+            progress.instances.store(state.instances_count, Ordering::Relaxed);
+            progress.recovered_errors.store(state.recovered_errors, Ordering::Relaxed);
         }
-        state.instances |= instances;
-        state.initial_data_complete = decoder.initial_data_complete;
-        state.delivering = false;
     }
 }
 
@@ -708,56 +923,99 @@ async fn wait_cancelled(cancel: &AtomicBool) {
 
 async fn run(
     place: u64,
-    target: QuicTarget,
+    targets: &[QuicTarget],
     opening: Vec<Vec<u8>>,
     tx: mpsc::SyncSender<LiveEvent>,
     cancel: Arc<AtomicBool>,
-    commands: mpsc::Receiver<LiveEdit>,
+    commands: &mut mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
+    progress: Arc<SharedProgress>,
     local_user: u64,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
-    let (_endpoint, connection, _socket) = tokio::select! {
-        connected = connect_quic(&target) => connected
-            .map_err(|_| NetError::Other("Could not connect to the Team Create server".into()))?,
-        _ = wait_cancelled(&cancel) => return Ok(()),
+    let mut connected_pair = None;
+    let mut connect_err = String::from("Could not connect to the Team Create server");
+    for target in targets {
+        let attempt = tokio::select! {
+            connected = connect_quic(target) => connected,
+            _ = wait_cancelled(&cancel) => return Ok(RunOutcome::Finished),
+        };
+        match attempt {
+            Ok(pair) => {
+                connected_pair = Some(pair);
+                break;
+            }
+            Err(e) => {
+                log::warn!("Team Create QUIC connect to {} failed: {e}", target.relay);
+                connect_err = e.to_string();
+            }
+        }
+    }
+    let Some((_endpoint, connection, _socket)) = connected_pair else {
+        return Ok(RunOutcome::RetryableBeforeReady(connect_err));
     };
     if cancel.load(Ordering::Acquire) {
         connection.close(0u32.into(), b"cancelled");
-        return Ok(());
+        return Ok(RunOutcome::Finished);
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let initial = Arc::new(Mutex::new(InitialState { local_user, ..InitialState::default() }));
-    let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
-    let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
-    for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
-        held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(seq)).await?);
-    }
-    let mut replication_control = rtcio::open_lane(&connection, CH_REPLICATION, TAG_CTRL).await?;
-    rtcio::send(&mut replication_control, &[0, 0]).await?;
-    for (lane, stream) in [(3u32, 2u32), (5, 4), (6, 6), (11, 8)] {
-        let mut msg = vec![2, CH_REPLICATION];
-        msg.extend_from_slice(&lane.to_be_bytes());
-        msg.extend_from_slice(&stream.to_be_bytes());
-        rtcio::send(&mut replication_control, &msg).await?;
-    }
-    let mut ping_control = rtcio::open_lane(&connection, CH_PING, TAG_CTRL).await?;
-    rtcio::send(&mut ping_control, &[0, 0]).await?;
-    for (lane, stream) in [(2u32, 10u32), (3, 12)] {
-        let mut msg = vec![2, CH_PING];
-        msg.extend_from_slice(&lane.to_be_bytes());
-        msg.extend_from_slice(&stream.to_be_bytes());
-        rtcio::send(&mut ping_control, &msg).await?;
-    }
-    let mut zero_control = rtcio::open_lane(&connection, CH_CONTROL0, TAG_CTRL).await?;
-    rtcio::send(&mut zero_control, &[0, 0]).await?;
-    let mut ping = rtcio::open_lane(&connection, CH_PING, lane_tag(1)).await?;
-    emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Handshake)).await;
-    for message in opening {
-        rtcio::send(&mut replication, &message).await?;
-    }
+
+    let setup = async {
+        let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
+        let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
+        for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
+            held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(seq)).await?);
+        }
+        let mut replication_control = rtcio::open_lane(&connection, CH_REPLICATION, TAG_CTRL).await?;
+        rtcio::send(&mut replication_control, &[0, 0]).await?;
+        for (lane, stream) in [(3u32, 2u32), (5, 4), (6, 6), (11, 8)] {
+            let mut msg = vec![2, CH_REPLICATION];
+            msg.extend_from_slice(&lane.to_be_bytes());
+            msg.extend_from_slice(&stream.to_be_bytes());
+            rtcio::send(&mut replication_control, &msg).await?;
+        }
+        let mut ping_control = rtcio::open_lane(&connection, CH_PING, TAG_CTRL).await?;
+        rtcio::send(&mut ping_control, &[0, 0]).await?;
+        for (lane, stream) in [(2u32, 10u32), (3, 12)] {
+            let mut msg = vec![2, CH_PING];
+            msg.extend_from_slice(&lane.to_be_bytes());
+            msg.extend_from_slice(&stream.to_be_bytes());
+            rtcio::send(&mut ping_control, &msg).await?;
+        }
+        let mut zero_control = rtcio::open_lane(&connection, CH_CONTROL0, TAG_CTRL).await?;
+        rtcio::send(&mut zero_control, &[0, 0]).await?;
+        let ping = rtcio::open_lane(&connection, CH_PING, lane_tag(1)).await?;
+        emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Handshake)).await;
+        for message in opening {
+            rtcio::send(&mut replication, &message).await?;
+        }
+        Ok::<_, NetError>((held_lanes, replication, replication_control, ping_control, zero_control, ping))
+    };
+    let setup_result = tokio::select! {
+        res = tokio::time::timeout(LANE_SETUP_TIMEOUT, setup) => res,
+        _ = wait_cancelled(&cancel) => {
+            connection.close(0u32.into(), b"cancelled");
+            return Ok(RunOutcome::Finished);
+        }
+    };
+    let (_held_lanes, mut replication, _replication_control, _ping_control, _zero_control, mut ping) = match setup_result {
+        Ok(Ok(lanes)) => lanes,
+        Ok(Err(e)) => {
+            connection.close(0u32.into(), b"setup failed");
+            return Ok(RunOutcome::RetryableBeforeReady(format!("Team Create handshake failed: {e}")));
+        }
+        Err(_) => {
+            connection.close(0u32.into(), b"setup timeout");
+            return Ok(RunOutcome::RetryableBeforeReady(format!(
+                "Team Create handshake timed out after {}s",
+                LANE_SETUP_TIMEOUT.as_secs()
+            )));
+        }
+    };
+    initial.lock().unwrap_or_else(|e| e.into_inner()).handshake_at = Instant::now();
     let mut interval = tokio::time::interval(Duration::from_millis(20));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_ping = Instant::now();
@@ -792,10 +1050,10 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), lane_ended.clone(), shared_schema.clone(), next_id.clone(), progress.clone()));
                     }
-                    Err(_) => {
-                        emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
+                    Err(e) => {
+                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {e}"))).await;
                         break;
                     }
                 }
@@ -875,10 +1133,53 @@ async fn run(
                     if control_started { tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &REP_CONTROL)).await.map_err(|_| crate::error::NetError::Other("Team Create send timed out".into()))??; }
                     last_ping = Instant::now();
                 }
-                let can_finish = !ready && initial.lock().unwrap_or_else(|e| e.into_inner()).can_finish(Instant::now());
-                if can_finish {
-                    if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
-                    ready = true;
+                if !ready {
+                    let now = Instant::now();
+                    let (can_finish, stall_err, incomplete_stall, recovered_errors, inst_count) = {
+                        let st = initial.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            st.can_finish(now),
+                            st.stall_error(now),
+                            !st.initial_data_complete,
+                            st.recovered_errors,
+                            st.instances_count,
+                        )
+                    };
+                    if let Some(err) = stall_err {
+                        log::warn!("Team Create join stalled (place={place}): {err}");
+                        connection.close(0u32.into(), b"join stall timeout");
+                        return Ok(RunOutcome::RetryableBeforeReady(err));
+                    }
+                    if can_finish {
+                        if incomplete_stall {
+                            log::warn!(
+                                "Team Create initial download stalled before completion marker (place={place}); entering place with {inst_count} received instances"
+                            );
+                            emit(
+                                &tx,
+                                &cancel,
+                                LiveEvent::Notice(format!(
+                                    "Initial download settled without completion marker; entered place with {inst_count} received instance(s)"
+                                )),
+                            )
+                            .await;
+                        }
+                        if recovered_errors > 0 {
+                            log::warn!(
+                                "Team Create recovered broken experience (place={place}): skipped {recovered_errors} corrupt item(s)"
+                            );
+                            emit(
+                                &tx,
+                                &cancel,
+                                LiveEvent::Notice(format!(
+                                    "Recovered broken experience: skipped {recovered_errors} corrupt item(s)"
+                                )),
+                            )
+                            .await;
+                        }
+                        if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
+                        ready = true;
+                    }
                 }
             }
         }
@@ -890,7 +1191,7 @@ async fn run(
         }
     }
     connection.close(0u32.into(), b"editor closed session");
-    Ok(())
+    Ok(RunOutcome::Finished)
 }
 
 /// What one queued edit turns into on the wire.
@@ -1276,6 +1577,68 @@ mod tests {
         state.last_batch = Some(finished_at);
         assert!(!state.can_finish(finished_at));
         assert!(state.can_finish(finished_at + QUIET_PERIOD));
+    }
+
+    #[test]
+    fn initial_state_gracefully_completes_on_stall_after_instances_arrive() {
+        let start = Instant::now();
+        let state = InitialState {
+            schema: true,
+            instances: true,
+            initial_data_complete: false,
+            last_batch: Some(start),
+            last_activity: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        // Short quiet gap must not finish before Tag(13).
+        assert!(!state.can_finish(start + QUIET_PERIOD));
+        // Prolonged stall after instances arrived finishes cleanly instead of hanging forever.
+        assert!(state.can_finish(start + RECEIVING_STALL_COMPLETE));
+        assert!(state.stall_error(start + RECEIVING_HARD_STALL).is_none());
+    }
+
+    #[test]
+    fn initial_state_reports_handshake_and_receiving_stall_timeouts() {
+        let start = Instant::now();
+        let handshake_stalled = InitialState {
+            schema: false,
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        assert!(handshake_stalled.stall_error(start + Duration::from_secs(5)).is_none());
+        assert!(handshake_stalled
+            .stall_error(start + HANDSHAKE_TIMEOUT)
+            .is_some_and(|m| m.contains("schema")));
+
+        let receiving_stalled = InitialState {
+            schema: true,
+            instances: false,
+            services: false,
+            initial_data_complete: false,
+            last_activity: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        assert!(receiving_stalled.stall_error(start + Duration::from_secs(10)).is_none());
+        assert!(receiving_stalled
+            .stall_error(start + RECEIVING_HARD_STALL)
+            .is_some_and(|m| m.contains("place data")));
+    }
+
+    #[test]
+    fn initial_state_completes_empty_place_once_initial_data_complete() {
+        let start = Instant::now();
+        let state = InitialState {
+            schema: true,
+            instances: false,
+            initial_data_complete: true,
+            last_activity: Some(start),
+            handshake_at: start,
+            ..InitialState::default()
+        };
+        assert!(!state.can_finish(start));
+        assert!(state.can_finish(start + QUIET_PERIOD));
     }
 }
 

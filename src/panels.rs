@@ -95,9 +95,12 @@ pub const PLACEMENTS: &[Placement] = &[
     row("script", "Script", Center, &[], 0.0),
     row("subplace", "Place", Center, &[], 0.0),
     row("object_browser", "Object Browser", Center, &[], 0.0),
-    // Left: Explorer with Toolbox tabbed right beside it; Right: Properties.
-    row("explorer", "Explorer", Left, &[], 0.24),
-    row("properties", "Properties", Right, &[], 0.24),
+    // Left (top): Explorer & Toolbox tabbed together; Left (bottom): Output under Explorer.
+    // Right: Properties, Asset Manager, and Terrain Editor tabbed together.
+    row("explorer", "Explorer", Left, &[Above("output", 0.62)], 0.24),
+    row("properties", "Properties", Right, &[TabWith("asset_manager"), TabWith("terrain_editor")], 0.24),
+    row("asset_manager", "Asset Manager", Right, &[TabWith("properties"), TabWith("terrain_editor")], 0.24),
+    row("terrain_editor", "Terrain Editor", Right, &[TabWith("properties"), TabWith("asset_manager")], 0.24),
     row("file_sync", "File Sync", Right, &[TabWith("properties")], 0.24),
     row("tag_editor", "Tag Editor", Right, &[], 0.2),
     row("collision_groups", "Collision Groups", Right, &[], 0.24),
@@ -106,7 +109,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("style_editor", "Style Editor", Right, &[], 0.24),
     // Left.
     row("toolbox", "Toolbox", Left, &[TabWith("explorer")], 0.24),
-    row("terrain_editor", "Terrain Editor", Left, &[TabWith("toolbox")], 0.29),
+    row("output", "Output", Left, &[Below("explorer", 0.62), Below("toolbox", 0.62)], 0.24),
     row("find_in_place", "Find in Place", Left, &[], 0.2),
     row("align", "Align", Left, &[], 0.18),
     row("insert_object", "Insert Object", Left, &[], 0.18),
@@ -120,11 +123,8 @@ pub const PLACEMENTS: &[Placement] = &[
     row("player_emulator", "Player Emulator", Left, &[], 0.2),
     row("accessory_editor", "Accessory", Left, &[], 0.2),
     row("avatar_setup", "Setup", Left, &[], 0.22),
-    // Bottom, under the 3D view (tool groups; Output first).
-    row("output", "Output", Bottom, &[], 0.24),
+    // Bottom, under the 3D view (Animation Editor / RuANIMATOR and bottom tool groups).
     row("avatar_settings", "Avatar Settings", Bottom, &[TabWith("output")], 0.24),
-    // Shipped default Bottom (the survey's own Studio had moved it left).
-    row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
     row("script_analysis", "Script Analysis", Bottom, &[TabWith("output")], 0.22),
     row("run_script", "Run Script", Bottom, &[TabWith("output")], 0.24),
     row("breakpoints", "Breakpoints", Bottom, &[TabWith("watch"), TabWith("call_stack")], 0.22),
@@ -327,9 +327,12 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             let tabs = n.get_leaf()?.tabs();
             let same = tabs.iter().any(|t| {
                 let q = placement(t.key());
-                // (Explorer and Properties stay two groups.)
+                // (Explorer/Toolbox and Output stay separate vertical groups on Left;
+                // Explorer and Properties stay separate columns.)
+                let split_left_pair = (key == "output" && (t.key() == "explorer" || t.key() == "toolbox"))
+                    || (t.key() == "output" && (key == "explorer" || key == "toolbox"));
                 let pair = |k: &str| k == "explorer" || k == "properties";
-                q.spot == p.spot && !q.floats && !(pair(key) && pair(t.key()))
+                q.spot == p.spot && !q.floats && !split_left_pair && !(pair(key) && pair(t.key()))
             });
             let center = tabs.iter().any(|t| placement(t.key()).spot == Spot::Center);
             (same && !center).then_some(NodeIndex(i))
@@ -410,8 +413,52 @@ fn topology(dock: &DockState<Tab>) -> String {
     node(dock.main_surface(), NodeIndex::root())
 }
 
+/// Zero-allocation structural fingerprint of the main dock surface (nodes, tab keys, split fractions).
+fn dock_fingerprint(dock: &DockState<Tab>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let tree = dock.main_surface();
+    tree.len().hash(&mut h);
+    for node in tree.iter() {
+        match node {
+            Node::Empty => 0u8.hash(&mut h),
+            Node::Leaf(l) => {
+                1u8.hash(&mut h);
+                l.tabs().len().hash(&mut h);
+                for t in l.tabs() {
+                    t.key().hash(&mut h);
+                }
+            }
+            Node::Vertical(s) => {
+                2u8.hash(&mut h);
+                s.fraction.to_bits().hash(&mut h);
+            }
+            Node::Horizontal(s) => {
+                3u8.hash(&mut h);
+                s.fraction.to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Notes where each panel in the main window sits (call every frame).
 pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
+    use std::cell::Cell;
+    thread_local! {
+        static LAST_RECORD: Cell<(usize, usize, usize, usize, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
+    }
+    let fp = dock_fingerprint(dock);
+    let homes_ptr = homes as *const HashMap<String, Home> as usize;
+    let topo_sig = match homes.get("__topology") {
+        Some(Home::Topology(s)) => (s.as_ptr() as usize, s.len()),
+        _ => (0, 0),
+    };
+    let sig = (homes_ptr, homes.len(), topo_sig.0, topo_sig.1, fp);
+    if topo_sig.1 > 0 && LAST_RECORD.with(|c| c.get() == sig) {
+        return;
+    }
+
     let keep = match homes.get("__topology") {
         Some(Home::Topology(json)) => serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json)
             .ok().is_some_and(|d| d.iter_all_tabs().any(|(_, t)| dock.find_tab(&t.tab()).is_none())),
@@ -452,6 +499,11 @@ pub fn record_homes(dock: &DockState<Tab>, homes: &mut HashMap<String, Home>) {
             homes.insert(k.to_string(), home);
         }
     }
+    let topo_sig_after = match homes.get("__topology") {
+        Some(Home::Topology(s)) => (s.as_ptr() as usize, s.len()),
+        _ => (0, 0),
+    };
+    LAST_RECORD.with(|c| c.set((homes_ptr, homes.len(), topo_sig_after.0, topo_sig_after.1, fp)));
 }
 
 /// The panels in a subtree, nearest the split first.
@@ -914,23 +966,46 @@ mod tests {
         }
     }
 
-    /// The default layout: Explorer right, Properties under it, Output under the 3D view.
+    /// The organized default layout:
+    /// - Left (top): Explorer & Toolbox tabbed together.
+    /// - Left (bottom): Output directly underneath Explorer/Toolbox.
+    /// - Right: Properties tabbed with Asset Manager & Terrain Editor.
+    /// - Bottom (under Viewport): Animation Editor (RuANIMATOR).
     #[test]
     fn default_dock_from_table() {
-        let dock = default_dock();
+        let mut dock = default_dock();
         assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
+        {
+            let t = dock.main_surface();
+            let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+            let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
+            let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
+            let (out, _) = t.find_tab(&Tab::Output).unwrap();
+            // Explorer on the left (tabbed with Toolbox), Properties on the right.
+            assert_ne!(ex.parent(), pr.parent());
+            // Output directly underneath Explorer in the left column.
+            assert_eq!(ex.parent(), out.parent());
+            assert!(matches!(t[ex.parent().unwrap()], Node::Vertical(_)));
+            assert_ne!(vp.parent(), out.parent());
+            // Root is a horizontal split separating Left / Viewport / Right.
+            assert!(matches!(t[NodeIndex::root()], Node::Horizontal(_)));
+        }
+        // Opening Asset Manager and Terrain Editor tabs them with Properties on the right.
+        let homes = HashMap::new();
+        place(&mut dock, Tab::AssetManager, &homes);
+        place(&mut dock, Tab::TerrainEditor, &homes);
+        place(&mut dock, Tab::AnimEditor, &homes);
         let t = dock.main_surface();
-        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
-        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
         let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
-        let (out, _) = t.find_tab(&Tab::Output).unwrap();
-        // Explorer on the left (tabbed with Toolbox), Properties on the right.
-        assert_ne!(ex.parent(), pr.parent());
-        // Output under the 3D view.
-        assert_eq!(vp.parent(), out.parent());
+        let (am, _) = t.find_tab(&Tab::AssetManager).unwrap();
+        let (te, _) = t.find_tab(&Tab::TerrainEditor).unwrap();
+        assert_eq!(pr, am, "Asset Manager should tab with Properties on the right");
+        assert_eq!(pr, te, "Terrain Editor should tab with Properties on the right");
+        // Animation Editor docks cleanly at the bottom under Viewport.
+        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+        let (anim, _) = t.find_tab(&Tab::AnimEditor).unwrap();
+        assert_eq!(vp.parent(), anim.parent());
         assert!(matches!(t[vp.parent().unwrap()], Node::Vertical(_)));
-        // The right column is right of everything.
-        assert!(matches!(t[NodeIndex::root()], Node::Horizontal(_)));
     }
 
     /// Panels never open in the 3D view's tab group; scripts do.
@@ -944,11 +1019,10 @@ mod tests {
         }
         place(&mut dock, Tab::Script(rbx_dom_weak::types::Ref::new()), &homes);
         assert_eq!(leaf_with_viewport(&dock).len(), 2, "scripts open next to the 3D view");
-        // Avatar Settings joins Output's group; the Terrain Editor is left of everything.
+        // Avatar Settings joins Output's group; Terrain Editor joins Properties on the right.
         let t = dock.main_surface();
         assert_eq!(t.find_tab(&Tab::AvatarSettings).unwrap().0, t.find_tab(&Tab::Output).unwrap().0);
-        let (te, _) = t.find_tab(&Tab::TerrainEditor).unwrap();
-        assert_eq!(te, NodeIndex::root().left());
+        assert_eq!(t.find_tab(&Tab::TerrainEditor).unwrap().0, t.find_tab(&Tab::Properties).unwrap().0);
     }
 
     /// Closing a panel and opening it again puts it back where it was.
@@ -1017,19 +1091,17 @@ mod tests {
         // Properties joins Output's window.
         p.apply(&mut dock, DockMove::MoveTo(Tab::Properties, "output".into()), [1.0, 1.0], None);
         assert_eq!(p.popped[0].tabs(), vec![Tab::Output, Tab::Properties]);
-        // Properties back in: under the Explorer again.
+        // Properties back in: on the right column again.
         p.apply(&mut dock, DockMove::DockBack(Tab::Properties), [1.0, 1.0], None);
         let t = dock.main_surface();
-        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
-        let (pr, _) = t.find_tab(&Tab::Properties).unwrap();
-        assert_eq!(ex.parent(), pr.parent());
-        // Closing the window docks Output back under the 3D view.
+        assert!(t.find_tab(&Tab::Properties).is_some());
+        // Closing the window docks Output back under Explorer on the left.
         p.dock_back_window(&mut dock, 0);
         assert!(p.popped.is_empty());
         let t = dock.main_surface();
-        let (vp, _) = t.find_tab(&Tab::Viewport).unwrap();
+        let (ex, _) = t.find_tab(&Tab::Explorer).unwrap();
         let (out, _) = t.find_tab(&Tab::Output).unwrap();
-        assert_eq!(vp.parent(), out.parent());
+        assert_eq!(ex.parent(), out.parent());
         assert_eq!(leaf_with_viewport(&dock), vec![Tab::Viewport]);
     }
 

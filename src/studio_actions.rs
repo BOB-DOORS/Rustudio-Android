@@ -9,7 +9,6 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::app::{Editor, PendingAction, Tab, Tool};
 use rustudio_render::render::MeshKind;
 use crate::studio_ui::{menu_rect_key, menu_shortcuts, RunType, MENUS, M};
-use rustudio_engine::theme;
 
 /// Studio's File menu is 233 px wide (checks/ui/studio/menu-File.png);
 /// the account menu uses this width.
@@ -26,9 +25,9 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     let p = ui.painter();
     if enabled && resp.hovered() {
-        p.rect_filled(r, 2.0, theme::HOVER_BG);
+        p.rect_filled(r, 2.0, crate::studio_ui::theme::current().hover);
     }
-    let c = if enabled { theme::TEXT } else { theme::TEXT_DIM };
+    let c = if enabled { crate::studio_ui::theme::current().text } else { crate::studio_ui::theme::current().text_dim };
     if checked == Some(true) {
         let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
         rustudio_engine::ti::paint(p, cr, "check", c);
@@ -45,7 +44,7 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
 /// A menu's shortcut column and width, from its longest label and shortcut.
 fn menu_metrics(ui: &egui::Ui, items: &[M]) -> (f32, f32) {
     let font = egui::FontId::proportional(13.0);
-    let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x);
+    let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), crate::studio_ui::theme::current().text).size().x);
     let (mut label, mut sc) = (0.0f32, 0.0f32);
     for m in items {
         match m {
@@ -1428,7 +1427,7 @@ impl Editor {
                     }
                     None => String::new(),
                 };
-                let r = ui.label(RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title)).color(theme::TEXT_DIM));
+                let r = ui.label(RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title)).color(crate::studio_ui::theme::current().text_dim));
                 if let Some((u, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
                     r.on_hover_text(self.describe_team_create_status(*u, s));
                 }
@@ -1485,7 +1484,7 @@ impl Editor {
                                 if had_local {
                                     ui.separator();
                                 }
-                                ui.label(RichText::new("Roblox Places").small().strong().color(theme::TEXT_DIM));
+                                ui.label(RichText::new("Roblox Places").small().strong().color(crate::studio_ui::theme::current().text_dim));
                                 for r in cloud.into_iter().take(10) {
                                     let o = r.origin;
                                     let label = if !o.experience.is_empty() && o.experience != o.name {

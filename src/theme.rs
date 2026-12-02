@@ -146,6 +146,11 @@ pub struct ThemePalette {
 
     pub status_bar: Color32,
     pub status_playing: Color32,
+
+    pub joystick_bg: Color32,
+    pub joystick_ring: Color32,
+    pub joystick_knob: Color32,
+    pub joystick_accent: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -242,6 +247,11 @@ pub fn dark_palette() -> ThemePalette {
 
         status_bar: rgb(0x12, 0x15, 0x1E),
         status_playing: rgb(0x16, 0x65, 0x34),
+
+        joystick_bg: rgb(0x12, 0x16, 0x1E),
+        joystick_ring: rgb(0xEB, 0xF2, 0xFF),
+        joystick_knob: rgb(0xE6, 0xEE, 0xFA),
+        joystick_accent: rgb(0x6E, 0xBE, 0xFF),
     }
 }
 
@@ -331,95 +341,105 @@ pub fn light_palette() -> ThemePalette {
 
         status_bar: rgb(0xF4, 0xF6, 0xFA),
         status_playing: rgb(0x15, 0x80, 0x3D),
+
+        joystick_bg: rgb(0xF4, 0xF7, 0xFC),
+        joystick_ring: rgb(0x33, 0x41, 0x55),
+        joystick_knob: rgb(0x47, 0x55, 0x69),
+        joystick_accent: rgb(0x1D, 0x63, 0xFF),
     }
 }
 
-/// Built-in tasteful winter pine-night Christmas theme (`christmas`).
+/// Built-in cozy, refined winter pine-night Christmas theme (`christmas`).
 pub fn christmas_palette() -> ThemePalette {
     ThemePalette {
         is_light: false,
 
-        // Core Surfaces
-        canvas: rgb(0x0C, 0x15, 0x13),
-        bar: rgb(0x10, 0x1C, 0x19),
-        chrome: rgb(0x13, 0x22, 0x1E),
-        panel: rgb(0x16, 0x27, 0x22),
-        panel_alt: rgb(0x20, 0x36, 0x30),
-        card: rgb(0x1A, 0x2D, 0x28),
-        card_hover: rgb(0x20, 0x36, 0x30),
-        input_bg: rgb(0x20, 0x36, 0x30),
-        pill_bg: rgb(0x20, 0x36, 0x30),
-        pill_hover: rgb(0x2A, 0x45, 0x3D),
-        popup_bg: rgb(0x13, 0x22, 0x1E),
-        overlay_scrim: rgba(0x06, 0x0D, 0x0B, 0xBA),
+        // Core Surfaces — rich deep pine-night & tasteful evergreen layers
+        canvas: rgb(0x0B, 0x15, 0x12),
+        bar: rgb(0x0F, 0x1C, 0x18),
+        chrome: rgb(0x13, 0x23, 0x1E),
+        panel: rgb(0x16, 0x29, 0x23),
+        panel_alt: rgb(0x1E, 0x35, 0x2E),
+        card: rgb(0x1A, 0x30, 0x29),
+        card_hover: rgb(0x23, 0x3E, 0x35),
+        input_bg: rgb(0x1D, 0x33, 0x2C),
+        pill_bg: rgb(0x1E, 0x35, 0x2E),
+        pill_hover: rgb(0x29, 0x46, 0x3D),
+        popup_bg: rgb(0x13, 0x24, 0x1F),
+        overlay_scrim: rgba(0x05, 0x0C, 0x0A, 0xBA),
 
         // Borders & Dividers
-        border: rgb(0x2B, 0x46, 0x3E),
-        border_subtle: rgb(0x21, 0x37, 0x31),
-        border_strong: rgb(0x3E, 0x61, 0x56),
-        divider: rgb(0x2B, 0x46, 0x3E),
+        border: rgb(0x2C, 0x49, 0x3F),
+        border_subtle: rgb(0x21, 0x39, 0x31),
+        border_strong: rgb(0x47, 0x6E, 0x61),
+        divider: rgb(0x2B, 0x46, 0x3D),
 
-        // Text
-        text: rgb(0xF2, 0xF7, 0xF5),
-        text_muted: rgb(0xA7, 0xC0, 0xB8),
-        text_dim: rgb(0x73, 0x8F, 0x86),
-        text_on_accent: rgb(0xFF, 0xFF, 0xFF),
+        // Text — crisp snow-white with frosty sage muted hierarchy
+        text: rgb(0xF5, 0xF9, 0xF7),
+        text_muted: rgb(0xAF, 0xC7, 0xBF),
+        text_dim: rgb(0x7B, 0x98, 0x8E),
+        text_on_accent: rgb(0xFF, 0xFD, 0xF9),
 
-        // Accents & Semantic
-        accent: rgb(0xC9, 0x3B, 0x4B),
-        accent_hover: rgb(0xDC, 0x4C, 0x5C),
-        accent_soft: rgba(0xC9, 0x3B, 0x4B, 0x38),
-        accent_secondary: rgb(0xE5, 0xB8, 0x5B),
-        success: rgb(0x38, 0xA1, 0x69),
-        warning: rgb(0xE5, 0xB8, 0x5B),
+        // Accents & Semantic — refined berry-red & warm holiday gold
+        accent: rgb(0xC8, 0x37, 0x46),
+        accent_hover: rgb(0xDC, 0x48, 0x58),
+        accent_soft: rgba(0xC8, 0x37, 0x46, 0x38),
+        accent_secondary: rgb(0xE6, 0xBA, 0x5E),
+        success: rgb(0x3F, 0xA8, 0x70),
+        warning: rgb(0xE6, 0xBA, 0x5E),
         danger: rgb(0xE0, 0x52, 0x5E),
-        info: rgb(0x68, 0xC5, 0xB8),
+        info: rgb(0x76, 0xC9, 0xC0),
 
         // Selection & Tabs
-        selection: rgb(0x4D, 0x1F, 0x27),
-        selection_text: rgb(0xF2, 0xF7, 0xF5),
-        tab_active: rgb(0x23, 0x3C, 0x35),
-        tab_inactive: rgb(0x10, 0x1C, 0x19),
-        tab_hover: rgb(0x20, 0x36, 0x30),
-        hover: rgb(0x20, 0x36, 0x30),
+        selection: rgb(0x54, 0x21, 0x29),
+        selection_text: rgb(0xFF, 0xFD, 0xF9),
+        tab_active: rgb(0x24, 0x3F, 0x37),
+        tab_inactive: rgb(0x0F, 0x1C, 0x18),
+        tab_hover: rgb(0x1F, 0x37, 0x30),
+        hover: rgb(0x21, 0x3A, 0x32),
 
         // Scrollbars & Controls
-        scrollbar_bg: rgb(0x10, 0x1C, 0x19),
-        scrollbar_thumb: rgb(0x33, 0x52, 0x49),
-        checkbox_bg: rgb(0x20, 0x36, 0x30),
-        slider_track: rgb(0x27, 0x40, 0x39),
-        slider_fill: rgb(0xC9, 0x3B, 0x4B),
+        scrollbar_bg: rgb(0x0F, 0x1C, 0x18),
+        scrollbar_thumb: rgb(0x37, 0x59, 0x4E),
+        checkbox_bg: rgb(0x1D, 0x33, 0x2C),
+        slider_track: rgb(0x27, 0x42, 0x39),
+        slider_fill: rgb(0xC8, 0x37, 0x46),
 
         // Specialized Panels
-        start_sidebar: rgb(0x10, 0x1C, 0x19),
-        start_canvas: rgb(0x0C, 0x15, 0x13),
-        start_card: rgb(0x1A, 0x2D, 0x28),
-        start_card_hover: rgb(0x20, 0x36, 0x30),
+        start_sidebar: rgb(0x0F, 0x1C, 0x18),
+        start_canvas: rgb(0x0B, 0x15, 0x12),
+        start_card: rgb(0x1A, 0x30, 0x29),
+        start_card_hover: rgb(0x23, 0x3E, 0x35),
 
-        explorer_row_alt: rgb(0x19, 0x2B, 0x26),
-        explorer_selected: rgb(0x4D, 0x1F, 0x27),
+        explorer_row_alt: rgb(0x19, 0x2E, 0x27),
+        explorer_selected: rgb(0x54, 0x21, 0x29),
 
-        output_info: rgb(0x68, 0xC5, 0xB8),
-        output_warn: rgb(0xE5, 0xB8, 0x5B),
+        output_info: rgb(0x76, 0xC9, 0xC0),
+        output_warn: rgb(0xE6, 0xBA, 0x5E),
         output_error: rgb(0xE0, 0x52, 0x5E),
-        output_print: rgb(0xF2, 0xF7, 0xF5),
+        output_print: rgb(0xF5, 0xF9, 0xF7),
 
-        anim_bg: rgb(0x10, 0x1C, 0x19),
-        anim_header: rgb(0x13, 0x22, 0x1E),
-        anim_track_even: rgb(0x16, 0x27, 0x22),
-        anim_track_odd: rgb(0x13, 0x22, 0x1E),
-        anim_playhead: rgb(0xE5, 0xB8, 0x5B),
-        anim_keyframe: rgb(0xA7, 0xC0, 0xB8),
-        anim_keyframe_selected: rgb(0xE5, 0xB8, 0x5B),
-        anim_accent: rgb(0xC9, 0x3B, 0x4B),
-        anim_event: rgb(0xE5, 0xB8, 0x5B),
+        anim_bg: rgb(0x0F, 0x1C, 0x18),
+        anim_header: rgb(0x13, 0x23, 0x1E),
+        anim_track_even: rgb(0x16, 0x29, 0x23),
+        anim_track_odd: rgb(0x13, 0x23, 0x1E),
+        anim_playhead: rgb(0xE6, 0xBA, 0x5E),
+        anim_keyframe: rgb(0xB7, 0xCF, 0xC7),
+        anim_keyframe_selected: rgb(0xE6, 0xBA, 0x5E),
+        anim_accent: rgb(0xC8, 0x37, 0x46),
+        anim_event: rgb(0xE6, 0xBA, 0x5E),
 
-        script_bg: rgb(0x0E, 0x19, 0x16),
-        script_gutter: rgb(0x13, 0x22, 0x1E),
-        script_line_highlight: rgba(0x2B, 0x46, 0x3E, 0x80),
+        script_bg: rgb(0x0D, 0x19, 0x15),
+        script_gutter: rgb(0x13, 0x23, 0x1E),
+        script_line_highlight: rgba(0x2C, 0x49, 0x3F, 0x80),
 
-        status_bar: rgb(0x10, 0x1C, 0x19),
-        status_playing: rgb(0x27, 0x67, 0x49),
+        status_bar: rgb(0x0F, 0x1C, 0x18),
+        status_playing: rgb(0x27, 0x6B, 0x4A),
+
+        joystick_bg: rgb(0x10, 0x20, 0x1C),
+        joystick_ring: rgb(0xE6, 0xBA, 0x5E),
+        joystick_knob: rgb(0xF5, 0xF9, 0xF7),
+        joystick_accent: rgb(0xC8, 0x37, 0x46),
     }
 }
 
@@ -800,6 +820,12 @@ const COLOR_TOKENS: &[ColorTokenSpec] = &[
     // Specialized Panels: Status Bar
     token!("Status Bar", status_bar, "Bottom status bar background"),
     token!("Status Bar", status_playing, "Status bar accent tint while Play/Run simulation is active"),
+
+    // Specialized Panels: Editor Joystick
+    token!("Editor Joystick", joystick_bg, "Outer pad disc background of the Edit-mode virtual joystick"),
+    token!("Editor Joystick", joystick_ring, "Outer ring border and directional tick marks of the virtual joystick"),
+    token!("Editor Joystick", joystick_knob, "Resting thumb knob fill of the virtual joystick"),
+    token!("Editor Joystick", joystick_accent, "Active thumb glow, pressed knob fill, and hold-to-hide progress arc"),
 ];
 
 /// Formats a `Color32` as `#RRGGBB` (when opaque) or `#RRGGBBAA` (when translucent).
@@ -1354,6 +1380,22 @@ mod tests {
         // Omitted token cleanly inherits from light_palette()
         assert_eq!(parsed.palette.panel, light_palette().panel);
         assert_eq!(parsed.palette.text, light_palette().text);
+        assert_eq!(parsed.palette.joystick_ring, light_palette().joystick_ring);
+
+        // Explicit joystick token overrides in XML
+        let joy_xml = r##"<RustudioTheme name="Festive Joy" base="dark">
+          <Colors>
+            <Color name="joystick_bg" value="#10201C" />
+            <Color name="joystick_ring" value="#E6BA5E" />
+            <Color name="joystick_knob" value="#F5F9F7" />
+            <Color name="joystick_accent" value="#C83746" />
+          </Colors>
+        </RustudioTheme>"##;
+        let parsed_joy = parse_xml_theme(joy_xml).expect("joystick XML overrides should parse");
+        assert_eq!(parsed_joy.palette.joystick_bg, Color32::from_rgb(0x10, 0x20, 0x1C));
+        assert_eq!(parsed_joy.palette.joystick_ring, Color32::from_rgb(0xE6, 0xBA, 0x5E));
+        assert_eq!(parsed_joy.palette.joystick_knob, Color32::from_rgb(0xF5, 0xF9, 0xF7));
+        assert_eq!(parsed_joy.palette.joystick_accent, Color32::from_rgb(0xC8, 0x37, 0x46));
 
         // base="dark" inheritance
         let dark_partial = r##"<RustudioTheme name="Midnight" base="dark"><Colors><Color name="accent" value="#FF00AA" /></Colors></RustudioTheme>"##;

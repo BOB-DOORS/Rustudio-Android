@@ -27,6 +27,7 @@ pub mod autosave;
 pub mod plugin_store;
 pub mod toolbox;
 pub mod ui_pointer;
+pub mod changelog_screen;
 pub mod update;
 pub mod account_ui;
 pub mod char_builder;

@@ -365,7 +365,8 @@ pub(crate) unsafe fn probe_cframe_header(l: *mut mlua::ffi::lua_State) {
     use std::sync::atomic::Ordering;
     unsafe {
         let p = mlua::ffi::lua_touserdata(l, -1) as *const u8;
-        let ok = !p.is_null()
+        let ok = cfg!(not(target_arch = "x86"))
+            && !p.is_null()
             && *p.sub(13) == CFRAME_TAG as u8
             && (p.sub(12) as *const i32).read_unaligned() == CFRAME_LEN as i32
             && mlua::ffi::lua_userdatatag(l, -1) == CFRAME_TAG

@@ -1797,7 +1797,7 @@ fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> 
     for v in t.sequence_values::<Value>() {
         if let Some(n) = match v? {
             Value::Number(n) => Some(n.round() as i64),
-            Value::Integer(i) => Some(i),
+            Value::Integer(i) => Some(i.into()),
             _ => None,
         } {
             if !ids.contains(&n) {

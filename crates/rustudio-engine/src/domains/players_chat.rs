@@ -455,7 +455,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 Some(Variant::Int32(n)) => n as i64,
                 _ => 0,
             };
-            one(Value::Integer(uid))
+            one(match mlua::Integer::try_from(uid) {
+                Ok(uid) => Value::Integer(uid),
+                Err(_) => Value::Number(uid as f64),
+            })
         }
         "GetSeatRequested" | "GetToolRequested" => one(Value::Nil),
         "SetRobloxLocaleId"
@@ -533,7 +536,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "GetUserThumbnailAsync" => {
             let id = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n.into(),
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
@@ -573,7 +576,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "GetCharacterAppearanceInfoAsync" => {
             let uid = match arg(args, 1) {
                 Value::Number(n) => n as i64,
-                Value::Integer(n) => n,
+                Value::Integer(n) => n.into(),
                 _ => return Err(rt_err("Argument 1 missing or nil")),
             };
             let look = world(lua)?.avatar.clone().filter(|l| l.user_id as i64 == uid);
@@ -1241,7 +1244,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (kind, a, b): (String, Value, Value)| {
             let int = |v: &Value| match v {
                 Value::Number(n) => *n as i64,
-                Value::Integer(n) => *n,
+                Value::Integer(n) => (*n).into(),
                 _ => 0,
             };
             let text = |v: &Value| match v {

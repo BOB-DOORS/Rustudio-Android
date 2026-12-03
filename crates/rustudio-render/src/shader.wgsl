@@ -1874,7 +1874,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let shadow = select(1.0, sun_shadow(in.world, normalize(in.normal)), ndl > 0.0);
         let sv = light_grid(in.world, normalize(in.normal));
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
-            + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
+            + g.sun_color.rgb * g.sun_dir.w * ndl * shadow);
         if (g.lightgrid.w > 0.0 && g.params.x > 0.5) {
             c += base * local_grid_light(in.world, normalize(in.normal));
         }
@@ -3862,7 +3862,11 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let a = (1.0 - y) * max(ao, 0.5) + y;
     let visibility = max(a, 0.5);
     if (SSAO_FAST_APPLY) {
-        return vec4<f32>(vec3<f32>(visibility * visibility), 1.0);
+        let encoded = vec3<f32>(0.55);
+        let q = max(vec3<f32>(visibility), visibility * (
+            visibility * (visibility * (encoded * 2.0404 - 0.3324)
+                + (encoded * -4.7951 + 0.6417)) + (encoded * 2.7552 + 0.6903)));
+        return vec4<f32>(q * q, 1.0);
     }
     // Native draw498 operates on sqrt(scene * exposure / 4).
     // Its blend multiplies that encoded scene; our HDR buffer is linear.

@@ -3693,6 +3693,9 @@ impl Physics {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
+            if b.is_sleeping() {
+                continue;
+            }
             let v = gv(b.linvel());
             for r in &a.parts {
                 out.insert(*r, v);
@@ -3702,6 +3705,9 @@ impl Physics {
             let Some(b) = self.world.bodies.get(h.body) else {
                 continue;
             };
+            if b.is_sleeping() {
+                continue;
+            }
             let v = gv(b.linvel());
             for p in &h.parts {
                 out.insert(p.part, v);
@@ -4304,10 +4310,10 @@ impl Physics {
                 };
                 if changed {
                     doc.mark_prop(*r, cframe);
+                    out.moved.push((*r, xf));
                 } else {
                     same += 1;
                 }
-                out.moved.push((*r, xf));
             }
         }
         rustudio_core::bench::add("ph_publish_unchanged", 0.0, same);

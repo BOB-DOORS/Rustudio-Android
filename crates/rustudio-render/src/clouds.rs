@@ -323,6 +323,7 @@ pub struct CloudsGpu {
     f16: wgpu::TextureFormat,
     /// The sun cover read back: 0 idle, 1 copy recorded (map after submit), 2 mapping.
     readback: u8,
+    last_cover_read: Option<std::time::Instant>,
     mapped: std::sync::Arc<std::sync::atomic::AtomicU8>,
     target: f32,
     cover: f32,
@@ -526,6 +527,7 @@ impl CloudsGpu {
             offset: Vec3::ZERO,
             f16,
             readback: 0,
+            last_cover_read: None,
             mapped: Default::default(),
             target: 1.0,
             cover: 1.0,
@@ -718,7 +720,9 @@ impl CloudsGpu {
             self.bsm_key = Some(key);
             pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &self.bsm_bg);
         }
-        if self.readback == 0 {
+        let cover_due = self.last_cover_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+        if self.readback == 0 && cover_due {
+            self.last_cover_read = Some(std::time::Instant::now());
             pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &self.quarter_bg);
             encoder.copy_texture_to_buffer(
                 self.cover_tex.as_image_copy(),

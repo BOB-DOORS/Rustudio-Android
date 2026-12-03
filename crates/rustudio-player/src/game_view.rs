@@ -889,10 +889,20 @@ impl Game {
                                 if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
                                     if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
-                                        let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
-                                        let have = rustudio_render::skin::slot_of(sp.r, p.len());
-                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
-                                        rustudio_render::skin::set_slot(sp.r, idx, p.len());
+                                        let corners = base.positions.len();
+                                        let have = rustudio_render::skin::slot_of(sp.r, corners);
+                                        let idx = match have {
+                                            Some(i) if rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin) => i,
+                                            _ => {
+                                                if have.is_none() {
+                                                    rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
+                                                }
+                                                let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+                                                let i = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
+                                                rustudio_render::skin::set_slot(sp.r, i, p.len());
+                                                i
+                                            }
+                                        };
                                         d.custom_mesh = Some(idx);
                                     }
                                 } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
@@ -2803,12 +2813,21 @@ impl Game {
                 }
             }
             rendered_fresh = true;
+            let auto_quality_active = if self.is_playing() {
+                matches!(rustudio_engine::gui::share().saved_quality, None | Some(0))
+            } else {
+                let edit = rustudio_core::rustudio_settings::edit_quality_level();
+                edit == Some(0)
+                    || (edit.is_none()
+                        && rustudio_core::rustudio_settings::quality_preset() == "automatic")
+            };
             let rendered = match (self.renderer.as_mut(), self.render_state.as_ref()) {
                 (Some(r), Some(rs)) => {
                     r.defer_postfx = !no_world_gui_or_fx;
                     r.keep_depth = !self.extra_adorn.is_empty()
                         || !self.extra_highlights.is_empty()
                         || self.highlight_index.as_ref().is_some_and(|idx| !idx.list().is_empty());
+                    r.automatic_quality_active = auto_quality_active;
                     r.render(
                         rs,
                         size,
@@ -3551,7 +3570,7 @@ pub struct LightingState {
     lightgrid_terrain: Option<([i32; 3], Option<std::sync::Arc<Vec<u8>>>)>,
     /// The last full build's inputs (its key and terrain plane), to skip a
     /// rebuild that would come out the same.
-    lightgrid_inputs: Option<(Vec<u32>, Option<std::sync::Arc<Vec<u8>>>)>,
+    lightgrid_inputs: Option<(u64, Option<std::sync::Arc<Vec<u8>>>)>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
     lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
@@ -4022,30 +4041,35 @@ impl Game {
             // local lights are kept up by their own path either way.
             drop(scope);
             let scope = rustudio_core::bench::scope("lg_inputs");
-            let mut inputs: Vec<u32> = Vec::with_capacity(prims.len() * 18 + 8);
-            inputs.extend(origin.map(|v| v as u32));
-            inputs.push(u32::from(shadows));
-            inputs.extend(sun.to_array().map(f32::to_bits));
-            for (i, (p, boxes)) in prims.iter().enumerate() {
-                if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
-                    // (not known yet: never the same as a build that knew it)
-                    inputs.push(u32::MAX - 1);
-                }
-                inputs.push(p.kind as u32);
-                inputs.extend(p.size.to_array().map(f32::to_bits));
-                inputs.extend(p.rot.map(f32::to_bits));
-                inputs.extend(p.pos.to_array().map(f32::to_bits));
-                inputs.push(p.transparency.to_bits());
-                match boxes {
-                    None => inputs.push(u32::MAX),
-                    Some(b) => {
-                        inputs.push(b.len() as u32);
-                        for (lo, hi) in b {
-                            inputs.extend(lo.to_array().into_iter().chain(hi.to_array()).map(f32::to_bits));
+            let inputs: u64 = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                origin.hash(&mut h);
+                shadows.hash(&mut h);
+                sun.to_array().map(f32::to_bits).hash(&mut h);
+                prims.len().hash(&mut h);
+                for (i, (p, boxes)) in prims.iter().enumerate() {
+                    if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
+                        (u32::MAX - 1).hash(&mut h);
+                    }
+                    (p.kind as u32).hash(&mut h);
+                    p.size.to_array().map(f32::to_bits).hash(&mut h);
+                    p.rot.map(f32::to_bits).hash(&mut h);
+                    p.pos.to_array().map(f32::to_bits).hash(&mut h);
+                    p.transparency.to_bits().hash(&mut h);
+                    match boxes {
+                        None => u32::MAX.hash(&mut h),
+                        Some(b) => {
+                            (b.len() as u32).hash(&mut h);
+                            for (lo, hi) in b {
+                                lo.to_array().map(f32::to_bits).hash(&mut h);
+                                hi.to_array().map(f32::to_bits).hash(&mut h);
+                            }
                         }
                     }
                 }
-            }
+                h.finish()
+            };
             let same_terrain = match (&terrain, &st.lightgrid_inputs) {
                 (None, Some((_, None))) => true,
                 (Some(a), Some((_, Some(b)))) => std::sync::Arc::ptr_eq(a, b),
@@ -4287,14 +4311,17 @@ impl Game {
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
         let quality = self.quality_profile();
-        let detail_level = quality.map_or_else(
-            || match rustudio_core::rustudio_settings::performance_value("detail") {
-                "low" => 0.0,
-                "medium" => 1.0,
-                _ => 2.0,
-            },
-            |p| p.detail(),
-        );
+        let user_detail = match rustudio_core::rustudio_settings::performance_value("detail") {
+            "low" => Some(0.0_f32),
+            "medium" => Some(1.0_f32),
+            _ => None,
+        };
+        let detail_level = match (quality, user_detail) {
+            (Some(p), Some(u)) => p.detail().min(u),
+            (Some(p), None) => p.detail(),
+            (None, Some(u)) => u,
+            (None, None) => 2.0,
+        };
         let voxel_lights = detail_level < 2.0;
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
@@ -4312,7 +4339,7 @@ impl Game {
             &self.lighting.indoor_irr,
         );
         if let Some(profile) = quality {
-            fl.globals.perf[0] = profile.detail();
+            fl.globals.perf[0] = detail_level;
             fl.globals.perf[3] = 1.0;
             fl.postfx.post_fx_tier = profile.post_fx_tier();
             if !profile.depth_of_field() {

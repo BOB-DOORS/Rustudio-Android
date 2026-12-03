@@ -21,6 +21,7 @@ pub struct ProbeGpu {
     slot_face_views: [[[wgpu::TextureView; 6]; LEVELS as usize]; 2],
     src_bg: wgpu::BindGroup,
     src_level_bgs: [wgpu::BindGroup; LEVELS as usize],
+    blit_bg: wgpu::BindGroup,
     /// The face is drawn here: multisampled and resolved to
     /// face_resolve_view, or that view itself at one sample (OpenGL).
     face_msaa: wgpu::TextureView,
@@ -188,15 +189,29 @@ impl ProbeGpu {
                 ],
             })
         };
+        let dummy_cube_view = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("env probe dummy cube"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: cube_fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }).create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
         let src_bg = make_bg(&src_view);
         let src_level_bgs: [wgpu::BindGroup; LEVELS as usize] =
             std::array::from_fn(|m| make_bg(&src_level_views[m]));
+        let blit_bg = make_bg(&dummy_cube_view);
         ProbeGpu {
             default_fill: pipe("fs_probe_default"),
             blit: pipe("fs_probe_blit"),
             down: pipe("fs_probe_down"),
             conv: pipe("fs_probe_conv"),
-            slots, slot_views, cur: 0, src, src_face_views, slot_face_views, src_bg, src_level_bgs,
+            slots, slot_views, cur: 0, src, src_face_views, slot_face_views, src_bg, src_level_bgs, blit_bg,
             face_msaa, samples, face_depth, face_resolve_view, globals_buf, params,
             params_cpu: Vec::new(), coeff, sampler, layout,
         }
@@ -281,7 +296,7 @@ impl ProbeGpu {
             encoder,
             &self.blit,
             &self.src_face_views[0][face as usize],
-            &self.src_level_bgs[1],
+            &self.blit_bg,
             [0.0, face as f32, 0.0, 0.0],
         );
     }

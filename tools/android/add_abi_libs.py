@@ -2,7 +2,7 @@ import sys
 import zipfile
 
 LIB_NAME = "librustudio_android.so"
-KEEP_STORED = (".so", ".arsc", "classes.dex")
+KEEP_STORED = (".so", ".arsc", ".dex")
 
 
 def is_signature(name):

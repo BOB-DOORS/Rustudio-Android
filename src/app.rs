@@ -212,6 +212,36 @@ pub struct PlaceTabEntry {
     pub is_team_create: bool,
 }
 
+/// Rolling 1.0-second frame counter for true per-second FPS display.
+#[derive(Default)]
+struct FpsCounter {
+    frames: std::collections::VecDeque<Instant>,
+}
+
+impl FpsCounter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&front) = self.frames.front() {
+            if now.saturating_duration_since(front) > Self::WINDOW {
+                self.frames.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, now: Instant) -> f32 {
+        self.frames.push_back(now);
+        self.prune(now);
+        self.frames.len() as f32
+    }
+
+    fn in_window_len(&self) -> usize {
+        self.frames.len()
+    }
+}
+
 pub struct Editor {
     pub game: Game,
     pub tool: Tool,
@@ -335,6 +365,7 @@ pub struct Editor {
     pub harness: Harness,
     pub last_frame: Instant,
     pub fps: f32,
+    fps_counter: FpsCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Visible error modal for failed place/model/3D imports (title, message).
     pub import_error: Option<(String, String)>,
@@ -636,6 +667,7 @@ impl RustudioApp {
             harness,
             last_frame: Instant::now(),
             fps: 0.0,
+            fps_counter: FpsCounter::default(),
             confirm_discard: None,
             import_error: None,
             last_selection: Vec::new(),
@@ -4061,7 +4093,7 @@ impl Editor {
                 "Snap off".into()
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
+                ui.label(RichText::new(format!("{:.0} fps", self.fps.max(0.0))).color(theme::current().text_dim));
             });
         });
     }
@@ -5816,16 +5848,7 @@ impl RustudioApp {
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
         // Periodic idle wakeups (e.g. 100 ms plugin idle poll) are not active frame pacing.
-        const IDLE_PAUSE_S: f32 = 0.055;
-        let continuous = ed.game.play.is_some() || ctx.requested_repaint_last_pass();
-        let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
-        if dt > 0.0 && !is_idle_gap && dt < 2.0 {
-            let prev_dt = if ed.fps > 0.5 { 1.0 / ed.fps } else { dt };
-            let avg_dt = prev_dt * 0.85 + dt * 0.15;
-            ed.fps = if avg_dt > 0.0 { 1.0 / avg_dt } else { 0.0 };
-        } else if is_idle_gap {
-            ed.fps = 0.0;
-        }
+        ed.fps = ed.fps_counter.record(now);
         ed.hud = HudStats::default();
         ed.game.poll_assets();
         ed.flush_output_changes();
@@ -7024,8 +7047,8 @@ impl RustudioApp {
             || ed.asset_picker.busy()
         {
             ctx.request_repaint();
-        } else if ed.fps >= 0.5 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        } else if ed.fps_counter.in_window_len() > 1 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         // Text copied this frame goes to the system clipboard too; a long
         // press on a text field has its Cut / Copy / Paste menu.

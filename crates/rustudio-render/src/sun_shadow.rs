@@ -247,6 +247,7 @@ struct SunPass {
 };
 @group(0) @binding(0) var<uniform> u: SunPass;
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var depth_sampler: sampler;
 @group(1) @binding(0) var moments_tex: texture_2d<f32>;
 @group(1) @binding(1) var moments_sampler: sampler;
 
@@ -270,7 +271,8 @@ fn clamp_moments(m: vec4<f32>) -> vec4<f32> {
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
-    let raw_d = textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0);
+    let clamped = clamp(px, vec2<i32>(0), vec2<i32>(hi));
+    let raw_d = DEPTH_READ_EXPR;
     let d = clamp(select(1.0, raw_d, raw_d == raw_d), 0.0, 1.0);
     let z = 2.0 * d - 1.0;
     let ep = clamp(exp(EVSM_POS_EXP * z), 1e-4, 255.0);
@@ -343,6 +345,8 @@ pub struct SunShadows {
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
+    h_layout: wgpu::BindGroupLayout,
+    depth_sampler: wgpu::Sampler,
     h_bg: wgpu::BindGroup,
     v_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -418,6 +422,13 @@ impl SunShadows {
             layout: &pass_layout,
             entries: &[pass_binding.clone()],
         });
+        let depth_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sun shadow depth nearest"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let h_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur across"),
             entries: &[
@@ -432,12 +443,22 @@ impl SunShadows {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
             ],
         });
         let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun shadow blur across"),
             layout: &h_layout,
-            entries: &[pass_binding, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) }],
+            entries: &[
+                pass_binding,
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&depth_sampler) },
+            ],
         });
         let v_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur down"),
@@ -467,11 +488,17 @@ impl SunShadows {
             ..Default::default()
         });
         let v_bgs: [Option<wgpu::BindGroup>; CASCADES] = [const { None }; CASCADES];
+        let depth_read = if crate::gpu_caps::depth_loads_as_float(device) {
+            "textureSampleLevel(depth_tex, depth_sampler, (vec2<f32>(clamped) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions(depth_tex)), 0.0).x"
+        } else {
+            "textureLoad(depth_tex, clamped, 0)"
+        };
+        let blur_wgsl = BLUR_WGSL.replace("DEPTH_READ_EXPR", depth_read);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
                 crate::gpu_caps::shader_for(device, &format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}",
+                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{blur_wgsl}",
                     mech::EVSM_POS_EXP,
                     mech::EVSM_NEG_EXP
                 ))
@@ -508,7 +535,7 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, atlas_fmt, temp_sizes, temp_views, pass_buf, pass_layout, pass_bg, h_bg, v_layout, sampler, v_bgs, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
+        SunShadows { atlas_view, atlas_fmt, temp_sizes, temp_views, pass_buf, pass_layout, pass_bg, h_layout, depth_sampler, h_bg, v_layout, sampler, v_bgs, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -665,9 +692,49 @@ impl SunShadows {
         })
     }
 
+    /// Builds a horizontal EVSM blur bind group reading directly from a cached
+    /// cascade depth view (skipping the restore-to-shared-depth pass when a
+    /// cascade has no moving or grass casters).
+    pub fn make_h_bg(&self, device: &wgpu::Device, depth_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur h (cached)"),
+            layout: &self.h_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.pass_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(std::mem::size_of::<PassRaw>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
+                },
+            ],
+        })
+    }
+
     /// Horizontal EVSM blur for cascade `i` from the shared depth map into
     /// cascade `i`'s dedicated scratch tile.
     pub fn blur_h(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_h_from(encoder, c, i, None);
+    }
+
+    /// Horizontal EVSM blur for cascade `i`, optionally reading directly from a
+    /// cached static depth bind group instead of the shared depth map.
+    pub fn blur_h_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &Cascade,
+        i: usize,
+        override_h_bg: Option<&wgpu::BindGroup>,
+    ) {
         let Some(temp_view) = self.temp_views[i].as_ref() else {
             return;
         };
@@ -678,7 +745,7 @@ impl SunShadows {
         pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
         pass.set_scissor_rect(0, 0, c.tile, c.tile);
         pass.set_pipeline(&self.h_pipe);
-        pass.set_bind_group(0, &self.h_bg, &offset);
+        pass.set_bind_group(0, override_h_bg.unwrap_or(&self.h_bg), &offset);
         pass.draw(0..3, 0..1);
     }
 

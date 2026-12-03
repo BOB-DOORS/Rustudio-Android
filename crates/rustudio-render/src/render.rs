@@ -3782,6 +3782,9 @@ pub struct Renderer {
     gl_builder: Option<GlPipelineBuilder>,
     /// Cloned queue handle so `tick_pipeline_warmup` can drive `gl_builder`.
     queue: wgpu::Queue,
+    /// True only when Automatic quality mode is actively driving quality level
+    /// adjustments (prevents GPU timestamp query readbacks on pinned manual levels).
+    pub automatic_quality_active: bool,
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -4179,7 +4182,7 @@ impl Renderer {
             },
             mapped_at_creation: false,
         });
-        let skip_shadow_atlases = caps.is_powervr();
+        let skip_shadow_atlases = caps.is_powervr() || !caps.hdr_float_rt;
         let shadow_side = if skip_shadow_atlases { 1 } else { SHADOW_SIZE };
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
@@ -4760,6 +4763,7 @@ impl Renderer {
             lower_thread: None,
             gl_builder: None,
             queue: queue.clone(),
+            automatic_quality_active: false,
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
@@ -6223,7 +6227,7 @@ impl Renderer {
             ],
         });
         // SSAO half-resolution target dimensions (1x1 dummy on PowerVR where SSAO is permanently skipped).
-        let half = if self.caps.is_powervr() {
+        let half = if self.caps.is_powervr() || !self.caps.r16_float_rt {
             [1, 1]
         } else {
             [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)]
@@ -6444,7 +6448,7 @@ impl Renderer {
         self.pool.flush();
         let max_dim = self.caps.limits.max_texture_dimension_2d.min(8192).max(1);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
-        crate::gpu_timing::set_automatic(frame.quality.is_some());
+        crate::gpu_timing::set_automatic(self.automatic_quality_active && frame.quality.is_some());
         // (bench: the Automatic level averaged over the run, and the share of
         // frames per shading tier, as "ms per frame")
         if let Some(q) = frame.quality {
@@ -7413,19 +7417,34 @@ impl Renderer {
                     drop(pass);
                     crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
                 }
-                let slot = self.sun_cache.slots[ci].as_ref().expect("sun cache slot");
-                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
-                pass.set_pipeline(&self.sun_cache.pipe);
-                pass.set_bind_group(0, &slot.bg, &[]);
-                pass.draw(0..3, 0..1);
-                draw_moving(&mut pass);
+                let has_moving_casters = !opaque_runs.is_empty()
+                    || !cutout_runs.is_empty()
+                    || shadow_ranges.iter().any(|r| skinned(r.0))
+                    || shadow_cutout_ranges.iter().any(|r| skinned(r.0))
+                    || !self.terrain_chunks.is_empty();
+                if has_moving_casters {
+                    let slot = self.sun_cache.slots[ci].as_ref().expect("sun cache slot");
+                    let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
+                    pass.set_pipeline(&self.sun_cache.pipe);
+                    pass.set_bind_group(0, &slot.bg, &[]);
+                    pass.draw(0..3, 0..1);
+                    draw_moving(&mut pass);
+                    drop(pass);
+                    crate::gpu_timing::mark(&mut encoder, "gpu: sun cascade 1-3 draw");
+                    sun.blur_h(&mut encoder, cascade, ci);
+                } else {
+                    let slot = self.sun_cache.slots[ci].as_mut().expect("sun cache slot");
+                    let h_bg = slot.blur_h_bg.get_or_insert_with(|| sun.make_h_bg(device, &slot.view));
+                    sun.blur_h_from(&mut encoder, cascade, ci, Some(h_bg));
+                }
             } else {
                 let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
                 draw_static(&mut pass, true);
                 draw_moving(&mut pass);
+                drop(pass);
+                crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
+                sun.blur_h(&mut encoder, cascade, ci);
             }
-            crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
-            sun.blur_h(&mut encoder, cascade, ci);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur h");
         }
         if let Some(sun) = self.sun.as_ref() {
@@ -7881,6 +7900,7 @@ impl Renderer {
             }
         };
         let ssao_on = !self.caps.is_powervr()
+            && self.caps.r16_float_rt
             && frame.globals.ssao[3] >= 0.5
             && frame.quality.map_or_else(
                 || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
@@ -8507,6 +8527,7 @@ impl Renderer {
 /// 60-68k (stats().ShadowsTriangleCount). RUSTUDIO_SHADOW_CACHE=0: off.
 struct SunCache {
     bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     pipe: wgpu::RenderPipeline,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
@@ -8517,6 +8538,7 @@ struct SunCacheSlot {
     side: u32,
     view: wgpu::TextureView,
     bg: wgpu::BindGroup,
+    blur_h_bg: Option<wgpu::BindGroup>,
     key: Option<u64>,
 }
 
@@ -8527,36 +8549,57 @@ impl SunCache {
     }
 
     fn new(device: &wgpu::Device) -> Self {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sun cache depth sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun cache"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: crate::gpu_caps::depth_sample_type(device),
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: crate::gpu_caps::depth_sample_type(device),
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
         });
+        let depth_read = if crate::gpu_caps::depth_loads_as_float(device) {
+            "textureSampleLevel(cached, cached_sampler, (vec2<f32>(vec2<i32>(p.xy)) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions(cached)), 0.0).x"
+        } else {
+            "textureLoad(cached, vec2<i32>(p.xy), 0)"
+        };
+        let src = format!(
+            r#"
+@group(0) @binding(0) var cached: texture_depth_2d;
+@group(0) @binding(1) var cached_sampler: sampler;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.5, 1.0);
+}}
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {{
+    return {depth_read};
+}}
+"#
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun cache"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, r#"
-@group(0) @binding(0) var cached: texture_depth_2d;
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
-}
-@fragment
-fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
-    return textureLoad(cached, vec2<i32>(p.xy), 0);
-}
-"#)
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(crate::gpu_caps::shader_for(device, &src).into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sun cache"),
@@ -8580,7 +8623,7 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        SunCache { bgl, pipe, slots: std::array::from_fn(|_| None) }
+        SunCache { bgl, sampler, pipe, slots: std::array::from_fn(|_| None) }
     }
 
     /// Drops the cached cascades that one of these changed casters reaches.
@@ -8611,9 +8654,12 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sun cache"),
                 layout: &self.bgl,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
             });
-            self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, key: None });
+            self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, blur_h_bg: None, key: None });
         }
         self.slots[ci].as_mut().expect("sun cache slot")
     }

@@ -282,9 +282,14 @@ impl Gui {
                             };
                             boxed(s, Vec3::ZERO)
                         }
-                        "CylinderHandleAdornment" | "ConeHandleAdornment" => {
+                        "CylinderHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0);
                             boxed(Vec3::new(r * 2.0, r * 2.0, num(d, a, "Height", 1.0)), Vec3::ZERO)
+                        }
+                        "ConeHandleAdornment" => {
+                            let r = num(d, a, "Radius", 1.0);
+                            let h = num(d, a, "Height", 1.0);
+                            boxed(Vec3::new(r * 2.0, r * 2.0, h), Vec3::new(0.0, 0.0, -h * 0.5))
                         }
                         "PyramidHandleAdornment" => {
                             let h = num(d, a, "Height", 1.0);

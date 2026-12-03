@@ -1206,6 +1206,17 @@ impl Editor {
         // On Android/touchscreens, a tap or drag often arrives without hover
         // and before `view_buttons[0]` flips true, so also read `interact_pos()`
         // and raw PointerButton/Touch positions inside `rect`.
+        let primary_press_pos = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if rect.contains(*pos) => Some(*pos),
+                _ => None,
+            })
+        });
         let event_pos = ctx.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerButton { pos, .. } => Some(*pos),
@@ -1213,8 +1224,8 @@ impl Editor {
                 _ => None,
             })
         });
-        let pointer = resp
-            .hover_pos()
+        let pointer = primary_press_pos
+            .or_else(|| resp.hover_pos())
             .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
             .or_else(|| {
                 if self.plugin_ui.view_buttons[0]
@@ -2233,6 +2244,251 @@ impl Editor {
         best.map(|(t, r)| (r, t))
     }
 
+    /// True when a touch landing at `pos` inside `rect` hits any visible 3D
+    /// plugin adornment (`Handles`, `ArcHandles`, `SphereHandleAdornment`,
+    /// `CylinderHandleAdornment`, `ConeHandleAdornment`, `LineHandleAdornment`,
+    /// `BoxHandleAdornment`, `ImageHandleAdornment`, `PyramidHandleAdornment`)
+    /// under `Workspace` or `CoreGui`, including adornments whose `Adornee` is
+    /// a `Model` (resolved via its world bounding box).
+    pub(crate) fn plugin_touch_hits_adornment(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        const ADORN_TOUCH_PX: f32 = 32.0;
+        const HANDLE_R: f32 = 0.55;
+        let doc = &self.game.doc;
+        let root = doc.dom.root_ref();
+        let resolve_adornee = |r: Ref, inst: &rbx_dom_weak::Instance| -> Option<(rustudio_core::math::Xform, glam::Vec3)> {
+            let target_ref = match doc.prop(r, "Adornee") {
+                Some(Variant::Ref(a)) if doc.exists(a) => Some(a),
+                _ => {
+                    let par = inst.parent();
+                    doc.exists(par).then_some(par)
+                }
+            }?;
+            let target_cls = doc.class_of(target_ref)?;
+            if target_cls == "Model" {
+                let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+                for sub in doc.subtree(target_ref) {
+                    if doc.class_of(sub).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+                        if let (Some(Variant::CFrame(c)), Some(Variant::Vector3(s))) =
+                            (doc.prop(sub, "CFrame"), doc.prop(sub, "Size"))
+                        {
+                            let x = rustudio_core::math::Xform::from_cframe(&c);
+                            let sv = rustudio_core::math::v3(s);
+                            let e = x.rot.x_axis.abs() * sv.x * 0.5
+                                + x.rot.y_axis.abs() * sv.y * 0.5
+                                + x.rot.z_axis.abs() * sv.z * 0.5;
+                            lo = lo.min(x.pos - e);
+                            hi = hi.max(x.pos + e);
+                        }
+                    }
+                }
+                if lo.x <= hi.x {
+                    return Some((
+                        rustudio_core::math::Xform {
+                            pos: (lo + hi) * 0.5,
+                            rot: glam::Mat3::IDENTITY,
+                        },
+                        hi - lo,
+                    ));
+                }
+                return None;
+            }
+            if let Some(Variant::CFrame(cf)) = doc.prop(target_ref, "CFrame") {
+                let ad_xf = rustudio_core::math::Xform::from_cframe(&cf);
+                let ad_size = match doc.prop(target_ref, "Size") {
+                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                    _ => glam::Vec3::ZERO,
+                };
+                return Some((ad_xf, ad_size));
+            }
+            None
+        };
+        let seg_hit = |p0: glam::Vec3, p1: glam::Vec3| -> bool {
+            match (self.game.cam.project(rect, p0), self.game.cam.project(rect, p1)) {
+                (Some(a), Some(b)) => {
+                    let ab = b - a;
+                    let len2 = ab.length_sq();
+                    let t = if len2 > 1e-4 {
+                        ((pos - a).dot(ab) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (a + ab * t).distance(pos) <= ADORN_TOUCH_PX
+                }
+                (Some(a), None) => a.distance(pos) <= ADORN_TOUCH_PX,
+                (None, Some(b)) => b.distance(pos) <= ADORN_TOUCH_PX,
+                (None, None) => false,
+            }
+        };
+        let sphere_hit = |center: glam::Vec3, radius: f32| -> bool {
+            self.game.cam.project(rect, center).is_some_and(|sp| {
+                let screen_r = radius / self.game.cam.world_per_px(rect, center).max(1e-4);
+                sp.distance(pos) <= (screen_r + ADORN_TOUCH_PX * 0.5).max(ADORN_TOUCH_PX)
+            })
+        };
+        for container_name in ["Workspace", "CoreGui"] {
+            let Some(container) = doc.find_child(root, container_name) else {
+                continue;
+            };
+            let mut stack = vec![container];
+            while let Some(r) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                let cls = inst.class.as_str();
+                if matches!(
+                    cls,
+                    "BoxHandleAdornment"
+                        | "SphereHandleAdornment"
+                        | "CylinderHandleAdornment"
+                        | "ConeHandleAdornment"
+                        | "LineHandleAdornment"
+                        | "ImageHandleAdornment"
+                        | "PyramidHandleAdornment"
+                        | "Handles"
+                        | "ArcHandles"
+                ) {
+                    let visible = match doc.prop(r, "Visible") {
+                        Some(Variant::Bool(b)) => b,
+                        _ => true,
+                    };
+                    if visible {
+                        if let Some((ad_xf, ad_size)) = resolve_adornee(r, inst) {
+                            let hit = match cls {
+                                "Handles" => {
+                                    let faces = match doc.prop(r, "Faces") {
+                                        Some(Variant::Faces(f)) => f,
+                                        _ => rbx_dom_weak::types::Faces::all(),
+                                    };
+                                    use rbx_dom_weak::types::Faces as F;
+                                    [
+                                        (F::RIGHT, glam::Vec3::X),
+                                        (F::LEFT, -glam::Vec3::X),
+                                        (F::TOP, glam::Vec3::Y),
+                                        (F::BOTTOM, -glam::Vec3::Y),
+                                        (F::BACK, glam::Vec3::Z),
+                                        (F::FRONT, -glam::Vec3::Z),
+                                    ]
+                                    .into_iter()
+                                    .any(|(flag, n)| {
+                                        if !faces.contains(flag) {
+                                            return false;
+                                        }
+                                        let out = (n * ad_size).abs().max_element() * 0.5 + 2.0;
+                                        sphere_hit(ad_xf.apply(n * out), HANDLE_R)
+                                    })
+                                }
+                                "ArcHandles" => {
+                                    let radius = (ad_size * 0.5).length() + 2.0;
+                                    let axes = match doc.prop(r, "Axes") {
+                                        Some(Variant::Axes(x)) => x,
+                                        _ => rbx_dom_weak::types::Axes::all(),
+                                    };
+                                    use rbx_dom_weak::types::Axes as A;
+                                    const SEGMENTS: usize = 32;
+                                    [
+                                        (A::X, glam::Vec3::Y, glam::Vec3::Z),
+                                        (A::Y, glam::Vec3::X, glam::Vec3::Z),
+                                        (A::Z, glam::Vec3::X, glam::Vec3::Y),
+                                    ]
+                                    .into_iter()
+                                    .any(|(flag, u, v)| {
+                                        if !axes.contains(flag) {
+                                            return false;
+                                        }
+                                        (0..SEGMENTS).any(|i| {
+                                            let t0 = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                                            let t1 = (i + 1) as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                                            let p0 = ad_xf.apply((u * t0.cos() + v * t0.sin()) * radius);
+                                            let p1 = ad_xf.apply((u * t1.cos() + v * t1.sin()) * radius);
+                                            seg_hit(p0, p1)
+                                        })
+                                    })
+                                }
+                                _ => {
+                                    let rel = match doc.prop(r, "SizeRelativeOffset") {
+                                        Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                                        _ => glam::Vec3::ZERO,
+                                    };
+                                    let local = match doc.prop(r, "CFrame") {
+                                        Some(Variant::CFrame(lcf)) => rustudio_core::math::Xform::from_cframe(&lcf),
+                                        _ => rustudio_core::math::Xform {
+                                            pos: glam::Vec3::ZERO,
+                                            rot: glam::Mat3::IDENTITY,
+                                        },
+                                    };
+                                    let off_xf = rustudio_core::math::Xform {
+                                        pos: ad_xf.apply(ad_size * rel * 0.5),
+                                        rot: ad_xf.rot,
+                                    };
+                                    let base = rustudio_core::math::Xform {
+                                        pos: off_xf.apply(local.pos),
+                                        rot: off_xf.rot * local.rot,
+                                    };
+                                    let num_prop = |k: &str, def: f32| match doc.prop(r, k) {
+                                        Some(Variant::Float32(v)) => v,
+                                        Some(Variant::Float64(v)) => v as f32,
+                                        _ => def,
+                                    };
+                                    match cls {
+                                        "SphereHandleAdornment" => {
+                                            sphere_hit(base.pos, num_prop("Radius", 1.0))
+                                        }
+                                        "ConeHandleAdornment" | "PyramidHandleAdornment" => {
+                                            let h = num_prop("Height", 1.0);
+                                            seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -h)))
+                                        }
+                                        "CylinderHandleAdornment" => {
+                                            let h = num_prop("Height", 1.0) * 0.5;
+                                            let r_ad = num_prop("Radius", 1.0);
+                                            seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, 0.0, -h)),
+                                                base.apply(glam::Vec3::new(0.0, 0.0, h)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(-r_ad, 0.0, 0.0)),
+                                                base.apply(glam::Vec3::new(r_ad, 0.0, 0.0)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, -r_ad, 0.0)),
+                                                base.apply(glam::Vec3::new(0.0, r_ad, 0.0)),
+                                            )
+                                        }
+                                        "LineHandleAdornment" => {
+                                            let l = num_prop("Length", 5.0);
+                                            seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -l)))
+                                        }
+                                        "BoxHandleAdornment" => {
+                                            let sz = match doc.prop(r, "Size") {
+                                                Some(Variant::Vector3(v)) => rustudio_core::math::v3(v) * 0.5,
+                                                _ => glam::Vec3::splat(0.5),
+                                            };
+                                            seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, 0.0, -sz.z)),
+                                                base.apply(glam::Vec3::new(0.0, 0.0, sz.z)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(-sz.x, 0.0, 0.0)),
+                                                base.apply(glam::Vec3::new(sz.x, 0.0, 0.0)),
+                                            ) || seg_hit(
+                                                base.apply(glam::Vec3::new(0.0, -sz.y, 0.0)),
+                                                base.apply(glam::Vec3::new(0.0, sz.y, 0.0)),
+                                            )
+                                        }
+                                        _ => self
+                                            .game
+                                            .cam
+                                            .project(rect, base.pos)
+                                            .is_some_and(|sp| sp.distance(pos) <= ADORN_TOUCH_PX),
+                                    }
+                                }
+                            };
+                            if hit {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        false
+    }
+
     /// True when a touch landing at `pos` inside `rect` hits an interactive
     /// plugin target (CoreGui sink, 3D Handles/ArcHandles/HandleAdornment
     /// including Eclipse Animator's CurrentCamera Axis gizmos, or an unlocked
@@ -2252,150 +2508,13 @@ impl Editor {
                 return true;
             }
         }
-        // Check visible HandleAdornments (e.g. Eclipse Animator's 3D Axis move/rotate
-        // gizmos parented under workspace.CurrentCamera or CoreGui) with a generous
-        // touch-friendly screen hit radius so dragging gizmo arrows/rings is effortless.
-        const ADORN_TOUCH_PX: f32 = 32.0;
-        let doc = &self.game.doc;
-        let root = doc.dom.root_ref();
-        for container_name in ["Workspace", "CoreGui"] {
-            let Some(container) = doc.find_child(root, container_name) else {
-                continue;
-            };
-            let mut stack = vec![container];
-            while let Some(r) = stack.pop() {
-                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
-                let cls = inst.class.as_str();
-                if matches!(
-                    cls,
-                    "BoxHandleAdornment"
-                        | "SphereHandleAdornment"
-                        | "CylinderHandleAdornment"
-                        | "ConeHandleAdornment"
-                        | "LineHandleAdornment"
-                        | "ImageHandleAdornment"
-                        | "Handles"
-                        | "ArcHandles"
-                ) {
-                    let visible = match doc.prop(r, "Visible") {
-                        Some(Variant::Bool(b)) => b,
-                        _ => true,
-                    };
-                    if visible {
-                        let adornee = match doc.prop(r, "Adornee") {
-                            Some(Variant::Ref(a)) if doc.exists(a) => Some(a),
-                            _ => None,
-                        };
-                        let target_ref = adornee.or_else(|| {
-                            let par = inst.parent();
-                            doc.exists(par).then_some(par)
-                        });
-                        if let Some(tr) = target_ref {
-                            if let Some(Variant::CFrame(cf)) = doc.prop(tr, "CFrame") {
-                                let ad_xf = rustudio_core::math::Xform::from_cframe(&cf);
-                                let ad_size = match doc.prop(tr, "Size") {
-                                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
-                                    _ => glam::Vec3::ZERO,
-                                };
-                                let rel = match doc.prop(r, "SizeRelativeOffset") {
-                                    Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
-                                    _ => glam::Vec3::ZERO,
-                                };
-                                let local = match doc.prop(r, "CFrame") {
-                                    Some(Variant::CFrame(lcf)) => rustudio_core::math::Xform::from_cframe(&lcf),
-                                    _ => rustudio_core::math::Xform {
-                                        pos: glam::Vec3::ZERO,
-                                        rot: glam::Mat3::IDENTITY,
-                                    },
-                                };
-                                let off_xf = rustudio_core::math::Xform {
-                                    pos: ad_xf.apply(ad_size * rel * 0.5),
-                                    rot: ad_xf.rot,
-                                };
-                                let base = rustudio_core::math::Xform {
-                                    pos: off_xf.apply(local.pos),
-                                    rot: off_xf.rot * local.rot,
-                                };
-                                let num_prop = |k: &str, def: f32| match doc.prop(r, k) {
-                                    Some(Variant::Float32(v)) => v,
-                                    Some(Variant::Float64(v)) => v as f32,
-                                    _ => def,
-                                };
-                                let seg_hit = |p0: glam::Vec3, p1: glam::Vec3| -> bool {
-                                    match (self.game.cam.project(rect, p0), self.game.cam.project(rect, p1)) {
-                                        (Some(a), Some(b)) => {
-                                            let ab = b - a;
-                                            let len2 = ab.length_sq();
-                                            let t = if len2 > 1e-4 {
-                                                ((pos - a).dot(ab) / len2).clamp(0.0, 1.0)
-                                            } else {
-                                                0.0
-                                            };
-                                            (a + ab * t).distance(pos) <= ADORN_TOUCH_PX
-                                        }
-                                        (Some(a), None) => a.distance(pos) <= ADORN_TOUCH_PX,
-                                        (None, Some(b)) => b.distance(pos) <= ADORN_TOUCH_PX,
-                                        (None, None) => false,
-                                    }
-                                };
-                                let hit = match cls {
-                                    "ConeHandleAdornment" => {
-                                        let h = num_prop("Height", 1.0);
-                                        seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -h)))
-                                    }
-                                    "CylinderHandleAdornment" => {
-                                        let h = num_prop("Height", 1.0) * 0.5;
-                                        let r_ad = num_prop("Radius", 1.0);
-                                        seg_hit(
-                                            base.apply(glam::Vec3::new(0.0, 0.0, -h)),
-                                            base.apply(glam::Vec3::new(0.0, 0.0, h)),
-                                        ) || seg_hit(
-                                            base.apply(glam::Vec3::new(-r_ad, 0.0, 0.0)),
-                                            base.apply(glam::Vec3::new(r_ad, 0.0, 0.0)),
-                                        ) || seg_hit(
-                                            base.apply(glam::Vec3::new(0.0, -r_ad, 0.0)),
-                                            base.apply(glam::Vec3::new(0.0, r_ad, 0.0)),
-                                        )
-                                    }
-                                    "LineHandleAdornment" => {
-                                        let l = num_prop("Length", 5.0);
-                                        seg_hit(base.pos, base.apply(glam::Vec3::new(0.0, 0.0, -l)))
-                                    }
-                                    "BoxHandleAdornment" => {
-                                        let sz = match doc.prop(r, "Size") {
-                                            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v) * 0.5,
-                                            _ => glam::Vec3::splat(0.5),
-                                        };
-                                        seg_hit(
-                                            base.apply(glam::Vec3::new(0.0, 0.0, -sz.z)),
-                                            base.apply(glam::Vec3::new(0.0, 0.0, sz.z)),
-                                        ) || seg_hit(
-                                            base.apply(glam::Vec3::new(-sz.x, 0.0, 0.0)),
-                                            base.apply(glam::Vec3::new(sz.x, 0.0, 0.0)),
-                                        ) || seg_hit(
-                                            base.apply(glam::Vec3::new(0.0, -sz.y, 0.0)),
-                                            base.apply(glam::Vec3::new(0.0, sz.y, 0.0)),
-                                        )
-                                    }
-                                    _ => self
-                                        .game
-                                        .cam
-                                        .project(rect, base.pos)
-                                        .is_some_and(|sp| sp.distance(pos) <= ADORN_TOUCH_PX),
-                                };
-                                if hit {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-                stack.extend_from_slice(inst.children());
-            }
+        if self.plugin_touch_hits_adornment(rect, pos) {
+            return true;
         }
         // Unlocked 3D parts (e.g. character rig limbs/body parts, models) route 1-finger
         // drags to the active plugin; locked background parts (e.g. Baseplate) fall
         // through to camera look so users can always look left/right around their scene.
+        let doc = &self.game.doc;
         let ray = self.game.cam.ray(rect, pos);
         if let Some((hit_ref, _)) = self.plugin_pick(&ray) {
             let locked = matches!(doc.prop(hit_ref, "Locked"), Some(Variant::Bool(true)));

@@ -917,13 +917,13 @@ impl Game {
                         }
                     }
                 } else {
-                    // No mesh yet (downloading) or none to have (Roblox refused
-                    // the download, or it doesn't parse): MeshParts have no box
-                    // fallback in Studio, so hide them until their mesh is in.
-                    // Regular Parts (e.g. R6 CharacterMesh limbs or SpecialMesh
-                    // Parts) fall back visibly to their primitive shape while
-                    // pending or if the cloud mesh is unavailable.
-                    if matches!(meshes.state(&asset.id), Some(Err(_))) {
+                    // Keep pending MeshParts hidden while actively downloading;
+                    // if the asset permanently failed (offline, 403/private, or
+                    // parse error), show a translucent placeholder box so
+                    // imported models never vanish invisibly. Regular Parts
+                    // fall back to their primitive shape.
+                    let failed = matches!(meshes.state(&asset.id), Some(Err(_)));
+                    if failed {
                         waiting = false;
                     }
                     let is_mesh_part = self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
@@ -938,6 +938,10 @@ impl Game {
                     if !is_mesh_part && has_primitive {
                         d.placeholder = false;
                         d.alpha = sp.draw.alpha;
+                    } else if failed {
+                        d.placeholder = true;
+                        d.alpha = sp.draw.alpha.min(0.55);
+                        alpha_forced = true;
                     } else {
                         d.alpha = 0.0;
                         d.placeholder = false;
@@ -2366,6 +2370,234 @@ impl Game {
         }
     }
 
+    /// Emits 3D wireframe range/direction guides for selected local lights
+    /// (`PointLight`, `SpotLight`, `SurfaceLight`) or selected `Part`/`Attachment`
+    /// hosts that directly parent them.
+    fn push_selected_light_guides(&self, lines: &mut Vec<LineVertex>) {
+        if self.doc.selection.is_empty() {
+            return;
+        }
+        let mut light_refs: Vec<Ref> = Vec::new();
+        let mut add_light = |r: Ref| {
+            if !light_refs.contains(&r) {
+                light_refs.push(r);
+            }
+        };
+        for &r in &self.doc.selection {
+            let Some(class) = self.doc.class_of(r) else {
+                continue;
+            };
+            if matches!(class.as_str(), "PointLight" | "SpotLight" | "SurfaceLight") {
+                add_light(r);
+            } else if rustudio_core::doc::is_a(&class, "BasePart")
+                || rustudio_core::doc::is_a(&class, "Attachment")
+            {
+                if let Some(inst) = self.doc.dom.get_by_ref(r) {
+                    for &c in inst.children() {
+                        if self.doc.class_of(c).is_some_and(|cc| {
+                            matches!(cc.as_str(), "PointLight" | "SpotLight" | "SurfaceLight")
+                        }) {
+                            add_light(c);
+                        }
+                    }
+                }
+            }
+        }
+        if light_refs.is_empty() {
+            return;
+        }
+
+        let push_seg = |out: &mut Vec<LineVertex>, a: Vec3, b: Vec3, color: [f32; 4]| {
+            out.push(LineVertex { pos: a.to_array(), color });
+            out.push(LineVertex { pos: b.to_array(), color });
+        };
+        let push_circle = |out: &mut Vec<LineVertex>,
+                           center: Vec3,
+                           axis_u: Vec3,
+                           axis_v: Vec3,
+                           radius: f32,
+                           segments: usize,
+                           color: [f32; 4]| {
+            let step = std::f32::consts::TAU / segments as f32;
+            for i in 0..segments {
+                let a0 = i as f32 * step;
+                let a1 = (i + 1) as f32 * step;
+                let p0 = center + (axis_u * a0.cos() + axis_v * a0.sin()) * radius;
+                let p1 = center + (axis_u * a1.cos() + axis_v * a1.sin()) * radius;
+                push_seg(out, p0, p1, color);
+            }
+        };
+        let face_dir = |fid: u32| match fid {
+            0 => Vec3::X,
+            1 => Vec3::Y,
+            2 => Vec3::Z,
+            3 => -Vec3::X,
+            4 => -Vec3::Y,
+            _ => -Vec3::Z,
+        };
+        let face_axes = |fid: u32| match fid {
+            0 | 3 => (Vec3::Y, Vec3::Z),
+            1 | 4 => (Vec3::X, Vec3::Z),
+            _ => (Vec3::X, Vec3::Y),
+        };
+        let f32_prop = |r: Ref, name: &str| match self.doc.prop(r, name) {
+            Some(Variant::Float32(v)) => Some(v),
+            Some(Variant::Float64(v)) => Some(v as f32),
+            Some(Variant::Int32(v)) => Some(v as f32),
+            Some(Variant::Int64(v)) => Some(v as f32),
+            _ => None,
+        };
+        let enum_prop = |r: Ref, name: &str| match self.doc.prop(r, name) {
+            Some(Variant::Enum(e)) => Some(e.to_u32()),
+            Some(Variant::Int32(n)) if n >= 0 => Some(n as u32),
+            _ => None,
+        };
+
+        for light_ref in light_refs {
+            let Some(class) = self.doc.class_of(light_ref) else {
+                continue;
+            };
+            let Some(host) = self.doc.dom.get_by_ref(light_ref).map(|i| i.parent()) else {
+                continue;
+            };
+            let Some(hclass) = self.doc.class_of(host) else {
+                continue;
+            };
+            let (pos, rot, size) = if rustudio_core::doc::is_a(&hclass, "BasePart") {
+                let Some(xf) = self
+                    .scene
+                    .get(host)
+                    .map(|sp| sp.xf)
+                    .or_else(|| rustudio_core::doc::xform_of(&self.doc, host))
+                else {
+                    continue;
+                };
+                let sz = match self.doc.prop(host, "Size") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::ONE,
+                };
+                (xf.pos, xf.rot, sz)
+            } else if rustudio_core::doc::is_a(&hclass, "Attachment") {
+                let Some(xf) = rustudio_core::attachment::world(&self.doc, host, true) else {
+                    continue;
+                };
+                (xf.pos, xf.rot, Vec3::ZERO)
+            } else {
+                continue;
+            };
+
+            if !pos.is_finite() || !rot.is_finite() || !size.is_finite() {
+                continue;
+            }
+            let size = size.abs();
+            let default_range = if matches!(class.as_str(), "SpotLight" | "SurfaceLight") {
+                16.0
+            } else {
+                8.0
+            };
+            let range = f32_prop(light_ref, "Range")
+                .filter(|v| v.is_finite())
+                .unwrap_or(default_range)
+                .clamp(0.0, mech::LIGHT_MAX_RANGE);
+            if !range.is_finite() || range <= 0.0 {
+                continue;
+            }
+            let enabled = !matches!(self.doc.prop(light_ref, "Enabled"), Some(Variant::Bool(false)));
+            let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+            let rgb = match self.doc.prop(light_ref, "Color") {
+                Some(Variant::Color3(c)) => [clamp01(c.r), clamp01(c.g), clamp01(c.b)],
+                Some(Variant::Color3uint8(c)) => [
+                    c.r as f32 / 255.0,
+                    c.g as f32 / 255.0,
+                    c.b as f32 / 255.0,
+                ],
+                _ => [1.0, 1.0, 1.0],
+            };
+            // Alpha >= 2.0 disables distance fade in fs_line while keeping depth testing.
+            let color = if enabled {
+                [rgb[0], rgb[1], rgb[2], 2.85]
+            } else {
+                [rgb[0] * 0.45, rgb[1] * 0.45, rgb[2] * 0.45, 2.35]
+            };
+
+            const CIRCLE_SEGMENTS: usize = 24;
+            match class.as_str() {
+                "PointLight" => {
+                    let ax = rot * Vec3::X;
+                    let ay = rot * Vec3::Y;
+                    let az = rot * Vec3::Z;
+                    push_circle(lines, pos, ax, ay, range, CIRCLE_SEGMENTS, color);
+                    push_circle(lines, pos, ax, az, range, CIRCLE_SEGMENTS, color);
+                    push_circle(lines, pos, ay, az, range, CIRCLE_SEGMENTS, color);
+                }
+                "SpotLight" => {
+                    let fid = enum_prop(light_ref, "Face").unwrap_or(5);
+                    let dir = (rot * face_dir(fid)).normalize_or_zero();
+                    let (u_local, v_local) = face_axes(fid);
+                    let u = rot * u_local;
+                    let v = rot * v_local;
+                    let angle = f32_prop(light_ref, "Angle")
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half = (angle * 0.5).to_radians();
+                    let dist = range * half.cos();
+                    let radius = range * half.sin();
+                    let base_center = pos + dir * dist;
+                    push_circle(lines, base_center, u, v, radius, CIRCLE_SEGMENTS, color);
+                    push_seg(lines, pos, base_center + u * radius, color);
+                    push_seg(lines, pos, base_center - u * radius, color);
+                    push_seg(lines, pos, base_center + v * radius, color);
+                    push_seg(lines, pos, base_center - v * radius, color);
+                }
+                "SurfaceLight" => {
+                    let fid = enum_prop(light_ref, "Face").unwrap_or(5);
+                    let n_local = face_dir(fid);
+                    let dir = (rot * n_local).normalize_or_zero();
+                    let (u_local, v_local) = face_axes(fid);
+                    let u = rot * u_local;
+                    let v = rot * v_local;
+                    let half_size = size * 0.5;
+                    let face_center = pos + rot * (n_local * (half_size * n_local.abs()).length());
+                    let hu = size.dot(u_local) * 0.5;
+                    let hv = size.dot(v_local) * 0.5;
+                    let c0 = face_center - u * hu - v * hv;
+                    let c1 = face_center + u * hu - v * hv;
+                    let c2 = face_center + u * hu + v * hv;
+                    let c3 = face_center - u * hu + v * hv;
+                    push_seg(lines, c0, c1, color);
+                    push_seg(lines, c1, c2, color);
+                    push_seg(lines, c2, c3, color);
+                    push_seg(lines, c3, c0, color);
+
+                    let angle = f32_prop(light_ref, "Angle")
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(90.0)
+                        .clamp(0.0, mech::LIGHT_MAX_ANGLE);
+                    let half = (angle * 0.5).to_radians();
+                    let dist = range * half.cos();
+                    let spread = range * half.sin();
+                    let far_center = face_center + dir * dist;
+                    let hu_far = hu + spread;
+                    let hv_far = hv + spread;
+                    let f0 = far_center - u * hu_far - v * hv_far;
+                    let f1 = far_center + u * hu_far - v * hv_far;
+                    let f2 = far_center + u * hu_far + v * hv_far;
+                    let f3 = far_center - u * hu_far + v * hv_far;
+                    push_seg(lines, f0, f1, color);
+                    push_seg(lines, f1, f2, color);
+                    push_seg(lines, f2, f3, color);
+                    push_seg(lines, f3, f0, color);
+                    push_seg(lines, c0, f0, color);
+                    push_seg(lines, c1, f1, color);
+                    push_seg(lines, c2, f2, color);
+                    push_seg(lines, c3, f3, color);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn draw_world(
         &mut self,
         ctx: &egui::Context,
@@ -2393,6 +2625,7 @@ impl Game {
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
+        self.push_selected_light_guides(&mut lines);
         let ppp = ctx.pixels_per_point();
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
@@ -3595,7 +3828,15 @@ impl Game {
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
         let quality = self.quality_profile();
-        let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
+        let detail_level = quality.map_or_else(
+            || match rustudio_core::rustudio_settings::performance_value("detail") {
+                "low" => 0.0,
+                "medium" => 1.0,
+                _ => 2.0,
+            },
+            |p| p.detail(),
+        );
+        let voxel_lights = detail_level < 2.0;
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
         }, voxel_lights);

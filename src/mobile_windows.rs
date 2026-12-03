@@ -114,6 +114,14 @@ pub fn collapsed_width(expanded_width: f32) -> f32 {
 pub fn window_id_for_tab(tab: &Tab) -> String {
     match tab {
         Tab::Script(r) => format!("script:{r:?}"),
+        Tab::Plugin(n) => {
+            let k = tab.key();
+            if k == "plugin:" || k.is_empty() {
+                format!("plugin:{n}")
+            } else {
+                k.to_string()
+            }
+        }
         other => other.key().to_string(),
     }
 }
@@ -710,6 +718,20 @@ impl MobileWindowManager {
 
     /// Opens `tab` as a floating window, or focuses (and expands) it if already open.
     pub fn open_or_focus(&mut self, tab: Tab, title: String, bounds: Rect) {
+        self.open_or_focus_with_size(tab, title, bounds, None, None);
+    }
+
+    /// Opens `tab` as a floating window with an optional requested initial size
+    /// and position (used by plugin `DockWidgetPluginGui` float widgets and
+    /// Plugin Mode overlays), or focuses and expands it if already open.
+    pub fn open_or_focus_with_size(
+        &mut self,
+        tab: Tab,
+        title: String,
+        bounds: Rect,
+        initial_size: Option<Vec2>,
+        initial_pos: Option<Pos2>,
+    ) {
         let id = window_id_for_tab(&tab);
         let title_h = self.current_title_bar_height();
 
@@ -724,7 +746,21 @@ impl MobileWindowManager {
             return;
         }
 
-        let (pos, size) = default_placement_for(tab.key(), bounds, &self.windows);
+        let (default_pos, default_size) = default_placement_for(tab.key(), bounds, &self.windows);
+        let size = match initial_size {
+            Some(sz) if sz.x.is_finite() && sz.y.is_finite() && sz.x > 0.0 && sz.y > 0.0 => {
+                Vec2::new(sz.x.max(120.0), sz.y.max(title_h + 40.0))
+            }
+            _ => default_size,
+        };
+        let pos = match initial_pos {
+            Some(p) if p.is_finite() => p,
+            _ => default_pos,
+        };
+        let min_size = [
+            DEFAULT_MIN_SIZE[0].min(size.x).max(120.0),
+            DEFAULT_MIN_SIZE[1].min(size.y).max(title_h + 40.0),
+        ];
         let z = self.alloc_z();
         let mut win = FloatingWindowState {
             id,
@@ -732,7 +768,7 @@ impl MobileWindowManager {
             title,
             pos: [pos.x, pos.y],
             size: [size.x, size.y],
-            min_size: DEFAULT_MIN_SIZE,
+            min_size,
             collapsed: false,
             minimized: false,
             rail_side: Some(crate::panels::default_rail_side(tab.key())),
@@ -744,6 +780,34 @@ impl MobileWindowManager {
             self.newly_opened.push(win.id.clone());
         }
         self.windows.push(win);
+    }
+
+    /// Updates the displayed title of an open floating window hosting `tab`
+    /// (for live `DockWidgetPluginGui.Title` updates).
+    pub fn set_title(&mut self, tab: &Tab, title: String) {
+        if title.is_empty() {
+            return;
+        }
+        let id = window_id_for_tab(tab);
+        if let Some(w) = self.windows.iter_mut().find(|w| w.tab == *tab || w.id == id) {
+            if w.title != title {
+                w.title = title;
+            }
+        }
+    }
+
+    /// Updates the expanded size of a floating window hosting `tab` and clamps it to `bounds`.
+    pub fn set_size(&mut self, tab: &Tab, size: Vec2, bounds: Rect) {
+        if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+            return;
+        }
+        let id = window_id_for_tab(tab);
+        let title_h = self.current_title_bar_height();
+        if let Some(w) = self.windows.iter_mut().find(|w| w.tab == *tab || w.id == id) {
+            w.size = [size.x, size.y];
+            w.clamp_to_bounds(bounds, title_h);
+            self.preferred_height.insert(w.id.clone(), w.size[1]);
+        }
     }
 
     /// Closes the floating window matching `key` (`id` or `tab.key()`), returning
@@ -800,13 +864,23 @@ impl MobileWindowManager {
     /// Writes the screen rectangles occupied by visible floating windows in
     /// ascending `z_order` into `out`, reusing its capacity.
     pub fn fill_hit_rects(&self, out: &mut Vec<Rect>) {
+        self.fill_hit_rects_filtered(out, |_| true);
+    }
+
+    /// Writes the screen rectangles occupied by visible floating windows matching
+    /// `filter` in ascending `z_order` into `out`, reusing its capacity.
+    pub fn fill_hit_rects_filtered(
+        &self,
+        out: &mut Vec<Rect>,
+        filter: impl Fn(&FloatingWindowState) -> bool,
+    ) {
         out.clear();
         if self.windows.is_empty() {
             return;
         }
         let title_h = self.current_title_bar_height();
         let mut order: Vec<usize> = (0..self.windows.len())
-            .filter(|&i| !self.windows[i].minimized)
+            .filter(|&i| !self.windows[i].minimized && filter(&self.windows[i]))
             .collect();
         order.sort_by_key(|&i| (self.windows[i].z_order, i));
         out.reserve(order.len());
@@ -825,6 +899,16 @@ impl MobileWindowManager {
     /// Writes title-bar and resize-grip rects for immediate touch dragging
     /// into `out`, reusing its capacity.
     pub fn fill_drag_handle_rects(&self, out: &mut Vec<Rect>) {
+        self.fill_drag_handle_rects_filtered(out, |_| true);
+    }
+
+    /// Writes title-bar and resize-grip rects for visible floating windows matching
+    /// `filter` into `out`, reusing its capacity.
+    pub fn fill_drag_handle_rects_filtered(
+        &self,
+        out: &mut Vec<Rect>,
+        filter: impl Fn(&FloatingWindowState) -> bool,
+    ) {
         out.clear();
         if self.windows.is_empty() {
             return;
@@ -832,7 +916,7 @@ impl MobileWindowManager {
         let title_h = self.current_title_bar_height();
         let edge_in = if self.touch_mode { 10.0 } else { 6.0 };
         let edge_out = if self.touch_mode { 14.0 } else { 8.0 };
-        for w in self.windows.iter().filter(|w| !w.minimized) {
+        for w in self.windows.iter().filter(|w| !w.minimized && filter(w)) {
             let r = w.visible_rect(title_h);
             let title_r = Rect::from_min_max(r.min, Pos2::new(r.max.x, (r.min.y + title_h).min(r.max.y)));
             let lay = TitleBarLayout::compute(title_r, self.touch_mode);
@@ -976,6 +1060,20 @@ impl MobileWindowManager {
         ctx: &egui::Context,
         bounds: Rect,
         modal_open: bool,
+        render_body: impl FnMut(&mut egui::Ui, &mut Tab),
+    ) -> Vec<MobileWindowAction> {
+        self.show_filtered(ctx, bounds, modal_open, |_| true, render_body)
+    }
+
+    /// Renders only floating windows matching `filter` on `egui::Order::Middle`
+    /// inside `bounds` (used by Fullscreen Plugin Mode so built-in floating panels
+    /// stay hidden while plugin widgets and RuANIMATOR remain draggable and resizable).
+    pub fn show_filtered(
+        &mut self,
+        ctx: &egui::Context,
+        bounds: Rect,
+        modal_open: bool,
+        filter: impl Fn(&FloatingWindowState) -> bool,
         mut render_body: impl FnMut(&mut egui::Ui, &mut Tab),
     ) -> Vec<MobileWindowAction> {
         self.clamp_all(bounds);
@@ -989,7 +1087,13 @@ impl MobileWindowManager {
         } else {
             RESIZE_EDGE_HIT_DESKTOP
         };
-        let top_z = self.windows.iter().filter(|w| !w.minimized).map(|w| w.z_order).max().unwrap_or(0);
+        let top_z = self
+            .windows
+            .iter()
+            .filter(|w| !w.minimized && filter(w))
+            .map(|w| w.z_order)
+            .max()
+            .unwrap_or(0);
 
         let mut order = std::mem::take(&mut self.order_buf);
         order.clear();
@@ -1009,7 +1113,7 @@ impl MobileWindowManager {
         let mut to_focus: Option<usize> = None;
 
         for &idx in &order {
-            if self.windows[idx].minimized {
+            if self.windows[idx].minimized || !filter(&self.windows[idx]) {
                 continue;
             }
             let win_id = self.windows[idx].id.clone();
@@ -1928,5 +2032,147 @@ mod tests {
             pr_orig,
             "Properties floating window must restore at exact (pos, size, rail_side)"
         );
+    }
+
+    #[test]
+    fn open_or_focus_with_size_and_set_title_for_plugin_tabs() {
+        let bounds = tablet_bounds();
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+
+        // Open two distinct plugin widgets with explicit size and position.
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(0),
+            "Rig Builder".into(),
+            bounds,
+            Some(Vec2::new(260.0, 200.0)),
+            Some(Pos2::new(120.0, 90.0)),
+        );
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(1),
+            "Terrain Brush".into(),
+            bounds,
+            Some(Vec2::new(300.0, 240.0)),
+            Some(Pos2::new(420.0, 110.0)),
+        );
+
+        assert_eq!(mgr.len(), 2);
+        let id0 = window_id_for_tab(&Tab::Plugin(0));
+        let id1 = window_id_for_tab(&Tab::Plugin(1));
+        assert_ne!(id0, id1, "distinct Tab::Plugin slots must have distinct window IDs");
+
+        let w0 = mgr.get(&id0).expect("plugin 0 open");
+        assert_eq!(w0.title, "Rig Builder");
+        assert_eq!(w0.pos, [120.0, 90.0]);
+        assert_eq!(w0.size, [260.0, 200.0]);
+
+        let w1 = mgr.get(&id1).expect("plugin 1 open");
+        assert_eq!(w1.title, "Terrain Brush");
+        assert_eq!(w1.pos, [420.0, 110.0]);
+        assert_eq!(w1.size, [300.0, 240.0]);
+        assert_eq!(mgr.focused_id(), Some(id1.as_str()));
+
+        // Live DockWidgetPluginGui.Title update via set_title.
+        mgr.set_title(&Tab::Plugin(0), "Rig Builder v2".into());
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder v2");
+        assert_eq!(mgr.get(&id1).unwrap().title, "Terrain Brush");
+
+        // Empty title must be ignored rather than blanking the title bar.
+        mgr.set_title(&Tab::Plugin(0), String::new());
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder v2");
+
+        // Re-focusing Plugin(0) promotes it without duplicating and updates non-empty title.
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(0),
+            "Rig Builder Pro".into(),
+            bounds,
+            Some(Vec2::new(500.0, 400.0)),
+            None,
+        );
+        assert_eq!(mgr.len(), 2);
+        assert_eq!(mgr.focused_id(), Some(id0.as_str()));
+        assert_eq!(mgr.get(&id0).unwrap().title, "Rig Builder Pro");
+    }
+
+    #[test]
+    fn plugin_and_anim_editor_dragging_and_filtered_plugin_mode_rects() {
+        let bounds = tablet_bounds();
+        let title_h = TITLE_BAR_HEIGHT_TOUCH;
+        let mut mgr = MobileWindowManager::new().with_touch_mode(true);
+
+        // Built-in panel (hidden in Plugin Mode) + Plugin widget + RuANIMATOR.
+        mgr.open_or_focus(Tab::Explorer, "Explorer".into(), bounds);
+        mgr.open_or_focus_with_size(
+            Tab::Plugin(2),
+            "Moon Animator".into(),
+            bounds,
+            Some(Vec2::new(280.0, 210.0)),
+            Some(Pos2::new(80.0, 80.0)),
+        );
+        mgr.open_or_focus_with_size(
+            Tab::AnimEditor,
+            "RuANIMATOR".into(),
+            bounds,
+            Some(Vec2::new(640.0, 200.0)),
+            Some(Pos2::new(100.0, 420.0)),
+        );
+        mgr.set_title(&Tab::AnimEditor, "RuANIMATOR - Idle".into());
+        assert_eq!(
+            mgr.get(&window_id_for_tab(&Tab::AnimEditor)).unwrap().title,
+            "RuANIMATOR - Idle"
+        );
+
+        let pm_filter = |w: &FloatingWindowState| {
+            matches!(w.tab, Tab::Plugin(_)) || w.tab == Tab::AnimEditor
+        };
+
+        // Filtered hit rects and drag handle rects exclude Explorer and include Plugin + AnimEditor.
+        let mut hit_rects = Vec::new();
+        let mut drag_rects = Vec::new();
+        mgr.fill_hit_rects_filtered(&mut hit_rects, pm_filter);
+        mgr.fill_drag_handle_rects_filtered(&mut drag_rects, pm_filter);
+        assert_eq!(hit_rects.len(), 2, "only Plugin and AnimEditor should be hit-tested in Plugin Mode");
+        // Each expanded window contributes 1 title-bar drag rect + 1 bottom-right resize corner rect.
+        assert_eq!(drag_rects.len(), 4);
+
+        // Drag both Tab::Plugin(2) and Tab::AnimEditor and verify movement + bounds clamping.
+        let plug_id = window_id_for_tab(&Tab::Plugin(2));
+        let anim_id = window_id_for_tab(&Tab::AnimEditor);
+
+        {
+            let w = mgr.windows_mut().iter_mut().find(|w| w.id == plug_id).unwrap();
+            let before = w.pos;
+            w.drag_by(Vec2::new(150.0, 75.0), bounds, title_h);
+            assert_eq!(w.pos, [before[0] + 150.0, before[1] + 75.0]);
+            // Clamp far outside bounds.
+            w.drag_by(Vec2::new(5000.0, -5000.0), bounds, title_h);
+            assert!(bounds.contains_rect(w.visible_rect(title_h)));
+        }
+        {
+            let w = mgr.windows_mut().iter_mut().find(|w| w.id == anim_id).unwrap();
+            let before = w.pos;
+            w.drag_by(Vec2::new(90.0, -120.0), bounds, title_h);
+            assert_eq!(w.pos, [before[0] + 90.0, before[1] - 120.0]);
+            assert!(bounds.contains_rect(w.visible_rect(title_h)));
+        }
+
+        // Verify show_filtered only renders Plugin + AnimEditor bodies (skipping Explorer).
+        let ctx = egui::Context::default();
+        let mut rendered = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(bounds),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let actions = mgr.show_filtered(ui.ctx(), bounds, false, pm_filter, |body_ui, tab| {
+                rendered.push(*tab);
+                body_ui.label("plugin mode body");
+            });
+            assert!(actions.is_empty());
+        });
+        out.textures_delta.clear();
+        assert_eq!(rendered.len(), 2);
+        assert!(rendered.contains(&Tab::Plugin(2)));
+        assert!(rendered.contains(&Tab::AnimEditor));
+        assert!(!rendered.contains(&Tab::Explorer));
     }
 }

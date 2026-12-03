@@ -427,11 +427,13 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.allocate_exact_size(full_screen.size(), Sense::click_and_drag()).1
             });
+        let backdrop_layer = backdrop.response.layer_id;
         let area = egui::Area::new(egui::Id::new("insert_object_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(anim_pos)
             .show(ctx, |ui| {
-                ui.ctx().move_to_top(ui.layer_id());
+                let popup_layer = ui.layer_id();
+                ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, popup_layer));
                 if appear_ease < 0.999 {
                     ui.multiply_opacity(0.25 + 0.75 * appear_ease);
                 }

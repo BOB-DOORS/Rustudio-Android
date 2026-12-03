@@ -310,10 +310,10 @@ impl EditSync {
                 break;
             };
             if parent == root {
-                return rustudio_core::doc::in_unsaved_service(d, cur);
-            }
-            if rustudio_core::doc::in_unsaved_service(d, parent) {
-                return true;
+                return d.dom.get_by_ref(cur).is_some_and(|i| {
+                    doc::UNSAVED_SERVICES.contains(&i.class.as_str())
+                        || (cur == r && doc::is_service(i.class.as_str()))
+                });
             }
             cur = parent;
         }
@@ -328,6 +328,7 @@ impl EditSync {
         });
         let mut touched = false;
         let mut dirty_joints: HashSet<Ref> = HashSet::new();
+        let mut dirty_cframe_parts: HashSet<Ref> = HashSet::new();
         if let Marks::Some(list) = d.marks_for(Reader::Plugins) {
             let mut sink = Pending::default();
             let mut seen: HashSet<Ref> = HashSet::new();
@@ -358,6 +359,13 @@ impl EditSync {
                             .is_some_and(|i| is_edit_joint_class(i.class.as_str()))
                         {
                             dirty_joints.insert(r);
+                        } else if name.as_str() == "CFrame"
+                            && d.dom
+                                .get_by_ref(r)
+                                .is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+                            && d.workspace().is_some_and(|ws| d.is_ancestor(ws, r))
+                        {
+                            dirty_cframe_parts.insert(r);
                         }
                         let is_current_camera_view_prop = current_camera == Some(r)
                             && d.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera")
@@ -386,6 +394,24 @@ impl EditSync {
                 }
             }
             touched = true;
+        }
+        if !dirty_cframe_parts.is_empty() {
+            if let Some(ws) = d.workspace() {
+                for inst in d.dom.descendants_of(ws) {
+                    if !is_edit_joint_class(inst.class.as_str()) {
+                        continue;
+                    }
+                    let j = inst.referent();
+                    if matches!(d.prop(j, "Enabled"), Some(Variant::Bool(false))) {
+                        continue;
+                    }
+                    if let Some((p0, _, _, _)) = rustudio_core::body::joint_frames_for(d, inst) {
+                        if dirty_cframe_parts.contains(&p0) {
+                            dirty_joints.insert(j);
+                        }
+                    }
+                }
+            }
         }
         solve_edit_joints(d, &dirty_joints);
         // (The selection is compared at the next `take`: a plugin's own
@@ -501,5 +527,70 @@ mod tests {
 
         doc.mark_prop(cam, ustr("Name"));
         assert!(sync.after_frame(&mut doc), "non-view CurrentCamera prop should still mark touched");
+    }
+
+    #[test]
+    fn part0_cframe_mutation_propagates_to_jointed_part1_via_solve_edit_joints() {
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let ws = doc.workspace().expect("workspace");
+
+        let p0_init = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let p1_init = Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY };
+        let c0 = Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY };
+        let c1 = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let transform = Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY };
+
+        let p0 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("RootPart")
+                .with_property("CFrame", Variant::CFrame(p0_init.to_cframe())),
+        );
+        let p1 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("CFrame", Variant::CFrame(p1_init.to_cframe())),
+        );
+        let _motor = doc.dom.insert(
+            p0,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("RootJoint")
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                .with_property("C1", Variant::CFrame(c1.to_cframe()))
+                .with_property("Transform", Variant::CFrame(transform.to_cframe())),
+        );
+
+        let mut sync = EditSync::default();
+        let _ = sync.take(&mut doc);
+
+        // Mutate Part0.CFrame (simulating a root move by an animation plugin).
+        let p0_moved = Xform { pos: Vec3::new(10.0, 5.0, -3.0), rot: Mat3::IDENTITY };
+        if let Some(inst) = doc.dom.get_by_ref_mut(p0) {
+            inst.properties.insert(ustr("CFrame"), Variant::CFrame(p0_moved.to_cframe()));
+        }
+        doc.mark_prop(p0, ustr("CFrame"));
+
+        assert!(sync.after_frame(&mut doc), "Part0.CFrame edit under Workspace should mark touched");
+
+        // Expected Part1 = Part0 * C0 * Transform * C1^-1 = (10, 5, -3) + (0, 2, 0) + (0, 1, 0).
+        let Some(Variant::CFrame(p1_cf)) = doc.prop(p1, "CFrame") else {
+            panic!("Part1 CFrame missing");
+        };
+        let p1_after = Xform::from_cframe(&p1_cf);
+        let expected = Vec3::new(10.0, 8.0, -3.0);
+        assert!(
+            (p1_after.pos - expected).length() < 1e-4,
+            "Part1.CFrame did not propagate from Part0.CFrame: got {:?}, expected {:?}",
+            p1_after.pos,
+            expected
+        );
+
+        // Derived Part1.CFrame writes must not echo back to Reader::Plugins on the next frame.
+        let next = sync.take(&mut doc);
+        assert!(next.props.is_empty(), "derived Part1.CFrame should not echo back: {:?}", next.props);
     }
 }

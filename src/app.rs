@@ -336,6 +336,8 @@ pub struct Editor {
     pub last_frame: Instant,
     pub fps: f32,
     pub confirm_discard: Option<PendingAction>,
+    /// Visible error modal for failed place/model/3D imports (title, message).
+    pub import_error: Option<(String, String)>,
     /// Selection as of the last Explorer sync.
     pub last_selection: Vec<Ref>,
     /// The first frame picks the UI zoom from the screen (Android, a fresh
@@ -635,6 +637,7 @@ impl RustudioApp {
             last_frame: Instant::now(),
             fps: 0.0,
             confirm_discard: None,
+            import_error: None,
             last_selection: Vec::new(),
             auto_zoom: false,
             last_work_ms: 0.0,
@@ -1164,7 +1167,7 @@ impl Editor {
                 rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
-            Err(e) => self.error(format!("Could not open {}: {e}", path.display())),
+            Err(e) => self.show_import_error("Could Not Open File", format!("Could not open {}: {e}", path.display())),
         }
     }
 
@@ -1335,12 +1338,8 @@ impl Editor {
             Purpose::TemplateAdd | Purpose::TemplateThumb(_) | Purpose::TemplateReplace(_) => self.start_template_file(&purpose, path),
             Purpose::ImportLocalPlugin => self.import_local_plugins_from(vec![path]),
             Purpose::Import3D => {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if matches!(ext.as_str(), "rbxm" | "rbxmx" | "rbxl" | "rbxlx") {
+                let fmt = Self::sniff_model_format(&path);
+                if matches!(fmt, "rbxm" | "rbxmx" | "rbxl" | "rbxlx") {
                     self.insert_model_file_into(path, None);
                 } else {
                     self.import_3d_settings.pending_path = Some(path);
@@ -1548,8 +1547,49 @@ impl Editor {
         }
     }
 
+    /// Reads up to 4 KiB from `path` and sniffs its model/3D format from magic
+    /// bytes (handling extensionless Android SAF cached files), falling back to extension.
+    pub(crate) fn sniff_model_format(path: &std::path::Path) -> &'static str {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let n = std::fs::File::open(path)
+            .and_then(|mut f| f.read(&mut buf))
+            .unwrap_or(0);
+        Self::detect_model_format(path, &buf[..n])
+    }
+
     pub(crate) fn is_model_file(path: &std::path::Path) -> bool {
-        matches!(Document::kind_for(path), Some((rustudio_core::doc::DocKind::Model, _)))
+        if let Some((kind, _)) = Document::kind_for(path) {
+            return kind == rustudio_core::doc::DocKind::Model;
+        }
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        let n = std::fs::File::open(path)
+            .and_then(|mut f| f.read(&mut buf))
+            .unwrap_or(0);
+        let head = &buf[..n];
+        let fmt = Self::detect_model_format(path, head);
+        if matches!(fmt, "glb" | "gltf" | "obj" | "fbx" | "stl" | "ply" | "mesh" | "zip") {
+            return true;
+        }
+        // For extensionless XML Roblox files, treat as a model unless it declares Workspace.
+        if matches!(fmt, "rbxm" | "rbxmx") && !head.starts_with(b"<roblox!") {
+            return !head.windows(17).any(|w| w == br#"class="Workspace""#);
+        }
+        false
+    }
+
+    pub(crate) fn show_import_error(&mut self, title: impl Into<String>, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.error(msg.clone());
+        self.import_error = Some((title.into(), msg));
+    }
+
+    pub(crate) fn resolved_tab_title(&self, tab: &Tab) -> String {
+        match tab {
+            Tab::Plugin(n) => self.plugin_widget_title(*n),
+            _ => tab.title().to_string(),
+        }
     }
 
     pub fn insert_from_file(&mut self) {
@@ -1687,14 +1727,18 @@ impl Editor {
                     self.import_3d_file(path);
                     return;
                 }
-                let target = explicit_parent
+                // Unless an explicit parent was requested from Explorer, insert into Workspace
+                // rather than an arbitrarily selected non-Workspace service (e.g. ReplicatedStorage).
+                let parent = explicit_parent
                     .filter(|&r| self.game.doc.exists(r))
-                    .unwrap_or_else(|| self.paste_target(true));
-                let parent = if target == self.game.doc.dom.root_ref() {
-                    self.game.doc.default_parent()
-                } else {
-                    target
-                };
+                    .map(|target| {
+                        if target == self.game.doc.dom.root_ref() {
+                            self.game.doc.default_parent()
+                        } else {
+                            target
+                        }
+                    })
+                    .unwrap_or_else(|| self.game.doc.default_parent());
                 match Document::decode(&bytes) {
                     Ok(dom) => {
                         let roots = dom.root().children().to_vec();
@@ -1704,8 +1748,79 @@ impl Editor {
                             "Insert from file",
                         );
                         if refs.is_empty() {
-                            self.error(format!("Model {} contained no insertable objects", path.display()));
+                            self.show_import_error(
+                                "Model Import Failed",
+                                format!("Model {} contained no insertable objects", path.display()),
+                            );
                         } else {
+                            if self.start.visible {
+                                self.start.visible = false;
+                            }
+                            // Reposition inserted BaseParts in front of the camera above ground
+                            // if their combined AABB center is > 128 studs away or below Y = 0.
+                            let mut part_refs: Vec<(Ref, rbx_dom_weak::types::CFrame)> = Vec::new();
+                            let mut min_all = Vec3::splat(f32::MAX);
+                            let mut max_all = Vec3::splat(f32::MIN);
+                            let mut stack: Vec<Ref> = refs.clone();
+                            while let Some(r) = stack.pop() {
+                                if let Some(inst) = self.game.doc.dom.get_by_ref(r) {
+                                    stack.extend_from_slice(inst.children());
+                                    if doc::is_a(&inst.class, "BasePart") {
+                                        if let Some(rbx_dom_weak::types::Variant::CFrame(cf)) =
+                                            inst.properties.get(&rbx_dom_weak::ustr("CFrame"))
+                                        {
+                                            let pos = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                                            if pos.is_finite() {
+                                                let half = match inst.properties.get(&rbx_dom_weak::ustr("Size")) {
+                                                    Some(rbx_dom_weak::types::Variant::Vector3(s))
+                                                        if s.x.is_finite() && s.y.is_finite() && s.z.is_finite() =>
+                                                    {
+                                                        Vec3::new(s.x.abs(), s.y.abs(), s.z.abs()) * 0.5
+                                                    }
+                                                    _ => Vec3::splat(1.0),
+                                                };
+                                                min_all = min_all.min(pos - half);
+                                                max_all = max_all.max(pos + half);
+                                                part_refs.push((r, *cf));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !part_refs.is_empty() && min_all.is_finite() && max_all.is_finite() {
+                                let center = (min_all + max_all) * 0.5;
+                                let cam_pos = self.game.cam.pos;
+                                if center.distance(cam_pos) > 128.0 || center.y < 0.0 {
+                                    let extent = (max_all - min_all).max(Vec3::splat(0.5));
+                                    let radius = (extent.length() * 0.5).max(1.0);
+                                    let dist = (radius * 2.5).clamp(8.0, 64.0);
+                                    let target_pt = cam_pos + self.game.cam.forward() * dist;
+                                    let min_center_y = extent.y * 0.5 + 0.5;
+                                    let target_center =
+                                        Vec3::new(target_pt.x, target_pt.y.max(min_center_y), target_pt.z);
+                                    let delta = target_center - center;
+                                    let changes: Vec<_> =
+                                        part_refs
+                                            .into_iter()
+                                            .map(|(r, cf)| {
+                                                let moved = rbx_dom_weak::types::CFrame::new(
+                                                    rbx_dom_weak::types::Vector3::new(
+                                                        cf.position.x + delta.x,
+                                                        cf.position.y + delta.y,
+                                                        cf.position.z + delta.z,
+                                                    ),
+                                                    cf.orientation,
+                                                );
+                                                (
+                                                    r,
+                                                    rbx_dom_weak::ustr("CFrame"),
+                                                    rbx_dom_weak::types::Variant::CFrame(moved),
+                                                )
+                                            })
+                                            .collect();
+                                    self.game.doc.set_props("Place inserted model", changes, None);
+                                }
+                            }
                             self.explorer.expanded.insert(parent);
                             self.info(format!(
                                 "Inserted {} object(s) from {}",
@@ -1716,11 +1831,14 @@ impl Editor {
                         }
                     }
                     Err(e) => {
-                        self.error(format!("Could not decode Roblox model {}: {e}", path.display()));
+                        self.show_import_error(
+                            "Model Import Failed",
+                            format!("Could not decode Roblox model {}: {e}", path.display()),
+                        );
                     }
                 }
             }
-            Err(e) => self.error(format!("{}: {e}", path.display())),
+            Err(e) => self.show_import_error("Model Import Failed", format!("{}: {e}", path.display())),
         }
     }
 
@@ -1775,7 +1893,7 @@ impl Editor {
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => {
-                self.error(format!("Could not read {}: {e}", path.display()));
+                self.show_import_error("3D Import Failed", format!("Could not read {}: {e}", path.display()));
                 return;
             }
         };
@@ -1983,10 +2101,11 @@ impl Editor {
                     } else if !inserted.is_empty() {
                         self.select(inserted.clone());
                     }
+                    if self.start.visible { self.start.visible = false; }
                     self.info(format!("Imported {} OBJ mesh(es) from {}", inserted.len(), path.display()));
                 }
-                Ok(_) => self.error(format!("OBJ file {} contains no triangles", path.display())),
-                Err(e) => self.error(format!("Could not import OBJ {}: {e}", path.display())),
+                Ok(_) => self.show_import_error("OBJ Import Failed", format!("OBJ file {} contains no triangles", path.display())),
+                Err(e) => self.show_import_error("OBJ Import Failed", format!("Could not import OBJ {}: {e}", path.display())),
             },
             "mesh" => match rustudio_core::mesh::parse(&bytes) {
                 Ok(m) if m.positions.len() >= 3 => {
@@ -2102,9 +2221,10 @@ impl Editor {
                         self.select(vec![r]);
                         self.info(format!("Imported Roblox mesh from {}", path.display()));
                     }
+                    if self.start.visible { self.start.visible = false; }
                 }
-                Ok(_) => self.error(format!("Mesh file {} contains no triangles", path.display())),
-                Err(e) => self.error(format!("Could not import mesh {}: {e}", path.display())),
+                Ok(_) => self.show_import_error("Mesh Import Failed", format!("Mesh file {} contains no triangles", path.display())),
+                Err(e) => self.show_import_error("Mesh Import Failed", format!("Could not import mesh {}: {e}", path.display())),
             },
             "fbx" => match rustudio_core::fbx::import_with_base_dir(&bytes, path.parent()) {
                 Ok(nodes) => {
@@ -2134,7 +2254,7 @@ impl Editor {
                         }
                     }
                     if mesh_count == 0 || !min_all.is_finite() || !max_all.is_finite() || min_all.x > max_all.x {
-                        self.error(format!("FBX file {} contains no visible geometry", path.display()));
+                        self.show_import_error("FBX Import Failed", format!("FBX file {} contains no visible geometry", path.display()));
                         return;
                     }
                     let offset = placement_offset(min_all, max_all);
@@ -2435,8 +2555,9 @@ impl Editor {
                     } else {
                         self.info(format!("Imported {kind_label} ({mesh_count} mesh(es)) from {}", path.display()));
                     }
+                    if self.start.visible { self.start.visible = false; }
                 }
-                Err(e) => self.error(format!("Could not import FBX {}: {e}", path.display())),
+                Err(e) => self.show_import_error("FBX Import Failed", format!("Could not import FBX {}: {e}", path.display())),
             },
             "glb" | "gltf" | "zip" | "stl" | "ply" => {
                 let fmt_label = match fmt {
@@ -2471,7 +2592,7 @@ impl Editor {
                         }
                     }
                     if !min_all.is_finite() || !max_all.is_finite() || min_all.x > max_all.x {
-                        self.error(format!("{fmt_label} file {} contains no finite triangle geometry", path.display()));
+                        self.show_import_error(format!("{fmt_label} Import Failed"), format!("{fmt_label} file {} contains no finite triangle geometry", path.display()));
                         return;
                     }
                     let offset = placement_offset(min_all, max_all);
@@ -2775,11 +2896,12 @@ impl Editor {
                     } else {
                         self.info(format!("Imported {inserted_count} {kind_label} mesh(es) from {}", path.display()));
                     }
+                    if self.start.visible { self.start.visible = false; }
                 }
-                Err(e) => self.error(format!("Could not import {fmt_label} {}: {e}", path.display())),
+                Err(e) => self.show_import_error(format!("{fmt_label} Import Failed"), format!("Could not import {fmt_label} {}: {e}", path.display())),
             }
             },
-            _ => self.error(format!("Unsupported 3D model format: {}", path.display())),
+            _ => self.show_import_error("3D Import Failed", format!("Unsupported 3D model format: {}", path.display())),
         }
     }
 
@@ -3320,6 +3442,57 @@ impl Editor {
                 }
             }
         }
+        // PointLight / SpotLight / SurfaceLight only emit light when parented
+        // under a BasePart or Attachment. If inserted elsewhere, create a small
+        // anchored host Part at the spawn point and parent the light inside it.
+        if matches!(class, "PointLight" | "SpotLight" | "SurfaceLight") {
+            let pclass = self.game.doc.class_of(parent);
+            let valid_parent = pclass
+                .as_deref()
+                .is_some_and(|c| doc::is_a(c, "BasePart") || c == "Attachment");
+            if !valid_parent {
+                let ws = self.game.doc.default_parent();
+                let mut in_workspace = parent == ws;
+                if !in_workspace {
+                    let mut cur = parent;
+                    while let Some(inst) = self.game.doc.dom.get_by_ref(cur) {
+                        let p = inst.parent();
+                        if p == ws {
+                            in_workspace = true;
+                            break;
+                        }
+                        if p.is_none() || p == self.game.doc.dom.root_ref() {
+                            break;
+                        }
+                        cur = p;
+                    }
+                }
+                let host_parent = if in_workspace { parent } else { ws };
+                let host_size = Vec3::splat(2.0);
+                let host_pos = self.spawn_point(host_size);
+                let host_part = InstanceBuilder::new("Part")
+                    .with_name(format!("{class}Part"))
+                    .with_property("Anchored", true)
+                    .with_property(
+                        "Size",
+                        rbx_dom_weak::types::Vector3::new(host_size.x, host_size.y, host_size.z),
+                    )
+                    .with_property(
+                        "CFrame",
+                        rbx_dom_weak::types::CFrame::new(
+                            rustudio_core::math::rv3(host_pos),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        ),
+                    );
+                let host_ref = self.game.doc.insert(host_parent, host_part);
+                self.explorer.expanded.insert(host_parent);
+                self.explorer.expanded.insert(host_ref);
+                parent = host_ref;
+                self.info(format!(
+                    "Inserted {class} inside a new Part (lights require a Part or Attachment parent)"
+                ));
+            }
+        }
         if class == "Part" {
             self.insert_part(MeshKind::Block);
             if parent != self.game.doc.default_parent() {
@@ -3354,7 +3527,9 @@ impl Editor {
             } else {
                 "print(\"Hello world!\")\n"
             };
-            b = b.with_property("Source", src.to_string());
+            b = b
+                .with_property("Source", src.to_string())
+                .with_property("ScriptGuid", rustudio_core::doc::new_script_guid());
         }
         match class {
             "ScreenGui" => {
@@ -4209,6 +4384,77 @@ impl Editor {
         }
     }
 
+    pub(crate) fn import_error_modal(&mut self, ctx: &egui::Context) {
+        let Some((title, msg)) = self.import_error.clone() else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let modal_w = (screen.width() - 32.0).clamp(300.0, 440.0);
+        let max_scroll_h = (screen.height() - 140.0).clamp(80.0, 220.0);
+        let mut close = false;
+        let mut open_output = false;
+        let modal_resp = egui::Modal::new(egui::Id::new("import_error_modal"))
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::current().chrome)
+                    .stroke(egui::Stroke::new(1.0, theme::current().divider))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(modal_w - 28.0);
+                ui.set_max_width(modal_w - 28.0);
+                ui.label(
+                    RichText::new(&title)
+                        .strong()
+                        .size(14.5)
+                        .color(theme::current().danger),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height(max_scroll_h)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&msg).color(theme::current().text));
+                    });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Close")
+                                    .strong()
+                                    .color(theme::current().text_on_accent),
+                            )
+                            .fill(theme::current().accent)
+                            .min_size(egui::vec2(76.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Open Output").min_size(egui::vec2(96.0, 28.0)))
+                        .clicked()
+                    {
+                        open_output = true;
+                        close = true;
+                    }
+                });
+            });
+        if modal_resp.should_close() {
+            close = true;
+        }
+        if open_output {
+            self.ui.panel_requests.push((Tab::Output, Some(true)));
+        }
+        if close {
+            self.import_error = None;
+        }
+    }
+
     pub(crate) fn studio_content_offline_modal_open(&self) -> bool {
         use rustudio_core::studio_content::{self, DownloadUiStatus};
         matches!(studio_content::download_ui_status(), DownloadUiStatus::OfflineError(_))
@@ -4227,6 +4473,7 @@ impl Editor {
             || self.project_export.is_some()
             || self.project_settings.is_some()
             || self.confirm_discard.is_some()
+            || self.import_error.is_some()
             || self.autosave.pending_recovery.is_some()
             || self.cloud.has_modal_open()
             || self.asset_picker.open
@@ -4820,7 +5067,8 @@ impl RustudioApp {
                 _ => None,
             }
         });
-        let use_mobile_float = rustudio_core::rustudio_settings::mobile_floating_windows();
+        let use_mobile_float =
+            cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows();
         // (Tabs dragged out of the main dock stay floating inside it.)
         for mv in std::mem::take(&mut self.ed.ui.dock_moves) {
             match &mv {
@@ -4829,8 +5077,11 @@ impl RustudioApp {
                     let Some(found) = self.dock.find_tab(t) else { continue };
                     let Some(tab) = self.dock.remove_tab(found) else { continue };
                     if use_mobile_float {
-                        let title = tab.title().to_string();
-                        self.mobile_windows.open_or_focus(tab, title, dock_rect);
+                        let title = self.ed.resolved_tab_title(&tab);
+                        let init_size = crate::plugin_host::widgets_ui::float_size(&tab)
+                            .map(|s| egui::vec2(s[0].max(60.0), s[1].max(40.0)));
+                        let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+                        self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
                     } else {
                         let surface = self.dock.add_window(vec![tab]);
                         if let Some(w) = self.dock.get_window_state_mut(surface) {
@@ -4844,8 +5095,11 @@ impl RustudioApp {
                     crate::panels::record_homes(&self.dock, &mut self.panels.homes);
                     if let Some(found) = self.dock.find_tab(t) {
                         if let Some(tab) = self.dock.remove_tab(found) {
-                            let title = tab.title().to_string();
-                            self.mobile_windows.open_or_focus(tab, title, dock_rect);
+                            let title = self.ed.resolved_tab_title(&tab);
+                            let init_size = crate::plugin_host::widgets_ui::float_size(&tab)
+                                .map(|s| egui::vec2(s[0].max(60.0), s[1].max(40.0)));
+                            let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+                            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
                         }
                     }
                     continue;
@@ -5591,8 +5845,12 @@ impl RustudioApp {
             let ed = &mut self.ed;
             if ctx.input(|i| i.viewport().visible() != Some(false)) && !ed.on_start_page() {
                 if !std::mem::take(&mut self.plugins_ticked_between_frames) || ed.plugin_ui.has_queued_input() {
+                    let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
+                    if ed.game.doc.revision != rev_before {
+                        ctx.request_repaint();
+                    }
                 }
                 Self::schedule_plugin_repaint(ed, &ctx);
             }
@@ -5780,6 +6038,7 @@ impl RustudioApp {
         if ed.start_page_ui(ui) {
             ed.sync_orientation(false);
             ed.confirm_ui(&ctx);
+            ed.import_error_modal(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
@@ -5917,7 +6176,7 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
-            if !hide_ribbon_for_kb {
+            if !hide_ribbon_for_kb && !ed.ui.ribbon_collapsed {
                 let toolbar_resp = egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
@@ -5930,6 +6189,51 @@ impl RustudioApp {
                     });
                 let tr = toolbar_resp.response.rect;
                 ui.painter().hline(tr.x_range(), tr.max.y, egui::Stroke::new(1.0, theme::current().divider));
+                // Centered pull-tab chevron handle along the bottom edge of the ribbon.
+                let handle_interactable = !ed.is_modal_open(&ctx);
+                let handle_pos = egui::pos2(tr.center().x - 32.0, tr.max.y - 1.0);
+                egui::Area::new(egui::Id::new("toolbar_collapse_handle"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(handle_pos)
+                    .movable(false)
+                    .constrain(false)
+                    .interactable(handle_interactable)
+                    .show(&ctx, |ui| {
+                        let (hit_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 24.0), egui::Sense::click());
+                        let resp = resp.on_hover_text("Hide Toolbar");
+                        let pal = theme::current();
+                        let pill_rect = egui::Rect::from_min_size(
+                            egui::pos2(hit_rect.center().x - 28.0, hit_rect.min.y),
+                            egui::vec2(56.0, 16.0),
+                        );
+                        let rounding = egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
+                        let fill = if resp.is_pointer_button_down_on() {
+                            pal.tab_active
+                        } else if resp.hovered() {
+                            pal.hover
+                        } else {
+                            pal.chrome
+                        };
+                        ui.painter().rect_filled(pill_rect, rounding, fill);
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            rounding,
+                            egui::Stroke::new(1.0, pal.divider),
+                            egui::StrokeKind::Inside,
+                        );
+                        let icon_rect = egui::Rect::from_center_size(pill_rect.center(), egui::vec2(12.0, 12.0));
+                        rustudio_engine::ti::paint(
+                            ui.painter(),
+                            icon_rect,
+                            "chevron-up",
+                            if resp.hovered() { pal.text } else { pal.text_dim },
+                        );
+                        if resp.clicked() {
+                            ed.ui.ribbon_collapsed = true;
+                            ctx.request_repaint();
+                        }
+                        ed.game.touch.zones.ui.push(hit_rect);
+                    });
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
@@ -5950,6 +6254,9 @@ impl RustudioApp {
                 }
                 #[cfg(not(target_os = "android"))]
                 let _ = toolbar_resp;
+            } else {
+                // Keep ribbon color popup interactive even while the ribbon is collapsed.
+                ed.ribbon_color_popup(&ctx);
             }
             let status_resp = egui::Panel::bottom("status")
                 .frame(
@@ -6311,6 +6618,19 @@ impl RustudioApp {
         let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
+        // Sync live DockWidgetPluginGui titles into any floating plugin windows.
+        let plugin_titles: Vec<(Tab, String)> = self
+            .mobile_windows
+            .windows()
+            .iter()
+            .filter_map(|w| match w.tab {
+                Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
+                _ => None,
+            })
+            .collect();
+        for (tab, title) in plugin_titles {
+            self.mobile_windows.set_title(&tab, title);
+        }
         let mobile_actions = {
             let mut viewer = Viewer { ed: &mut self.ed, window: None, windows: &windows };
             self.mobile_windows.show(&ctx, dock_rect, modal_open, |ui, tab| viewer.ui(ui, tab))
@@ -6332,6 +6652,9 @@ impl RustudioApp {
                     crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                 }
                 crate::mobile_windows::MobileWindowAction::Closed(tab) => {
+                    if let Tab::Plugin(n) = tab {
+                        self.ed.plugin_widget_close(n);
+                    }
                     if tab == Tab::AnimEditor {
                         self.ed.ui.anim.anim_open = false;
                         self.ed.stop_anim_preview();
@@ -6359,9 +6682,8 @@ impl RustudioApp {
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
         });
         self.ed.mobile_drag_rects.extend(modal_drag_rects);
-        if self.ed.game.play_game_input() {
-            self.ed.game.touch.zones.direct_drag.clear();
-        } else {
+        self.ed.game.touch.zones.direct_drag.clear();
+        if !self.ed.game.play_game_input() {
             self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
         }
         self.reset_document_tabs();
@@ -6419,7 +6741,7 @@ impl RustudioApp {
                         self.ed.ui.minimized_tabs.push(tab);
                     }
                 } else {
-                    let title = tab.title().to_string();
+                    let title = self.ed.resolved_tab_title(&tab);
                     self.mobile_windows.open_or_focus(tab, title, dock_rect);
                 }
                 continue;
@@ -6447,14 +6769,19 @@ impl RustudioApp {
                     if self.panels.restore_window(&self.dock, tab) {
                         // Restored the hidden panel in its original OS window.
                     } else if let Some(size) = crate::plugin_host::widgets_ui::float_size(&tab) {
-                        // A plugin's Float widget: a floating window of the dock
-                        // (it can be docked by its tab), centred on the main
-                        // window as Studio's (src/plugin_host/widgets_ui.rs).
+                        // A plugin's Float widget: use touch-friendly MobileWindowManager on Android
+                        // (or when mobile_floating_windows is enabled) so it is draggable/resizable,
+                        // otherwise open as a centered egui_dock floating window.
                         let size = egui::vec2(size[0].max(60.0), size[1].max(40.0)).min(dock_rect.size() - egui::vec2(8.0, 8.0));
                         let at = dock_rect.center() - size / 2.0;
-                        let surface = self.dock.add_window(vec![tab]);
-                        if let Some(w) = self.dock.get_window_state_mut(surface) {
-                            w.set_position(at).set_size(size);
+                        if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows() {
+                            let title = self.ed.resolved_tab_title(&tab);
+                            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
+                        } else {
+                            let surface = self.dock.add_window(vec![tab]);
+                            if let Some(w) = self.dock.get_window_state_mut(surface) {
+                                w.set_position(at).set_size(size);
+                            }
                         }
                     } else if tab == Tab::Profiler && std::env::var_os("RUSTUDIO_PROFILER_DOCKED").is_some() {
                         // (checks: docked under the 3D view so a window shot shows both)
@@ -6485,6 +6812,8 @@ impl RustudioApp {
                     if let Some(w) = self.dock.get_window_state_mut(path.surface) {
                         w.set_size(size);
                     }
+                } else if self.mobile_windows.contains_tab(&tab) {
+                    self.mobile_windows.set_size(&tab, size, dock_rect);
                 }
             }
             self.ed.plugin_drag_tick(&ctx);
@@ -6564,6 +6893,7 @@ impl RustudioApp {
         ed.studio_content_offline_modal(&ctx);
         ed.play_starting_modal(&ctx);
         ed.import_3d_settings_modal(&ctx);
+        ed.import_error_modal(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
         let _ = ed;
@@ -6825,28 +7155,6 @@ impl RustudioApp {
     /// open plugin dock widgets, Virtual Mouse, and a floating Exit pill active.
     fn plugin_mode_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         self.ed.ui.viewport_hidden = false;
-        // Seed mobile_window_rects with last frame's plugin dock widgets,
-        // Exit pill, and Virtual Mouse pad/pill so viewport_ui and
-        // plugin_viewport block touch/pointer passthrough over them.
-        self.ed.mobile_window_rects.clear();
-        for (_, r) in self.ed.plugin_widget_rects() {
-            self.ed.mobile_window_rects.push(r);
-        }
-        if let Some(ru_r) = self.ed.plugin_mode_ruanim_rect {
-            self.ed.mobile_window_rects.push(ru_r);
-        }
-        if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
-            self.ed.mobile_window_rects.push(exit_r);
-        }
-        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
-            self.ed.mobile_window_rects.push(vm_r);
-        }
-        self.ed.mobile_drag_rects.clear();
-        self.ed.game.touch.zones.direct_drag.clear();
-
-        let modal_open = self.is_modal_open(ctx);
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
-        rustudio_engine::touch_input::set_modal_open(modal_open);
 
         // Detect whether RuANIMATOR is open (docked, popped out, or floating) or has an active rig.
         let anim_tab_open = self.dock.find_tab(&Tab::AnimEditor).is_some()
@@ -6861,30 +7169,33 @@ impl RustudioApp {
         let show_ruanim_toggle =
             anim_tab_open || anim_rig_active || self.ed.plugin_mode_ruanim_open.is_some();
 
-        // Render RuANIMATOR in a compact, resizable bottom panel inside Fullscreen Plugin Mode
-        // BEFORE CentralPanel so the 3D viewport cleanly claims the remaining vertical height.
-        let mut ruanim_rect: Option<egui::Rect> = None;
-        if show_ruanim_panel {
-            let total_h = ctx.content_rect().height().max(240.0);
-            let default_h = (total_h * 0.26).clamp(140.0, 280.0);
-            let max_h = (total_h * 0.65).max(default_h);
-            let panel_resp = egui::Panel::bottom("plugin_mode_ruanimator")
-                .resizable(true)
-                .default_size(default_h)
-                .min_size(116.0)
-                .max_size(max_h)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::current().panel)
-                        .stroke(egui::Stroke::new(1.0, theme::current().divider))
-                        .inner_margin(egui::Margin::symmetric(4, 2)),
-                )
-                .show(ui, |ui| {
-                    self.ed.anim_editor_panel_ui(ui);
-                });
-            ruanim_rect = Some(panel_resp.response.rect);
+        let pm_filter = |w: &crate::mobile_windows::FloatingWindowState| {
+            matches!(w.tab, Tab::Plugin(_)) || (show_ruanim_panel && w.tab == Tab::AnimEditor)
+        };
+
+        // Seed mobile_window_rects and mobile_drag_rects from last frame's Plugin Mode
+        // floating windows, Exit pill, Virtual Mouse, and plugin scrubber rects so
+        // viewport_ui and plugin_viewport block passthrough and allow direct touch dragging.
+        self.mobile_windows.fill_hit_rects_filtered(&mut self.ed.mobile_window_rects, pm_filter);
+        if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
+            self.ed.mobile_window_rects.push(exit_r);
         }
-        self.ed.plugin_mode_ruanim_rect = ruanim_rect;
+        if let Some(vm_r) = self.ed.virtual_mouse.active_rect() {
+            self.ed.mobile_window_rects.push(vm_r);
+        }
+        self.mobile_windows.fill_drag_handle_rects_filtered(&mut self.ed.mobile_drag_rects, pm_filter);
+        let sep_rects = ctx.data_mut(|d| {
+            std::mem::take(
+                d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects")),
+            )
+        });
+        self.ed.mobile_drag_rects.extend(sep_rects);
+        self.ed.game.touch.zones.direct_drag.clear();
+        self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
+
+        let modal_open = self.is_modal_open(ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
+        rustudio_engine::touch_input::set_modal_open(modal_open);
 
         let mut dock_rect = egui::Rect::NOTHING;
         egui::CentralPanel::default()
@@ -6895,11 +7206,171 @@ impl RustudioApp {
                 self.ed.viewport_ui(ui);
             });
 
-        // Open plugin DockWidgetPluginGuis over the fullscreen viewport.
         crate::plugin_host::widgets_ui::set_dock_area(dock_rect);
-        self.ed.plugin_noui_widgets(ctx);
-        self.ed.plugin_drag_tick(ctx);
-        self.ed.plugin_widget_shots(ctx);
+
+        // Sync plugin widget open/close requests and docked plugin slots into mobile_windows
+        // so every active DockWidgetPluginGui is floating, draggable, collapsible, and resizable.
+        let mut remaining_requests = Vec::new();
+        for (tab, want) in std::mem::take(&mut self.ed.ui.panel_requests) {
+            if let Tab::Plugin(n) = tab {
+                let is_open = self
+                    .mobile_windows
+                    .windows()
+                    .iter()
+                    .any(|w| !w.minimized && w.tab == tab);
+                let open = want.unwrap_or(!is_open);
+                if open {
+                    let title = self.ed.plugin_widget_title(n);
+                    let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
+                        egui::vec2(s[0].max(60.0), s[1].max(40.0))
+                            .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+                    });
+                    let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+                    self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
+                } else {
+                    let id = crate::mobile_windows::window_id_for_tab(&tab);
+                    self.mobile_windows.close(&id);
+                    self.panels.take(&mut self.dock, &tab);
+                }
+            } else {
+                remaining_requests.push((tab, want));
+            }
+        }
+        self.ed.ui.panel_requests = remaining_requests;
+
+        // Mirror any Tab::Plugin(_) currently held in self.dock or popped windows into mobile_windows.
+        let mut docked_plugins: Vec<Tab> = Vec::new();
+        for (_, s) in self.dock.iter_surfaces_indexed() {
+            for (_, t) in s.iter_all_tabs() {
+                if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                    docked_plugins.push(*t);
+                }
+            }
+        }
+        for p in &self.panels.popped {
+            for (_, s) in p.dock.iter_surfaces_indexed() {
+                for (_, t) in s.iter_all_tabs() {
+                    if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                        docked_plugins.push(*t);
+                    }
+                }
+            }
+        }
+        for tab in docked_plugins {
+            if !self.mobile_windows.contains_tab(&tab) {
+                let title = self.ed.resolved_tab_title(&tab);
+                let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
+                    egui::vec2(s[0].max(60.0), s[1].max(40.0))
+                        .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+                });
+                let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+                self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
+            }
+        }
+
+        // Sync live plugin titles.
+        let live_plugin_titles: Vec<(Tab, String)> = self
+            .mobile_windows
+            .windows()
+            .iter()
+            .filter_map(|w| match w.tab {
+                Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
+                _ => None,
+            })
+            .collect();
+        for (tab, title) in live_plugin_titles {
+            self.mobile_windows.set_title(&tab, title);
+        }
+
+        // When RuANIMATOR is enabled in Plugin Mode, host it as a bottom-positioned
+        // floating mobile window so it is freely draggable, collapsible, and resizable.
+        if show_ruanim_panel {
+            if !self.mobile_windows.contains_tab(&Tab::AnimEditor) {
+                let margin = 10.0;
+                let total_w = (dock_rect.width() - 2.0 * margin).max(240.0);
+                let total_h = dock_rect.height().max(240.0);
+                let default_h = (total_h * 0.28).clamp(150.0, 280.0);
+                let default_size = egui::vec2(total_w, default_h);
+                let default_pos = egui::pos2(dock_rect.min.x + margin, dock_rect.max.y - margin - default_h);
+                self.mobile_windows.open_or_focus_with_size(
+                    Tab::AnimEditor,
+                    Tab::AnimEditor.title().to_string(),
+                    dock_rect,
+                    Some(default_size),
+                    Some(default_pos),
+                );
+            } else if self
+                .mobile_windows
+                .windows()
+                .iter()
+                .any(|w| w.tab == Tab::AnimEditor && w.minimized)
+            {
+                let id = crate::mobile_windows::window_id_for_tab(&Tab::AnimEditor);
+                self.mobile_windows.restore(&id);
+            }
+        }
+
+        self.mobile_windows.set_touch_mode(
+            cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows(),
+        );
+        let mobile_actions = self.mobile_windows.show_filtered(
+            ctx,
+            dock_rect,
+            modal_open,
+            pm_filter,
+            |ui, tab| match *tab {
+                Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, n),
+                Tab::AnimEditor => self.ed.anim_editor_panel_ui(ui),
+                _ => {}
+            },
+        );
+        for action in mobile_actions {
+            match action {
+                crate::mobile_windows::MobileWindowAction::DockBack(tab) => {
+                    if tab == Tab::AnimEditor {
+                        self.ed.plugin_mode_ruanim_open = Some(false);
+                    }
+                    if self.dock.find_tab(&tab).is_none() {
+                        crate::panels::place(&mut self.dock, tab, &self.panels.homes);
+                    }
+                }
+                crate::mobile_windows::MobileWindowAction::Closed(tab) => {
+                    if let Tab::Plugin(n) = tab {
+                        self.ed.plugin_widget_close(n);
+                        self.panels.take(&mut self.dock, &tab);
+                    }
+                    if tab == Tab::AnimEditor {
+                        self.ed.plugin_mode_ruanim_open = Some(false);
+                    }
+                }
+            }
+        }
+
+        {
+            let mobile_windows = &self.mobile_windows;
+            self.ed.plugin_ui_note_open(|t| {
+                mobile_windows.windows().iter().any(|w| !w.minimized && w.tab == *t)
+            });
+            for (tab, size) in self.ed.plugin_float_fixes() {
+                if self.mobile_windows.contains_tab(&tab) {
+                    self.mobile_windows.set_size(&tab, size, dock_rect);
+                }
+            }
+            self.ed.plugin_drag_tick(ctx);
+            self.ed.plugin_widget_shots(ctx);
+        }
+
+        // Track RuANIMATOR's current floating rect if visible.
+        let title_h = self.mobile_windows.current_title_bar_height();
+        self.ed.plugin_mode_ruanim_rect = if show_ruanim_panel {
+            self.mobile_windows
+                .windows()
+                .iter()
+                .find(|w| w.tab == Tab::AnimEditor && !w.minimized)
+                .map(|w| w.visible_rect(title_h))
+        } else {
+            None
+        };
 
         // Floating foreground Exit pill (+ optional 1-tap RuANIMATOR toggle when active).
         let ruanim_pill_state = show_ruanim_toggle.then_some(show_ruanim_panel);
@@ -6909,27 +7380,33 @@ impl RustudioApp {
             ctx.request_repaint();
         }
 
-        // Refresh mobile_window_rects and Android touch UI zones with this
-        // frame's RuANIMATOR panel, plugin dock widgets, and Exit pill so taps never leak to 3D.
-        self.ed.mobile_window_rects.clear();
-        if let Some(ru_r) = self.ed.plugin_mode_ruanim_rect {
-            self.ed.mobile_window_rects.push(ru_r);
-            self.ed.game.touch.zones.ui.push(ru_r);
-        }
-        for (_, r) in self.ed.plugin_widget_rects() {
-            self.ed.mobile_window_rects.push(r);
+        // Refresh mobile_window_rects, mobile_drag_rects, and Android touch zones with
+        // this frame's floating plugin windows, RuANIMATOR, scrubber rects, and Exit pill.
+        self.mobile_windows.fill_hit_rects_filtered(&mut self.ed.mobile_window_rects, pm_filter);
+        self.mobile_windows.fill_drag_handle_rects_filtered(&mut self.ed.mobile_drag_rects, pm_filter);
+        ctx.data(|d| {
+            if let Some(frame_sep_rects) =
+                d.get_temp::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
+            {
+                self.ed.mobile_drag_rects.extend_from_slice(&frame_sep_rects);
+            }
+        });
+        for &r in &self.ed.mobile_window_rects {
             self.ed.game.touch.zones.ui.push(r);
         }
         if let Some(exit_r) = self.ed.plugin_mode_exit_rect {
             self.ed.mobile_window_rects.push(exit_r);
             self.ed.game.touch.zones.ui.push(exit_r);
         }
+        self.ed.game.touch.zones.direct_drag.clear();
+        self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
 
         let ed = &mut self.ed;
         ed.plugins_ui(ctx);
         ed.user_screenshot_tick(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         ed.confirm_ui(ctx);
+        ed.import_error_modal(ctx);
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
@@ -6945,6 +7422,23 @@ impl RustudioApp {
             && !end_modal_open
             && !self.ed.plugins.active_plugin_exclusive_mouse();
         if exit_clicked || esc_exit {
+            // Close any Plugin Mode mirrored floating windows that are already hosted
+            // in the main dock or popped windows so Normal Studio Mode restores cleanly
+            // without rendering duplicate panels.
+            let dup_ids: Vec<String> = self
+                .mobile_windows
+                .windows()
+                .iter()
+                .filter(|w| matches!(w.tab, Tab::Plugin(_) | Tab::AnimEditor))
+                .filter(|w| {
+                    self.dock.find_tab(&w.tab).is_some()
+                        || self.panels.popped.iter().any(|p| p.dock.find_tab(&w.tab).is_some())
+                })
+                .map(|w| w.id.clone())
+                .collect();
+            for id in dup_ids {
+                self.mobile_windows.close(&id);
+            }
             self.ed.plugin_mode = false;
             self.ed.plugin_mode_exit_rect = None;
             self.ed.plugin_mode_exit_pressed = false;

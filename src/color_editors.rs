@@ -117,13 +117,15 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| ui.allocate_exact_size(screen.size(), Sense::click_and_drag()).1);
+    let backdrop_layer = backdrop.response.layer_id;
     let area = egui::Area::new(egui::Id::new("brickcolor_popup"))
         .order(egui::Order::Foreground)
         .constrain_to(screen)
         .fixed_pos(origin)
         .show(ctx, |ui| {
             let pal = crate::studio_ui::theme::current();
-            ui.ctx().move_to_top(ui.layer_id());
+            let dialog_layer = ui.layer_id();
+            ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, dialog_layer));
             let (rect, resp) = ui.allocate_exact_size(POPUP_SIZE, Sense::click_and_drag());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 8.0, pal.popup_bg);
@@ -387,6 +389,7 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag()).1);
+    let backdrop_layer = backdrop.response.layer_id;
     if d.picking && backdrop.inner.clicked() {
         if let Some(p) = backdrop.inner.interact_pointer_pos() {
             d.pick_at = Some(p);
@@ -400,7 +403,8 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
         .fixed_pos(o - Vec2::new(0.0, TITLE_H))
         .show(ctx, |ui| {
             let pal = crate::studio_ui::theme::current();
-            ui.ctx().move_to_top(ui.layer_id());
+            let dialog_layer = ui.layer_id();
+            ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, dialog_layer));
             let full = Rect::from_min_size(o - Vec2::new(0.0, TITLE_H), DIALOG_SIZE + Vec2::new(0.0, TITLE_H));
             let (_, _) = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
             let p = ui.painter().clone();

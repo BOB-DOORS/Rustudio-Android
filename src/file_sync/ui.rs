@@ -340,14 +340,14 @@ impl Editor {
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| ui.allocate_exact_size(screen.size(), Sense::click_and_drag()).1);
+        let backdrop_layer = backdrop.response.layer_id;
         let area = egui::Area::new(egui::Id::new("filesync_popover"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(Pos2::new(button.max.x, button.max.y + 4.0))
             .show(ctx, |ui| {
-                if !egui::Popup::is_any_open(ctx) {
-                    ui.ctx().move_to_top(ui.layer_id());
-                }
+                let popover_layer = ui.layer_id();
+                ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, popover_layer));
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(270.0);
                     ui.horizontal(|ui| {

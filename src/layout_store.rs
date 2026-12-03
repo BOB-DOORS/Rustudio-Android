@@ -114,6 +114,9 @@ pub struct Layout {
     pub homes: HashMap<String, Home>,
     pub zoom: Option<f32>,
     pub ribbon_tab: Option<String>,
+    /// Whether the horizontal ribbon is collapsed into the floating viewport palette.
+    #[serde(default)]
+    pub ribbon_collapsed: Option<bool>,
     pub run_type: Option<String>,
     pub show_grid: Option<bool>,
     pub grid_size: Option<f32>,
@@ -324,6 +327,9 @@ impl Layout {
             if let Some(t) = RibbonTab::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
                 ed.ui.tab = if t == RibbonTab::Script { RibbonTab::Home } else { t };
             }
+        }
+        if let Some(v) = self.ribbon_collapsed {
+            ed.ui.ribbon_collapsed = v;
         }
         if let Some(t) = &self.run_type {
             if let Some(t) = RunType::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
@@ -545,6 +551,7 @@ impl Saver {
             homes: panels.homes.clone(),
             zoom: Some(ed.ui.zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
+            ribbon_collapsed: Some(ed.ui.ribbon_collapsed),
             run_type: Some(format!("{:?}", ed.ui.run_type)),
             show_grid: Some(ed.show_grid),
             grid_size: Some(ed.ui.grid_size),
@@ -727,5 +734,30 @@ mod tests {
         assert_eq!(panels.rail_side_for(&Tab::Explorer), crate::panels::RailSide::Left);
         assert_eq!(panels.rail_side_for(&Tab::Properties), crate::panels::RailSide::Right);
         assert_eq!(panels.rail_side_for(&Tab::Output), crate::panels::RailSide::Bottom);
+    }
+
+    #[test]
+    fn ribbon_collapsed_round_trips_in_layout() {
+        for state in [true, false] {
+            let layout = Layout {
+                version: VERSION,
+                ribbon_collapsed: Some(state),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&layout).unwrap();
+            let back: Layout = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.ribbon_collapsed, Some(state));
+        }
+
+        let legacy: Layout = serde_json::from_str(r#"{"version":3}"#).unwrap();
+        assert_eq!(legacy.ribbon_collapsed, None);
+
+        let v2 = Layout {
+            version: 2,
+            ribbon_collapsed: Some(true),
+            ..Default::default()
+        };
+        let migrated = migrate_layout(v2).expect("v2 layout should migrate to v3");
+        assert_eq!(migrated.ribbon_collapsed, Some(true));
     }
 }

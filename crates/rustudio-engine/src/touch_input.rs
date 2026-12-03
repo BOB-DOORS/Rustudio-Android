@@ -561,18 +561,14 @@ impl Touch {
                     && !self.zones.playing
                     && (self.zones.joystick.is_some_and(|r| r.contains(pos))
                         || self.zones.joystick_touch == Some(id));
-                let on_editor_ui_overlay = fresh
-                    && !self.zones.playing
-                    && self.zones.ui.iter().any(|r| r.contains(pos))
-                    && !self.zones.direct_drag.iter().any(|r| r.contains(pos));
-                if (on_joystick || on_editor_ui_overlay)
+                if on_joystick
                     && !Self::modal_active(ctx)
                     && ctx.layer_id_at(pos).is_none_or(|l| l.order == egui::Order::Background)
                 {
-                    // Finger landed on the Edit-mode virtual joystick (drawn above ScreenGui)
-                    // or another editor overlay control: keep raw Event::Touch for that control
-                    // and never convert it into a viewport Mode::Look camera drag, 2D ScreenGui
-                    // direct_drag, or PluginMouse click.
+                    // Finger landed on the Edit-mode virtual joystick (drawn above ScreenGui):
+                    // keep raw Event::Touch strictly for the joystick and never capture
+                    // arbitrary `self.zones.ui` rects here (those are already excluded from
+                    // `on_view` so normal `TouchOwner::Ui` synthesizes PointerButton clicks).
                     self.owners.insert(id, TouchOwner::EditorJoystick);
                     self.ui_fingers.insert(id);
                     return false;
@@ -722,13 +718,16 @@ impl Touch {
                                 // Finger landed on a 3D transform gizmo, Roblox plugin
                                 // ArcHandles / Handles ring, or an active exclusive-mouse
                                 // plugin: drag with Primary instead of orbiting the camera!
+                                // Emit only p.start on the press frame (no trailing
+                                // PointerMoved(pos)) so step_adorns() and PluginMouse
+                                // hit-test the exact touchdown point.
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Primary, true));
-                                out.push(Event::PointerMoved(pos));
                                 p.mode = Mode::Press;
-                            } else if p.in_view && frame_no == p.start_frame {
-                                // Defer Pending -> Look by 1 frame so the viewport has a frame
-                                // to hover-test 3D gizmo handles at p.start before orbiting.
+                            } else if p.in_view && frame_no <= p.start_frame.saturating_add(1) {
+                                // Defer Pending -> Look across 1 full viewport pass so
+                                // newly hovered 3D gizmo handles and adornments can
+                                // hit-test p.start before falling back to Mode::Look.
                             } else if p.in_view {
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Secondary, true));
@@ -1508,10 +1507,17 @@ mod tests {
         let mut t = Touch::default();
         t.zones = Zones { viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 500.0)), frame: 1, ..Default::default() };
         run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, Pos2::new(100.0, 100.0))]);
-        // Advance frame so the 1-frame gizmo hover-test deferral completes.
+        // Frame start_frame + 1 (frame 2) still defers Pending -> Look so the viewport
+        // has 1 full pass to hover-test 3D gizmos/adornments at p.start.
         t.zones.frame = 2;
+        let mut raw_defer = egui::RawInput { events: vec![touch(1, TouchPhase::Move, Pos2::new(125.0, 100.0))], ..Default::default() };
+        t.filter(&ctx, &mut raw_defer, 2);
+        assert_eq!(t.mode(), Some(Mode::Pending), "{:?}", raw_defer.events);
+        assert!(buttons(&raw_defer.events).is_empty(), "{:?}", raw_defer.events);
+        // Frame start_frame + 2 (frame 3) completes deferral and enters Mode::Look.
+        t.zones.frame = 3;
         let mut raw = egui::RawInput { events: vec![touch(1, TouchPhase::Move, Pos2::new(140.0, 100.0))], ..Default::default() };
-        t.filter(&ctx, &mut raw, 2);
+        t.filter(&ctx, &mut raw, 3);
         let out = raw.events;
         assert!(out.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. })), "{out:?}");
         let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::End, Pos2::new(140.0, 100.0))]);
@@ -1890,5 +1896,101 @@ mod tests {
         let out = run(&mut t, &ctx, vec![touch(2, TouchPhase::End, Pos2::new(100.0, 20.0))]);
         assert_eq!(buttons(&out), vec![(PointerButton::Primary, true), (PointerButton::Primary, false)], "{out:?}");
         assert!(t.foreign.is_empty());
+    }
+
+    #[test]
+    fn zones_ui_order_background_tap_synthesizes_primary_not_joystick() {
+        let ctx = egui::Context::default();
+        let panel_rect = Rect::from_min_max(Pos2::new(260.0, 320.0), Pos2::new(760.0, 480.0));
+        let tap_pos = Pos2::new(400.0, 400.0);
+        // Paint an egui Area at Order::Background so ctx.layer_id_at(tap_pos)
+        // explicitly resolves to Order::Background (matching plugin/animator panels).
+        let mut full_output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Area::new(egui::Id::new("bg_panel_test"))
+                .order(egui::Order::Background)
+                .fixed_pos(panel_rect.min)
+                .show(ui.ctx(), |ui| {
+                    ui.allocate_exact_size(panel_rect.size(), egui::Sense::click());
+                });
+        });
+        full_output.textures_delta.clear();
+        assert_eq!(
+            ctx.layer_id_at(tap_pos).map(|l| l.order),
+            Some(egui::Order::Background),
+            "expected Order::Background layer at tap_pos"
+        );
+
+        let mut t = Touch::default();
+        t.zones = Zones {
+            viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0)),
+            playing: false,
+            ui: vec![panel_rect],
+            joystick: Some(Rect::from_min_max(Pos2::new(28.0, 360.0), Pos2::new(140.0, 472.0))),
+            frame: 1,
+            ..Default::default()
+        };
+        let out_start = run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, tap_pos)]);
+        assert_eq!(
+            t.owner(TouchId(1)),
+            Some(TouchOwner::Ui),
+            "zones.ui tap on Order::Background must be TouchOwner::Ui, never EditorJoystick"
+        );
+        assert!(!out_start.iter().any(|e| matches!(e, Event::Touch { .. })), "{out_start:?}");
+        let out_end = run(&mut t, &ctx, vec![touch(1, TouchPhase::End, tap_pos)]);
+        assert_eq!(
+            buttons(&out_end),
+            vec![(PointerButton::Primary, true), (PointerButton::Primary, false)],
+            "{out_end:?}"
+        );
+    }
+
+    #[test]
+    fn pending_to_press_emits_press_at_start_without_same_frame_move_to_pos() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        t.zones = Zones {
+            viewport: Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0)),
+            playing: false,
+            handle_hover: false,
+            frame: 1,
+            ..Default::default()
+        };
+        let start = Pos2::new(200.0, 200.0);
+        let moved = Pos2::new(240.0, 200.0);
+        run(&mut t, &ctx, vec![touch(1, TouchPhase::Start, start)]);
+        assert_eq!(t.mode(), Some(Mode::Pending));
+
+        // Viewport hover-tests p.start and reports handle_hover = true before Move arrives.
+        t.zones.handle_hover = true;
+        let out = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, moved)]);
+        assert_eq!(t.mode(), Some(Mode::Press));
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } if *pos == start
+            )),
+            "expected Primary press at p.start: {out:?}"
+        );
+        assert!(
+            out.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == start)),
+            "expected PointerMoved(p.start) on press frame: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == moved)),
+            "must not append PointerMoved(pos) on the Pending -> Press frame: {out:?}"
+        );
+
+        // Next move frame drags normally to the live finger position.
+        let next_pos = Pos2::new(260.0, 200.0);
+        let out_next = run(&mut t, &ctx, vec![touch(1, TouchPhase::Move, next_pos)]);
+        assert!(
+            out_next.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == next_pos)),
+            "expected subsequent drag move: {out_next:?}"
+        );
     }
 }

@@ -321,13 +321,13 @@ struct Drawn {
 /// The atlas, its passes and which tiles are current.
 pub struct SunShadows {
     pub atlas_view: wgpu::TextureView,
-    temp_view: wgpu::TextureView,
+    temp_views: [wgpu::TextureView; CASCADES],
     pass_buf: wgpu::Buffer,
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
     h_bg: wgpu::BindGroup,
-    v_bg: wgpu::BindGroup,
+    v_bgs: [wgpu::BindGroup; CASCADES],
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
@@ -363,9 +363,11 @@ impl SunShadows {
                 })
                 .create_view(&Default::default())
         };
-        let side = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
         let atlas_view = tex("sun shadow atlas", mech::SUN_SHADOW_ATLAS);
-        let temp_view = tex("sun shadow blur", [side, side]);
+        let temp_views: [wgpu::TextureView; CASCADES] = std::array::from_fn(|i| {
+            let side = mech::SUN_CASCADE_TILES[i];
+            tex("sun shadow blur", [side, side])
+        });
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
             size: CASCADES as u64 * PASS_STRIDE,
@@ -447,13 +449,15 @@ impl SunShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur down"),
-            layout: &v_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&temp_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
+        let v_bgs: [wgpu::BindGroup; CASCADES] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sun shadow blur down"),
+                layout: &v_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&temp_views[i]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            })
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
@@ -496,7 +500,7 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
+        SunShadows { atlas_view, temp_views, pass_buf, pass_layout, pass_bg, h_bg, v_bgs, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -522,7 +526,7 @@ impl SunShadows {
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
             let stale_dyn = self.drawn_dyn[i] != dyn_gen;
-            let turn = moving && if cfg!(target_os = "android") {
+            let turn = moving && stale_dyn && if cfg!(target_os = "android") {
                 [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i]
             } else {
                 [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i]
@@ -576,46 +580,82 @@ impl SunShadows {
         pass.set_bind_group(1, &self.pass_bg, &[(i as u64 * PASS_STRIDE) as u32]);
     }
 
-    /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
-    /// in its atlas tile.
-    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+    fn begin_blur_pass<'a>(
+        encoder: &'a mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sun shadow blur"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    /// Horizontal EVSM blur for cascade `i` from the shared depth map into
+    /// cascade `i`'s dedicated scratch tile.
+    pub fn blur_h(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let t = c.tile as f32;
-        fn begin<'a>(
-            encoder: &'a mut wgpu::CommandEncoder,
-            view: &wgpu::TextureView,
-            load: wgpu::LoadOp<wgpu::Color>,
-        ) -> wgpu::RenderPass<'a> {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sun shadow blur"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
+        // Scratch target: clear avoids a full-tile RAM read on tile-based GPUs.
+        let mut pass = Self::begin_blur_pass(encoder, &self.temp_views[i], wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, c.tile, c.tile);
+        pass.set_pipeline(&self.h_pipe);
+        pass.set_bind_group(0, &self.h_bg, &offset);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Vertical EVSM blur for all due cascades batched into a SINGLE render pass
+    /// on the 52.4 MB shadow atlas, avoiding repeated full-atlas Load+Store passes.
+    pub fn blur_v_batch(&self, encoder: &mut wgpu::CommandEncoder, cascades: &[Cascade; CASCADES], due: &[bool; CASCADES]) {
+        if !due.iter().any(|&d| d) {
+            return;
         }
-        {
-            // Scratch target: clear avoids a full-tile RAM read on tile-based GPUs.
-            let mut pass = begin(encoder, &self.temp_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
-            pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, c.tile, c.tile);
-            pass.set_pipeline(&self.h_pipe);
-            pass.set_bind_group(0, &self.h_bg, &offset);
+        // Clear when all four tiles are rewritten to skip loading the atlas from DRAM;
+        // otherwise preserve untouched tiles.
+        let load = if due.iter().all(|&d| d) {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = Self::begin_blur_pass(encoder, &self.atlas_view, load);
+        pass.set_pipeline(&self.v_pipe);
+        for (i, c) in cascades.iter().enumerate() {
+            if !due[i] {
+                continue;
+            }
+            let offset = [(i as u64 * PASS_STRIDE) as u32];
+            let t = c.tile as f32;
+            pass.set_viewport(c.origin[0] as f32, c.origin[1] as f32, t, t, 0.0, 1.0);
+            pass.set_scissor_rect(c.origin[0], c.origin[1], c.tile, c.tile);
+            pass.set_bind_group(0, &self.pass_bg, &offset);
+            pass.set_bind_group(1, &self.v_bgs[i], &[]);
             pass.draw(0..3, 0..1);
         }
-        // Atlas holds all four cascades: preserve untouched tiles.
-        let mut pass = begin(encoder, &self.atlas_view, wgpu::LoadOp::Load);
+    }
+
+    /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
+    /// in its atlas tile.
+    #[allow(dead_code)]
+    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_h(encoder, c, i);
+        let offset = [(i as u64 * PASS_STRIDE) as u32];
+        let t = c.tile as f32;
+        let mut pass = Self::begin_blur_pass(encoder, &self.atlas_view, wgpu::LoadOp::Load);
         pass.set_viewport(c.origin[0] as f32, c.origin[1] as f32, t, t, 0.0, 1.0);
         pass.set_scissor_rect(c.origin[0], c.origin[1], c.tile, c.tile);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
-        pass.set_bind_group(1, &self.v_bg, &[]);
+        pass.set_bind_group(1, &self.v_bgs[i], &[]);
         pass.draw(0..3, 0..1);
     }
 }

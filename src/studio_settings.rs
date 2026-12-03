@@ -865,7 +865,8 @@ impl Dialog {
         let mut close = false;
         let resp = win.show(ctx, |ui| close = self.body(ui));
         if let Some(r) = &resp {
-            if !egui::Popup::is_any_open(ctx) {
+            let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
+            if !egui::Popup::is_any_open(ctx) && !modal_open {
                 ctx.move_to_top(r.response.layer_id);
             }
         }

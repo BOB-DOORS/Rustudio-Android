@@ -1366,11 +1366,13 @@ impl Editor {
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
         let mobile_window_rects = self.mobile_window_rects.clone();
+        let collapsed_toolbar_rects = self.ui.collapsed_toolbar_rects.clone();
         let vm_pad_rect = self.game.touch.zones.virtual_mouse_pad;
         let vm_pill_rect = self.game.touch.zones.virtual_mouse_pill;
         let overlay_ctx = ctx.clone();
         let is_on_overlay = move |p: Pos2| -> bool {
             mobile_window_rects.iter().any(|r| r.contains(p))
+                || collapsed_toolbar_rects.iter().any(|r| r.contains(p))
                 || vm_pad_rect.is_some_and(|r| r.contains(p))
                 || vm_pill_rect.is_some_and(|r| r.contains(p))
                 || overlay_ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
@@ -1698,13 +1700,15 @@ impl Editor {
             let mut ui = Vec::with_capacity(
                 (if game { 8 } else { 0 })
                     + usize::from(joystick_zone.is_some())
-                    + if driving { self.mobile_window_rects.len() } else { 0 },
+                    + if driving { self.mobile_window_rects.len() } else { self.ui.collapsed_toolbar_rects.len() },
             );
             if let Some(jr) = joystick_zone {
                 ui.push(jr);
             }
             if driving {
                 ui.extend_from_slice(&self.mobile_window_rects);
+            } else {
+                ui.extend_from_slice(&self.ui.collapsed_toolbar_rects);
             }
             let mut direct_drag = std::mem::take(&mut self.game.touch.zones.direct_drag);
             if !driving {
@@ -1755,7 +1759,10 @@ impl Editor {
                     || self.drag.is_some()
                     || rustudio_engine::gui::share().adorn_hot
                     || { let _ch = rustudio_engine::gui::share_channel(1); rustudio_engine::gui::share().adorn_hot }
-                    || (!driving && self.ui.show_gui && self.plugin_ui.core_pointer_over_sink()),
+                    || (!driving && self.ui.show_gui && self.plugin_ui.core_pointer_over_sink())
+                    || (!driving
+                        && !self.plugins.is_idle()
+                        && pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p))),
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving
@@ -2229,6 +2236,15 @@ impl Editor {
             self.draw_gui_selection_overlay(&painter, rect);
             self.draw_gui_quick_actions_bar(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
+            if self.ui.ribbon_collapsed {
+                let toolbar_rects = self.collapsed_viewport_toolbar(&ctx, rect, joystick_zone, native_view_selector);
+                self.game.touch.zones.ui.extend_from_slice(&toolbar_rects);
+                self.ui.collapsed_toolbar_rects = toolbar_rects;
+            } else {
+                self.ui.collapsed_toolbar_rects.clear();
+            }
+        } else {
+            self.ui.collapsed_toolbar_rects.clear();
         }
         // Draw floating left-side virtual joystick AFTER StarterGui, 2D GUI selection
         // overlay, and drag hotkeys so StarterGui elements never paint over it.
@@ -2729,7 +2745,18 @@ impl Editor {
             let text = format!("{}: {:+.2}{unit}", drag.handle.tool.label(), drag.amount);
             let galley = p.layout_no_wrap(text, egui::FontId::proportional(13.0), pal.text);
             let pad = Vec2::new(8.0, 4.0);
-            let pill = Rect::from_min_size(rect.min + Vec2::splat(10.0), galley.size() + pad * 2.0);
+            let pill_pos = if self.ui.ribbon_collapsed {
+                let top_y = self
+                    .ui
+                    .collapsed_toolbar_rects
+                    .first()
+                    .map(|r| r.max.y + 8.0)
+                    .unwrap_or(rect.min.y + 52.0);
+                egui::pos2(rect.min.x + 58.0, top_y)
+            } else {
+                rect.min + Vec2::splat(10.0)
+            };
+            let pill = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
             p.rect_filled(
                 pill,
                 4.0,

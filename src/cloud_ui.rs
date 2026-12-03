@@ -2513,7 +2513,7 @@ impl Editor {
             let live=self.cloud.live.as_mut().unwrap();
             let result=live.drafts.commit_text(id,conflict).and_then(|text| {
                 let inst=self.game.doc.dom.get_by_ref(reference).ok_or("The script was removed")?;
-                let guid=inst.properties.get(&"ScriptGuid".into()).and_then(|v| if let rbx_types::Variant::String(g)=v {Some(g.clone())} else {None});
+                let guid=inst.properties.get(&"ScriptGuid".into()).and_then(|v| match v { rbx_types::Variant::String(g) if !g.is_empty() => Some(g.clone()), _ => None });
                 if let (Some(service),Some(guid))=(live.script_service,guid) {
                     if !live.script_configuration_sent {
                         live.session.send_event(service,"LiveScriptingService".into(),"LiveEditingClientConfiguration".into(),vec![rustudio_net::scripts::client_configuration()]).map_err(|e|e.to_string())?;
@@ -2854,16 +2854,30 @@ impl Editor {
                             }
                         }
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
-                            if Some(*id)==live.script_service && name=="LiveScriptingService.SendAtomicUpdateResponse" {
-                                use rustudio_net::replicator::PropValue as P;
-                                if let [P::Int(request),P::Enum(status)]=args.as_slice() {
-                                    if let Some((script,_,text))=live.script_commits.remove(request) {
+                            if Some(*id) == live.script_service && name == "LiveScriptingService.SendAtomicUpdateResponse" {
+                                if let Some((request, status)) = parse_atomic_update_response(args) {
+                                    if let Some((script, _, text)) = live.script_commits.remove(&request) {
                                         match status {
-                                            0=>{live.drafts.confirmed(script,text);self.info("Script draft committed by the Team Create server");},
-                                            2=>{live.drafts.rejected(script);self.warn("The script changed on the server; your draft was retained for comparison");},
-                                            _=>self.error("The server rejected the script commit; your draft was retained"),
+                                            0 => {
+                                                log::info!("Team Create (place={}): confirmed script draft commit (request={request}, script={script:#x})", live.place);
+                                                live.drafts.confirmed(script, text);
+                                                self.info("Script draft committed by the Team Create server");
+                                            }
+                                            2 => {
+                                                log::warn!("Team Create (place={}): script draft commit conflict (request={request}, script={script:#x}, status=2)", live.place);
+                                                live.drafts.rejected(script);
+                                                self.warn("The script changed on the server; your draft was retained for comparison");
+                                            }
+                                            other => {
+                                                log::warn!("Team Create (place={}): script draft commit rejected (request={request}, script={script:#x}, status={other})", live.place);
+                                                self.error(format!("The server rejected the script commit (status {other}); your draft was retained"));
+                                            }
                                         }
+                                    } else {
+                                        log::debug!("Team Create (place={}): SendAtomicUpdateResponse for unknown request={request} (status={status})", live.place);
                                     }
+                                } else {
+                                    log::warn!("Team Create (place={}): unexpected SendAtomicUpdateResponse args: {args:?}", live.place);
                                 }
                             }
 
@@ -2877,13 +2891,7 @@ impl Editor {
                                 if !matches!(args.first(), Some(P::Bool(true))) {
                                     self.fail_live_save(&mut live, "The Team Create server could not save the place");
                                 } else if let Some(save) = live.save_pending.take() {
-                                    let version = match args.get(1) {
-                                        Some(P::Dictionary(metadata)) => metadata.iter().find_map(|(key, value)| match (key.as_str(), value) {
-                                            ("version_number", P::Int(v)) if *v > 0 => Some(*v as u64),
-                                            _ => None,
-                                        }),
-                                        _ => None,
-                                    };
+                                    let version = parse_upload_version_number(args);
                                     if let Some(version) = version {
                                         if let Some(origin) = self.game.doc.cloud.as_mut() {
                                             origin.version = version;
@@ -2952,12 +2960,18 @@ impl Editor {
                                 }
                             }
                         }
-                        if let rustudio_net::replicator::RepOp::NewInstance { id, class, props, .. } = &op {
-                            if class=="Player" {
-                                if let Some(user)=props.iter().find_map(|(k,v)| if k=="UserId" {if let rustudio_net::replicator::PropValue::Int(user)=v {Some(*user as u64)} else {None}} else {None}) {live.players.insert(*id,user);}
-                            }
-                            if class == "Player" && props.iter().any(|(k, v)| k == "UserId" && matches!(v, rustudio_net::replicator::PropValue::Int(uid) if Some(*uid as u64) == live.owner_user)) { live.own_player = Some(*id); }
-                        }
+                        track_player_user_id_op(
+                            &op,
+                            &mut live.players,
+                            &mut live.own_player,
+                            live.owner_user,
+                            |id| {
+                                live.model
+                                    .reference(id)
+                                    .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                    .is_some_and(|inst| inst.class.as_str() == "Player")
+                            },
+                        );
                         let source_id=match &op {
                             rustudio_net::replicator::RepOp::NewInstance {id,props,..} => {
                                 let source=props.iter().find_map(|(k,v)| (k=="Source").then(|| live_source_text(v)).flatten());
@@ -3072,6 +3086,19 @@ impl Editor {
                         }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         live.collaborators = self.game.doc.dom.descendants().filter(|inst| inst.class.as_str()=="Collaborator").map(|inst| inst.referent()).collect();
+                        for inst in self.game.doc.dom.descendants() {
+                            if inst.class.as_str() == "Player" {
+                                if let Some(id) = live.model.server_id(inst.referent()) {
+                                    let uid = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
+                                    if let Some(uid) = uid {
+                                        live.players.entry(id).or_insert(uid);
+                                        if live.own_player.is_none() && Some(uid) == live.owner_user {
+                                            live.own_player = Some(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
                         live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
                         self.cloud.open = false;
@@ -3291,10 +3318,7 @@ impl Editor {
         for reference in &live.collaborators {
             let Some(inst) = self.game.doc.dom.get_by_ref(*reference) else { continue; };
             // Studio 0.748 CloudEditAdornable: skip local player.
-            let user = inst.properties.get(&"UserId".into()).and_then(|v| match v {
-                rbx_types::Variant::Int64(id) => Some(*id as u64),
-                _ => None,
-            });
+            let user = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
             if user.is_some() && user == live.owner_user {
                 continue;
             }
@@ -3756,10 +3780,7 @@ impl Editor {
             .flat_map(|live| {
                 live.collaborators.iter().filter_map(|r| {
                     let inst = self.game.doc.dom.get_by_ref(*r)?;
-                    let user = match inst.properties.get(&"UserId".into()) {
-                        Some(rbx_types::Variant::Int64(v)) => *v as u64,
-                        _ => 0,
-                    };
+                    let user = inst.properties.get(&"UserId".into()).and_then(variant_user_id).unwrap_or(0);
                     let own = Some(user) == live.owner_user;
                     let name = match inst.properties.get(&"Username".into()) {
                         Some(rbx_types::Variant::String(v)) => v.clone(),
@@ -5581,12 +5602,6 @@ impl Editor {
         let win_h = (screen.height() - 28.0).clamp(240.0, 420.0);
 
         let pal = theme::current();
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            egui::Id::new("exp_settings_scrim"),
-        ))
-        .rect_filled(screen, 0.0, pal.overlay_scrim);
-
         let frame = egui::Frame::new()
             .fill(pal.popup_bg)
             .stroke(egui::Stroke::new(1.0, pal.border))
@@ -5599,18 +5614,31 @@ impl Editor {
                 color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
             });
 
-        egui::Window::new("Experience Settings")
-            .id(egui::Id::new("experience_settings_window"))
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(win_w, win_h))
-            .constrain_to(screen.shrink(8.0))
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
+        let modal = egui::Modal::new(egui::Id::new("experience_settings_window"))
+            .backdrop_color(pal.overlay_scrim)
             .frame(frame)
             .show(ctx, |ui| {
+                ui.set_width(win_w);
+                ui.set_height(win_h);
                 let busy_cfg = self.cloud.exp_settings.loading || self.cloud.exp_settings.saving;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Experience Settings")
+                            .strong()
+                            .size(15.0)
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("×").frame(false))
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+                ui.separator();
                 let footer_h = 44.0;
                 let body_h = (ui.available_height() - footer_h).max(120.0);
                 let sidebar_w = 136.0f32.min((ui.available_width() * 0.34).max(108.0));
@@ -6150,6 +6178,9 @@ impl Editor {
                     });
                 });
             });
+        if modal.should_close() {
+            open = false;
+        }
 
         if reload_cfg {
             if let Some(o) = &origin {
@@ -7071,6 +7102,177 @@ pub(crate) fn saved_place_terrain_of_place(bytes: &[u8]) -> Option<SavedPlaceTer
 #[cfg(test)]
 pub(crate) fn smooth_grid_of_place(bytes: &[u8]) -> Option<Vec<u8>> {
     saved_place_terrain_of_place(bytes)?.smooth_grid
+}
+
+fn parse_atomic_update_response(args: &[rustudio_net::replicator::PropValue]) -> Option<(i64, u32)> {
+    use rustudio_net::replicator::PropValue as P;
+    match args {
+        [P::Int(request) | P::Int64(request), P::Enum(status)] => Some((*request, *status)),
+        _ => None,
+    }
+}
+
+fn parse_upload_version_number(args: &[rustudio_net::replicator::PropValue]) -> Option<u64> {
+    use rustudio_net::replicator::PropValue as P;
+    match args.get(1) {
+        Some(P::Dictionary(metadata)) => metadata.iter().find_map(|(key, value)| match (key.as_str(), value) {
+            ("version_number", P::Int(v) | P::Int64(v)) if *v > 0 => Some(*v as u64),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn variant_user_id(value: &rbx_types::Variant) -> Option<u64> {
+    match value {
+        rbx_types::Variant::Int64(uid) => Some(*uid as u64),
+        rbx_types::Variant::Int32(uid) => Some(*uid as u64),
+        _ => None,
+    }
+}
+
+fn track_player_user_id_op(
+    op: &rustudio_net::replicator::RepOp,
+    players: &mut std::collections::HashMap<u64, u64>,
+    own_player: &mut Option<u64>,
+    owner_user: Option<u64>,
+    is_player_in_model: impl FnOnce(u64) -> bool,
+) {
+    use rustudio_net::replicator::{PropValue as P, RepOp};
+    match op {
+        RepOp::NewInstance { id, class, props, .. } if class == "Player" => {
+            if let Some(user) = props.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("UserId", P::Int(user) | P::Int64(user)) => Some(*user as u64),
+                _ => None,
+            }) {
+                players.insert(*id, user);
+                if Some(user) == owner_user {
+                    *own_player = Some(*id);
+                }
+            }
+        }
+        RepOp::ChangeProperty { id, name, value } if name == "UserId" => {
+            let is_player = players.contains_key(id) || is_player_in_model(*id);
+            if is_player {
+                if let P::Int(user) | P::Int64(user) = value {
+                    let user = *user as u64;
+                    players.insert(*id, user);
+                    if Some(user) == owner_user {
+                        *own_player = Some(*id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod live_protocol_tests {
+    use super::*;
+    use rustudio_net::replicator::{PropValue as P, RepOp};
+    use std::collections::HashMap;
+
+    #[test]
+    fn send_atomic_update_response_parses_int_and_int64_request_ids() {
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int(7), P::Enum(0)]),
+            Some((7, 0))
+        );
+        let large_req = (i32::MAX as i64) + 55;
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int64(large_req), P::Enum(2)]),
+            Some((large_req, 2))
+        );
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int64(99), P::Enum(5)]),
+            Some((99, 5))
+        );
+        assert_eq!(parse_atomic_update_response(&[P::String("7".into()), P::Enum(0)]), None);
+        assert_eq!(parse_atomic_update_response(&[P::Int64(7)]), None);
+
+        // Verify pending script_commits entries clear cleanly across status 0, 2, and error codes.
+        let mut commits: HashMap<i64, (u64, &'static str)> = HashMap::from([
+            (1, (0x10, "ok")),
+            (large_req, (0x20, "conflict")),
+            (99, (0x30, "err")),
+        ]);
+        for (args, expected_status) in [
+            (vec![P::Int(1), P::Enum(0)], 0u32),
+            (vec![P::Int64(large_req), P::Enum(2)], 2u32),
+            (vec![P::Int64(99), P::Enum(5)], 5u32),
+        ] {
+            let (req, status) = parse_atomic_update_response(&args).unwrap();
+            assert_eq!(status, expected_status);
+            assert!(commits.remove(&req).is_some());
+        }
+        assert!(commits.is_empty());
+    }
+
+    #[test]
+    fn upload_version_number_parses_int_and_int64() {
+        let with_int = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int(42))]),
+        ];
+        assert_eq!(parse_upload_version_number(&with_int), Some(42));
+
+        let with_int64 = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int64(5_000_000_001))]),
+        ];
+        assert_eq!(parse_upload_version_number(&with_int64), Some(5_000_000_001));
+
+        let non_positive = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int64(0))]),
+        ];
+        assert_eq!(parse_upload_version_number(&non_positive), None);
+    }
+
+    #[test]
+    fn player_user_id_matches_int_and_int64_in_ops_and_dom_fallback() {
+        let owner_uid = 5_123_456_789u64;
+        let mut players = HashMap::new();
+        let mut own_player = None;
+
+        // NewInstance with Int64 UserId matching owner_user
+        let new_op = RepOp::NewInstance {
+            id: 0x101,
+            class: "Player".into(),
+            parent: Some(0x10),
+            props: vec![("UserId".into(), P::Int64(owner_uid as i64))],
+        };
+        track_player_user_id_op(&new_op, &mut players, &mut own_player, Some(owner_uid), |_| false);
+        assert_eq!(players.get(&0x101), Some(&owner_uid));
+        assert_eq!(own_player, Some(0x101));
+
+        // ChangeProperty with Int64 UserId on a Player discovered via model lookup
+        let mut players2 = HashMap::new();
+        let mut own_player2 = None;
+        let change_op = RepOp::ChangeProperty {
+            id: 0x202,
+            name: "UserId".into(),
+            value: P::Int64(owner_uid as i64),
+        };
+        track_player_user_id_op(&change_op, &mut players2, &mut own_player2, Some(owner_uid), |id| id == 0x202);
+        assert_eq!(players2.get(&0x202), Some(&owner_uid));
+        assert_eq!(own_player2, Some(0x202));
+
+        // ChangeProperty with Int UserId on a non-Player instance is ignored
+        let non_player_op = RepOp::ChangeProperty {
+            id: 0x303,
+            name: "UserId".into(),
+            value: P::Int(12345),
+        };
+        track_player_user_id_op(&non_player_op, &mut players2, &mut own_player2, Some(12345), |_| false);
+        assert!(!players2.contains_key(&0x303));
+
+        // DOM fallback variant helper handles both Int64 and Int32
+        assert_eq!(variant_user_id(&rbx_types::Variant::Int64(owner_uid as i64)), Some(owner_uid));
+        assert_eq!(variant_user_id(&rbx_types::Variant::Int32(4242)), Some(4242));
+        assert_eq!(variant_user_id(&rbx_types::Variant::String("4242".into())), None);
+    }
 }
 
 #[cfg(test)]

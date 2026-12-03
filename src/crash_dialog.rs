@@ -95,14 +95,6 @@ impl CrashDialogState {
         let mut export_clicked = false;
         let mut copy_clicked = false;
 
-        egui::Area::new(egui::Id::new("rustudio_crash_dialog_backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0, pal.overlay_scrim);
-            });
-
         let win_frame = egui::Frame::new()
             .fill(pal.popup_bg)
             .stroke(egui::Stroke::new(1.0, pal.border))
@@ -115,18 +107,43 @@ impl CrashDialogState {
                 color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
             });
 
-        egui::Window::new("Previous Session Crashed")
-            .id(egui::Id::new("rustudio_crash_dialog"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(true)
+        egui::Modal::new(egui::Id::new("rustudio_crash_dialog"))
+            .backdrop_color(pal.overlay_scrim)
             .frame(win_frame)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .default_size(egui::vec2(modal_w, modal_h))
-            .max_size(egui::vec2(screen.width() - 16.0, screen.height() - 24.0))
             .show(ctx, |ui| {
+                ui.set_min_size(egui::vec2(modal_w, modal_h));
+                ui.set_max_size(egui::vec2(
+                    (screen.width() - 16.0).max(modal_w),
+                    (screen.height() - 24.0).max(modal_h),
+                ));
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                 ui.spacing_mut().button_padding = egui::vec2(14.0, 9.0);
+
+                // Title + dismiss header row
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Previous Session Crashed")
+                            .strong()
+                            .size(16.0)
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("×").size(16.0).color(pal.text_muted),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Dismiss")
+                            .clicked()
+                        {
+                            dismiss_clicked = true;
+                        }
+                    });
+                });
+                ui.separator();
 
                 // Crash type & timestamp header
                 ui.horizontal_wrapped(|ui| {

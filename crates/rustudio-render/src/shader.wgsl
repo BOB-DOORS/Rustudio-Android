@@ -1240,7 +1240,7 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f
         let ndl = max(dot(n, l), 0.0);
         var light = g.ambient.rgb + g.outdoor.rgb * sky_gain();
         var coarse_shadow = 1.0;
-        if (g.perf.w > 0.5) {
+        if (g.lightgrid.w > 0.0) {
             let grid = light_grid_channels(in.world, n);
             light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain() + local_grid_light(in.world, n);
             coarse_shadow = grid.y;
@@ -1834,7 +1834,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let sv = light_grid(in.world, normalize(in.normal));
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
-        if (spec_pred(4u, g.perf.w > 0.5)) {
+        if (g.lightgrid.w > 0.0) {
             c += base * local_grid_light(in.world, normalize(in.normal));
         }
     } else {

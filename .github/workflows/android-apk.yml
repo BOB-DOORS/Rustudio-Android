@@ -512,8 +512,8 @@ jobs:
             local signed_apk="$2"
             local aligned_apk="${signed_apk%.apk}-aligned.apk"
             # 16 KB page alignment (-P 16) for Android 15+ compatibility, BEFORE signing
-            "$ZIPALIGN" -p -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
-            "$ZIPALIGN" -c -p -P 16 4 "$aligned_apk"
+            "$ZIPALIGN" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
+            "$ZIPALIGN" -c -P 16 4 "$aligned_apk"
             "$APKSIGNER" sign "${KS_ARGS[@]}" \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
@@ -536,6 +536,19 @@ jobs:
           done
 
           rm -f /tmp/signing.pem /tmp/signing.p12 /tmp/ci-test.jks
+
+          # Verify all 5 APKs (universal + 4 per-ABI) are signed with the exact same key
+          UNI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-universal-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+          echo "Universal cert: $UNI_CERT"
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            ABI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-${abi}-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+            if [ "$ABI_CERT" != "$UNI_CERT" ]; then
+              echo "::error::Signing key mismatch on ${abi} APK ($ABI_CERT != $UNI_CERT)"
+              exit 1
+            fi
+          done
+          echo "VERIFIED: All 5 APKs share the identical release signing certificate"
+
           (cd dist/out && sha256sum rustudio-v${VER}-*-release.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
           rm -rf "$ARM64" "$X64" "dist/dex"
 

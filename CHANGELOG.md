@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Android: 32-bit ABIs
+- **`armeabi-v7a` (armv7) and `x86` (i686) builds.** The universal APK now carries `lib/armeabi-v7a` and `lib/x86` beside `lib/arm64-v8a` and `lib/x86_64`. xbuild can't build them, so `tools/android/build-32bit.sh` compiles `librustudio_android.so` with the NDK directly and `tools/android/add_abi_libs.py` adds the libraries to the APK; CI got a `build-32bit` job and the universal-APK verification checks for both libraries.
+- **Luau native code off on 32-bit.** `vendor/luau0-src` builds a stub code generator (`luau_codegen_supported()` is 0) for every architecture other than x86_64 and aarch64, so `--!native` scripts run interpreted there.
+- **`.cargo/config.toml`**: `c++_static` for `armv7_linux_androideabi` and `i686_linux_android`.
+- **`ltypes.rs`**: the CFrame userdata header probe is skipped on `x86`, where Luau's `Udata` data offset is 12, not 16.
+
 ## v1.1.0 (2026-12-03)
 
 A major **Studio Overhaul, Luau Scripting, Dynamic Themes, RuANIMATOR, 3D Import/Export, Team Create Recovery, Plugin Persistence & 24/7 Discord RPC** release over `v1.0.9r4`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842771`) for seamless in-place upgrades.

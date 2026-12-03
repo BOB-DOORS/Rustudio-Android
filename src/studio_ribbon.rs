@@ -502,7 +502,7 @@ impl Editor {
                         let can_undo = can_edit && ed.game.doc.can_undo().is_some();
                         let can_redo = can_edit && ed.game.doc.can_redo().is_some();
 
-                        let mut top_act = |ui: &mut egui::Ui, ed: &mut Editor, icon: &str, tip: &str, action: &str| {
+                        let top_act = |ui: &mut egui::Ui, ed: &mut Editor, icon: &str, tip: &str, action: &str| {
                             let (enabled, active) = ed.action_state(action);
                             let col = if active == Some(true) {
                                 pal.accent

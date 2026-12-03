@@ -1008,7 +1008,7 @@ fn remove_leftovers() {
 
 #[cfg(target_os = "android")]
 fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
-    let (_name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
+    let (name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
     let bytes = download(url, progress)?;
     let cache = crate::android::cache_dir();
     let _ = std::fs::create_dir_all(&cache);
@@ -1029,7 +1029,7 @@ fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
             let sums = String::from_utf8_lossy(&sums_bytes);
             if let Some(want) = sums.lines().find_map(|l| {
                 let (h, f) = l.split_once(char::is_whitespace)?;
-                (f.trim().trim_start_matches('*') == name).then(|| h.to_ascii_lowercase())
+                (f.trim().trim_start_matches('*') == name.as_str()).then(|| h.to_ascii_lowercase())
             }) {
                 let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
                 if got != want {

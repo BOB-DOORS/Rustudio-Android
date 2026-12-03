@@ -3941,9 +3941,8 @@ pub struct Renderer {
     pending_free_textures: Vec<egui::TextureId>,
     st: StaticLayout,
     occlusion: crate::occlusion::OcclusionBuffer,
-    occlusion_cache_key: Option<([u32; 16], u64, u64, u32)>,
-    last_had_highlights: bool,
-    last_had_adorn: bool,
+    occlusion_cache_key: Option<([u32; 16], u64, u64, u64, u32)>,
+    pub keep_depth: bool,
     pending: usize,
     pending_at: Option<Instant>,
     /// Last static rebuild / quiet-part scan (both rate-limited).
@@ -4861,8 +4860,7 @@ impl Renderer {
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
             occlusion_cache_key: None,
-            last_had_highlights: false,
-            last_had_adorn: false,
+            keep_depth: false,
             pending: 0,
             pending_at: None,
             last_rebuild: Instant::now(),
@@ -6359,7 +6357,6 @@ impl Renderer {
     /// Highlights over the finished image (highlight.rs): each one's parts
     /// as drawn this frame (their deformed / clothed meshes included).
     pub fn draw_highlights(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDraw]) {
-        self.last_had_highlights = !list.is_empty();
         if list.is_empty() {
             return;
         }
@@ -6394,7 +6391,6 @@ impl Renderer {
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
     /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        self.last_had_adorn = !list.is_empty();
         if list.is_empty() {
             return;
         }
@@ -6500,6 +6496,7 @@ impl Renderer {
         if !self.caps.sampled_msaa() {
             samples = 1;
         }
+        let keep_depth_req = std::mem::take(&mut self.keep_depth);
         if !self.ensure_target(rs, size, samples) {
             self.defer_postfx = false;
             return None;
@@ -6624,6 +6621,7 @@ impl Renderer {
         if occlusion_enabled && total_scene_batches >= 32 {
             let occ_key = (
                 frame.cull_view_proj.to_cols_array().map(f32::to_bits),
+                self.static_gen,
                 self.caster_gen,
                 self.dyn_caster_gen,
                 draw_distance.to_bits(),
@@ -7897,8 +7895,7 @@ impl Renderer {
             && self.last_postfx.sun_rays_intensity > 0.0;
         let keep_depth = ssao_on
             || self.defer_postfx
-            || self.last_had_highlights
-            || self.last_had_adorn
+            || keep_depth_req
             || has_glass
             || need_dof
             || sr_on;
@@ -8096,7 +8093,7 @@ impl Renderer {
                 if !visible_solid.is_empty() || !visible_grass.is_empty() {
                     visible_solid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                     visible_grass.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-                    let use_low = globals.perf[0] < 1.5;
+                    let use_low = frame.quality.map_or(globals.perf[0] < 0.5, |profile| profile.detail() < 1.5);
                     pass.set_bind_group(1, &self.terrain_bg, &[]);
                     if !visible_solid.is_empty() {
                         let terrain = if use_low {
@@ -9059,6 +9056,10 @@ impl Renderer {
             return;
         };
         let had_caster = item.draws.iter().any(|d| shows(d) && matches!(pass_of(d), Some(Pass::Opaque | Pass::Cutout)));
+        let occ_changed = item.draws.len() != draws.len()
+            || item.draws.iter().zip(&draws).any(|(a, b)| {
+                a.material != b.material || (a.alpha >= 0.999) != (b.alpha >= 0.999)
+            });
         let same_place = item.draws.len() == draws.len()
             && item.draws.iter().zip(&draws).all(|(a, b)| {
                 near_xf(&a.xf, &b.xf)
@@ -9072,12 +9073,13 @@ impl Renderer {
         item.draws = draws;
         update_item_slots(r, item, st, per_frame, pending, same_place, static_ok);
         let is_static = matches!(item.state, ItemState::Static(_));
+        let had_dyn_occ = dyn_occluders.contains(&r);
         if is_static || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
             dyn_occluders.insert(r);
         }
-        if !is_static && !same_place && (has_caster || had_caster) {
+        if !is_static && (!same_place || occ_changed) && (has_caster || had_caster || has_dyn_occ || had_dyn_occ) {
             *dyn_caster_gen = dyn_caster_gen.wrapping_add(1);
         }
     }

@@ -3652,7 +3652,7 @@ impl Editor {
                                 pub_dlg.status = PublishStatus::Success(id);
                                 if pub_dlg.asset_type == "Animation" {
                                     let anim_id = format!("rbxassetid://{id}");
-                                    if let Some(clip_r) = self.ui.anim.clip_ref {
+                                    if let Some(clip_r) = self.ui.anim.clip_ref.filter(|&r| pub_dlg.target_refs == [r]) {
                                         if let Some(inst) = self.game.doc.dom.get_by_ref(clip_r) {
                                             let clip_name = inst.name.clone();
                                             let existing_anim = self.ui.anim.rig_ref.and_then(|rr| {

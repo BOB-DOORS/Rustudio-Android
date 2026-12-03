@@ -491,7 +491,23 @@ pub fn deps_of(doc: &Document, part: Ref, mesh: Option<&str>) -> Vec<Ref> {
         return Vec::new();
     }
     let mut out = face_controls(doc, part);
-    out.extend(bones_of(doc, part));
+    let mut has_external_host = false;
+    for h in bone_hosts(doc, part) {
+        let mut host_has_bone = false;
+        for i in doc.dom.descendants_of(h) {
+            if i.class == "Bone" {
+                host_has_bone = true;
+                out.push(i.referent());
+            }
+        }
+        if h != part && host_has_bone {
+            has_external_host = true;
+            out.push(h);
+        }
+    }
+    if has_external_host {
+        out.push(part);
+    }
     out
 }
 
@@ -1027,7 +1043,7 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
         let mut total = 0.0;
         for k in 0..4 {
             let w = ws[k];
-            if w <= 0.0 {
+            if !(w > 0.0) {
                 continue;
             }
             if let Some(x) = mats.get(ids[k] as usize) {
@@ -1080,7 +1096,7 @@ fn deform_positions(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> V
         let mut total = 0.0;
         for k in 0..4 {
             let w = ws[k];
-            if w <= 0.0 {
+            if !(w > 0.0) {
                 continue;
             }
             if let Some(x) = mats.get(ids[k] as usize) {
@@ -1161,6 +1177,14 @@ fn vertex_scale_of(doc: &Document, part: Ref, base: &Base) -> Vec3 {
         ),
         _ => safe_ext,
     };
+    if doc.class_of(part).is_some_and(|c| c == "MeshPart") {
+        if let Some(Variant::Vector3(v)) = doc.prop(part, "InitialSize") {
+            let initial = Vec3::new(v.x, v.y, v.z);
+            if initial.is_finite() && initial.min_element() > 1e-4 {
+                return size / initial;
+            }
+        }
+    }
     size / safe_ext
 }
 
@@ -1451,7 +1475,12 @@ mod tests {
             }
             rig_changed();
             for &p in parts.iter().chain([&loose]) {
-                assert_eq!(deps_of(&doc, p, None), walk(&doc, p), "case {case}");
+                let got = deps_of(&doc, p, None);
+                let base_walk = walk(&doc, p);
+                assert_eq!(got.is_empty(), base_walk.is_empty(), "case {case}");
+                for r in &base_walk {
+                    assert!(got.contains(r), "case {case}: missing dep {r:?}");
+                }
             }
             // (the welded group finds its Bone through the joints)
             assert_eq!(!deps_of(&doc, parts[0], None).is_empty(), case == 1, "case {case}");
@@ -1740,8 +1769,9 @@ mod tests {
 
         let (mats, vscale, origin) = pose(&doc, part, &b).expect("rotated Arm must deform");
         let (deformed, _) = deform(&b, &mats, vscale, origin);
-        let rendered_v0 = deformed[0] * part_size;
-        let rendered_v1 = deformed[1] * part_size;
+        let drawn_size = part_size * (base_extent / init_size);
+        let rendered_v0 = deformed[0] * drawn_size;
+        let rendered_v1 = deformed[1] * drawn_size;
         assert!(rendered_v0.abs_diff_eq(Vec3::ZERO, 1e-4), "v0 moved: {rendered_v0:?}");
         assert!(
             rendered_v1.abs_diff_eq(Vec3::new(0.0, 0.25, 0.5), 1e-4),

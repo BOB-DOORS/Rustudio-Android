@@ -104,10 +104,17 @@ fn tool_key(t: Tool) -> &'static str {
 /// Strictly partitions the Studio top bar into non-overlapping `[left | center | right]`
 /// horizontal zones separated by `gap` so `Plugins` can never overlap `File Sync`.
 pub(crate) fn top_bar_right_and_left_bounds(full: Rect, raw_right_w: f32, gap: f32) -> (Rect, Rect) {
-    let right_w = raw_right_w.min((full.width() * 0.50).max(120.0)).min(full.width());
+    let narrow = full.width() < 560.0;
+    let right_cap = if narrow {
+        (full.width() * 0.38).max(96.0)
+    } else {
+        (full.width() * 0.50).max(120.0)
+    };
+    let right_w = raw_right_w.min(right_cap).min(full.width());
     let right_min_x = (full.max.x - right_w).max(full.min.x);
     let right_rect = Rect::from_min_max(egui::pos2(right_min_x, full.min.y), full.max);
-    let left_limit_x = (right_rect.min.x - gap).max(full.min.x);
+    let min_center_reserve = if narrow { 36.0 + gap } else { 0.0 };
+    let left_limit_x = (right_rect.min.x - gap - min_center_reserve).max(full.min.x);
     let left_max_rect = Rect::from_min_max(full.min, egui::pos2(left_limit_x, full.max.y));
     (left_max_rect, right_rect)
 }

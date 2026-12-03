@@ -1416,7 +1416,7 @@ local HANDLE_R = 0.55
 local function adornee_cf(a)
     local ad = a.Adornee
     if ad == nil then ad = a.Parent end
-    if not ad then return nil end
+    if not ad or ad == workspace then return nil end
     if isa(ad, "Terrain") then return CFrame.new(), Vector3.zero end
     if isa(ad, "BasePart") then return ad.CFrame, ad.Size end
     if isa(ad, "Bone") then return ad.TransformedWorldCFrame, Vector3.zero end
@@ -1508,11 +1508,11 @@ function ADORN_H.better_hit(t, err, best_t, best_err)
 end
 function ADORN_H.is_always_on_top(a)
     if a:IsA("HandlesBase") or a.AlwaysOnTop then return true end
-    local ok, sh = pcall(function() return a.Shading end)
-    return ok and sh == Enum.AdornShading.AlwaysOnTop
+    local ok, on_top = pcall(function() return a.Shading == Enum.AdornShading.AlwaysOnTop end)
+    return ok and on_top
 end
 function ADORN_H.ray_cylinder(o, d, cf, outer_r, inner_r, height, angle_deg)
-    if outer_r <= 1e-5 or angle_deg <= 1e-4 then return nil end
+    if outer_r <= 1e-5 or inner_r >= outer_r - 1e-5 or angle_deg <= 1e-4 then return nil end
     local lo = cf:PointToObjectSpace(o)
     local ld = cf:VectorToObjectSpace(d)
     local hz = math.max(0, height) * 0.5
@@ -1640,10 +1640,11 @@ local function adorn_hit(a, o, d)
     end
     if a:IsA("CylinderHandleAdornment") then
         local r = math.max(0, a.Radius or 0)
-        local ir = math.clamp(a.InnerRadius or 0, 0, r)
+        local ir = math.max(0, a.InnerRadius or 0)
         local h = math.max(0, a.Height or 0)
         local ang = a.Angle
         if ang == nil then ang = 360 end
+        if r <= 1e-5 or ir >= r - 1e-5 or ang <= 1e-4 then return nil end
         local t = ADORN_H.ray_cylinder(o, d, base, r, ir, h, ang)
         if t then return t, nil, 0 end
         local slop = ADORN_H.world_slop(o, base.Position)

@@ -538,9 +538,13 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
             Some(State::Ready(h)) => return Lookup::Ready(h.clone()),
             Some(State::Pending) => return Lookup::Pending,
             Some(State::Failed) => return Lookup::Unavailable,
-            Some(State::Missing(last, last_gen))
-                if !id.starts_with("rbxtemp://")
-                    && *last_gen == mesh_gen
+            Some(State::Missing(_, last_gen))
+                if !id.starts_with("rbxtemp://") && *last_gen == mesh_gen =>
+            {
+                return Lookup::Unavailable;
+            }
+            Some(State::Missing(last, _))
+                if id.starts_with("rbxtemp://")
                     && last.elapsed() < std::time::Duration::from_millis(500) =>
             {
                 return Lookup::Unavailable;

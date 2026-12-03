@@ -2386,8 +2386,10 @@ impl Physics {
         own: &std::collections::HashSet<Ref, S>,
     ) -> bool {
         let not_own = |h: rp::ColliderHandle, _: &rp::Collider| {
-            !self.by_collider.get(&h).is_some_and(|r| own.contains(r))
-                && !self.link.hides_from(h, &self.by_collider, own)
+            !self
+                .by_collider
+                .get(&h)
+                .is_some_and(|r| own.contains(r) || self.link.hides_part(r))
         };
         let qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default()

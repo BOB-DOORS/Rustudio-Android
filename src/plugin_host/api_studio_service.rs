@@ -195,43 +195,56 @@ fn ray_cylinder_z_hit(
     ray: &rustudio_core::math::Ray,
     xf: &rustudio_core::math::Xform,
     radius: f32,
+    inner_radius: f32,
     height: f32,
 ) -> Option<(f32, glam::Vec3)> {
+    if radius <= 1e-5 || inner_radius >= radius - 1e-5 {
+        return None;
+    }
     let inv = xf.rot.transpose();
     let o = inv * (ray.origin - xf.pos);
     let d = inv * ray.dir;
     let hz = height * 0.5;
     let mut best: Option<(f32, glam::Vec3)> = None;
 
-    // Curved lateral surface along local Z.
+    // Curved outer (and optional inner) lateral surface along local Z.
     let a = d.x * d.x + d.y * d.y;
     let b = 2.0 * (o.x * d.x + o.y * d.y);
-    let c = o.x * o.x + o.y * o.y - radius * radius;
     if a > 1e-8 {
-        let disc = b * b - 4.0 * a * c;
-        if disc >= 0.0 {
-            let s = disc.sqrt();
-            for t in [(-b - s) / (2.0 * a), (-b + s) / (2.0 * a)] {
-                if t >= 0.0 {
-                    let p = o + d * t;
-                    if p.z >= -hz && p.z <= hz {
-                        let ln = glam::Vec3::new(p.x, p.y, 0.0).normalize_or(glam::Vec3::X);
-                        if best.is_none_or(|(bt, _)| t < bt) {
-                            best = Some((t, (xf.rot * ln).normalize_or(glam::Vec3::Y)));
+        let mut test_wall = |rad: f32, normal_sign: f32| {
+            let c = o.x * o.x + o.y * o.y - rad * rad;
+            let disc = b * b - 4.0 * a * c;
+            if disc >= 0.0 {
+                let s = disc.sqrt();
+                for t in [(-b - s) / (2.0 * a), (-b + s) / (2.0 * a)] {
+                    if t >= 0.0 {
+                        let p = o + d * t;
+                        if p.z >= -hz && p.z <= hz {
+                            let ln = glam::Vec3::new(p.x, p.y, 0.0).normalize_or(glam::Vec3::X) * normal_sign;
+                            if best.is_none_or(|(bt, _)| t < bt) {
+                                best = Some((t, (xf.rot * ln).normalize_or(glam::Vec3::Y)));
+                            }
                         }
                     }
                 }
             }
+        };
+        test_wall(radius, 1.0);
+        if inner_radius > 1e-4 {
+            test_wall(inner_radius, -1.0);
         }
     }
 
-    // End caps at z = ±hz.
+    // End caps at z = ±hz (annular when inner_radius > 0).
+    let r2_outer = radius * radius;
+    let r2_inner = inner_radius * inner_radius;
     if d.z.abs() > 1e-8 {
         for (cap_z, sign) in [(-hz, -1.0f32), (hz, 1.0f32)] {
             let t = (cap_z - o.z) / d.z;
             if t >= 0.0 {
                 let p = o + d * t;
-                if p.x * p.x + p.y * p.y <= radius * radius && best.is_none_or(|(bt, _)| t < bt) {
+                let r2 = p.x * p.x + p.y * p.y;
+                if r2 <= r2_outer && r2 >= r2_inner && best.is_none_or(|(bt, _)| t < bt) {
                     let ln = glam::Vec3::new(0.0, 0.0, sign);
                     best = Some((t, (xf.rot * ln).normalize_or(glam::Vec3::Y)));
                 }
@@ -455,8 +468,9 @@ fn gizmo_raycast(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                                         }
                                         "CylinderHandleAdornment" => {
                                             let radius = num_prop(r, "Radius", 1.0).max(0.01);
+                                            let inner_radius = num_prop(r, "InnerRadius", 0.0).max(0.0);
                                             let height = num_prop(r, "Height", 1.0).max(0.01);
-                                            ray_cylinder_z_hit(&ray, &base, radius, height)
+                                            ray_cylinder_z_hit(&ray, &base, radius, inner_radius, height)
                                         }
                                         "ConeHandleAdornment" => {
                                             let radius = num_prop(r, "Radius", 1.0).max(0.01);

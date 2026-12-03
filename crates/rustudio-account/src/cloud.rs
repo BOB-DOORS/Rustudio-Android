@@ -1834,9 +1834,9 @@ fn upload_asset_with_data(
         return upload_animation_legacy_at(session, data_base, display_name, description, group_id, bytes)
             .or_else(|legacy_err| {
                 let detail = error_message(&text).unwrap_or(text);
+                let primary_short: String = detail.trim().chars().take(140).collect();
                 Err(error(format!(
-                    "HTTP {status}: {} (legacy fallback failed: {})",
-                    detail.trim(),
+                    "HTTP {status}: {primary_short} (legacy fallback failed: {})",
                     legacy_err.0
                 )))
             });

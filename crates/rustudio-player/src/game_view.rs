@@ -2624,16 +2624,7 @@ impl Game {
     ) {
         let playing = self.is_playing();
         let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
-        if let Some(now) = quality_start {
-            let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
-            if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
-                if playing == was_playing {
-                    let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
-                    self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
-                }
-            }
-        } else {
+        if quality_start.is_none() {
             self.quality_frame_at = None;
         }
         let quality = self.quality_profile();
@@ -2792,15 +2783,32 @@ impl Game {
         } else {
             None
         };
+        let mut rendered_fresh = false;
         let tex = if let Some(cached) = cached_drag_tex {
             self.lighting.viewport_cache_key = None;
+            self.quality_frame_at = None;
             Some(cached)
         } else if let Some(cached) = cached_idle_tex {
+            self.quality_frame_at = None;
             Some(cached)
         } else {
+            if let Some(now) = quality_start {
+                let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
+                if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
+                    if playing == was_playing {
+                        let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
+                        let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                        self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
+                    }
+                }
+            }
+            rendered_fresh = true;
             let rendered = match (self.renderer.as_mut(), self.render_state.as_ref()) {
                 (Some(r), Some(rs)) => {
                     r.defer_postfx = !no_world_gui_or_fx;
+                    r.keep_depth = !self.extra_adorn.is_empty()
+                        || !self.extra_highlights.is_empty()
+                        || self.highlight_index.as_ref().is_some_and(|idx| !idx.list().is_empty());
                     r.render(
                         rs,
                         size,
@@ -2831,8 +2839,10 @@ impl Game {
             rendered
         };
         drop(vp_render);
-        if let Some(start) = quality_start {
-            self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
+        if rendered_fresh {
+            if let Some(start) = quality_start {
+                self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
+            }
         }
         // The 3D view behind the GUI (UIBlur samples it).
         rustudio_engine::gui::share().scene = tex.map(|id| (id, rect));
@@ -4114,6 +4124,9 @@ impl Game {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                                 for p in &patches {
                                     renderer.set_localgrid_region(&rs.queue, p);
+                                }
+                                if !patches.is_empty() {
+                                    st.viewport_cache_key = None;
                                 }
                             }
                             st.lightgrid_local_dirty = false;

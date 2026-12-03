@@ -151,7 +151,7 @@ impl Link {
         self.hidden.is_empty() && self.nocollide.is_empty() && self.unstreamed.is_empty()
     }
 
-    fn hides_part(&self, r: &Ref) -> bool {
+    pub(super) fn hides_part(&self, r: &Ref) -> bool {
         self.hidden.contains_key(r) || self.nocollide.contains(r) || self.unstreamed.contains(r)
     }
 

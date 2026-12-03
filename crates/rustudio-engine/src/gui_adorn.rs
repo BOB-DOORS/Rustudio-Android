@@ -310,10 +310,10 @@ impl Gui {
                         }
                         "CylinderHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0).max(0.0);
-                            let inner_r = num(d, a, "InnerRadius", 0.0).clamp(0.0, r);
+                            let inner_r = num(d, a, "InnerRadius", 0.0).max(0.0);
                             let h = num(d, a, "Height", 1.0).max(0.0);
                             let angle_deg = num(d, a, "Angle", 360.0).clamp(0.0, 360.0);
-                            if r > 1e-5 && angle_deg > 1e-4 {
+                            if r > 1e-5 && inner_r < r - 1e-5 && angle_deg > 1e-4 {
                                 let hz = h * 0.5;
                                 let mut polys: Vec<Vec<Vec3>> = Vec::new();
                                 if inner_r > 1e-4 || angle_deg < 359.9 {

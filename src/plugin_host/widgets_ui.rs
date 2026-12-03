@@ -929,10 +929,14 @@ impl Editor {
                             _ => [0.0, 0.0],
                         };
                         let min_size = match &it.kind {
-                            UiKind::DockWidget { info, .. } => [
-                                (info.min_width as f32).max(0.0),
-                                (info.min_height as f32).max(0.0),
-                            ],
+                            UiKind::DockWidget { info, .. } => {
+                                let mw = info.min_width as f32;
+                                let mh = info.min_height as f32;
+                                [
+                                    if mw.is_finite() { mw.max(0.0) } else { 0.0 },
+                                    if mh.is_finite() { mh.max(0.0) } else { 0.0 },
+                                ]
+                            }
                             _ => [0.0, 0.0],
                         };
                         let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
@@ -1139,7 +1143,8 @@ impl Editor {
                     if rs.min_size[0] > 0.0 { (rs.min_size[0] + WINDOW_FRAME[0]).max(60.0) } else { 60.0 },
                     if rs.min_size[1] > 0.0 { (rs.min_size[1] + WINDOW_FRAME[1]).max(40.0) } else { 40.0 },
                 );
-                let size = (base + d).min(r.dock_area - egui::vec2(8.0, 8.0)).max(min_win);
+                let max_win = (r.dock_area - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0));
+                let size = (base + d).max(min_win).min(max_win);
                 s.win = Some(size);
                 out.push((Tab::Plugin(i as u32), size));
             }
@@ -1289,7 +1294,12 @@ impl Editor {
         let events = std::mem::take(&mut slot.gui.events);
         // Window focus: a press in the panel focuses it; elsewhere releases.
         let in_rect = resp.hovered()
-            || ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+            || resp.is_pointer_button_down_on()
+            || ctx.input(|i| {
+                i.pointer.interact_pos().is_some_and(|p| {
+                    rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
+                })
+            });
         let any_pressed = ctx.input(|i| i.pointer.any_pressed());
         let pressed_in = in_rect && any_pressed;
         let pressed_out = any_pressed && !in_rect;

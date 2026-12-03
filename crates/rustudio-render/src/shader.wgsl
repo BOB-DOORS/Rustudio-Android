@@ -672,7 +672,7 @@ fn sun_shadow_map(world: vec3<f32>) -> f32 {
 /// (p − 0.2) × 1.25, the lesser of the two.
 fn evsm_visibility(m: vec4<f32>, z: f32) -> f32 {
     // Reject unrendered zero tiles or NaN moments (on GLES Rgba16Float) as unshadowed.
-    if (!(m.x > 0.0) || !(m.y > 0.0) || !(m.z < 0.0) || !(m.w > 0.0)) {
+    if (!(m.x > 0.0) || !(m.y >= 0.0) || !(m.z < 0.0) || !(m.w >= 0.0)) {
         return 1.0;
     }
     let mx = clamp(m.x, 1e-4, 255.0);
@@ -774,7 +774,7 @@ fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
     let lod_i = min(max(top_i - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + m, top_i);
     let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0));
     var outside = env_sky_lod(r, m) * tint;
-    outside = select(vec3<f32>(0.0), outside, outside >= vec3<f32>(0.0) && outside <= vec3<f32>(65000.0));
+    outside = select(vec3<f32>(0.0), outside, (outside >= vec3<f32>(0.0)) & (outside <= vec3<f32>(65000.0)));
     // Captured Future FS (Laser Tag door view, event 562): t14 at the
     // reflection's lod, mixed toward t2 by CB0[32].w when that's non-zero.
     var inside = textureSampleLevel(indoor_tex, sky_sampler, r, lod_i).rgb;
@@ -783,7 +783,7 @@ fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
         inside = mix(inside, textureSampleLevel(indoor_next, sky_sampler, r, lod_i).rgb, g.env_spec.w);
     }
 //#endif
-    inside = select(vec3<f32>(0.0), inside, inside >= vec3<f32>(0.0) && inside <= vec3<f32>(65000.0));
+    inside = select(vec3<f32>(0.0), inside, (inside >= vec3<f32>(0.0)) & (inside <= vec3<f32>(65000.0)));
     return mix(inside, outside, clamp(sky, 0.0, 1.0));
 }
 

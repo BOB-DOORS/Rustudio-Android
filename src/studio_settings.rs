@@ -1057,15 +1057,7 @@ impl Dialog {
         child.set_clip_rect(grid);
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("studio_settings_grid", self.page, self.search.clone()))
-            .auto_shrink([false, false])
-            .scroll_source(egui::scroll_area::ScrollSource {
-                drag: if cfg!(target_os = "android") {
-                    egui::scroll_area::DragScroll::Never
-                } else {
-                    egui::scroll_area::DragScroll::OnTouch
-                },
-                ..Default::default()
-            });
+            .auto_shrink([false, false]);
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);
         }

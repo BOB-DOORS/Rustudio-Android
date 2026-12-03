@@ -1388,6 +1388,7 @@ impl Editor {
                             let child_bones: Vec<(&str, Vec3)> = clip
                                 .bones
                                 .iter()
+                                .filter(|b| b.parent.is_some())
                                 .map(|b| (b.name.as_str(), b.rest_local.pos.as_vec3()))
                                 .collect();
                             compute_rig_scale_ratio(&self.game.doc, rr, &child_bones)
@@ -1712,6 +1713,7 @@ impl Editor {
                     let child_bones: Vec<(&str, Vec3)> = sc
                         .bones
                         .iter()
+                        .filter(|b| b.parent.is_some())
                         .map(|b| (b.name.as_str(), b.rest_local.pos.as_vec3()))
                         .collect();
                     let scale_ratio = compute_rig_scale_ratio(&self.game.doc, rig_ref, &child_bones);

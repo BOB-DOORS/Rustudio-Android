@@ -173,14 +173,14 @@ fn record_opaque_core_hits(d: &Document, rect: Rect, hits: &[Hit], out: &mut Has
     let max_w = rect.width() * 0.95;
     let max_h = rect.height() * 0.95;
     for h in hits {
-        if !h.painted || h.scrollbar.is_some() {
+        if (!h.painted && !h.scrolling) || h.scrollbar.is_some() {
             continue;
         }
         if !boolp(d, h.r, "Visible", true) {
             continue;
         }
         let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
-        if bg_alpha <= 0.01 {
+        if !h.scrolling && bg_alpha <= 0.01 {
             continue;
         }
         let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
@@ -2428,10 +2428,10 @@ impl Gui {
             if !(point_in_quad(&h.quad, pos) && h.clip.is_none_or(|c| point_in_quad(&c, pos))) {
                 return false;
             }
-            if h.sink || h.scrolling || h.scrollbar.is_some() {
+            if h.button || h.textbox || h.scrollbar.is_some() {
                 return true;
             }
-            h.painted && core_set.is_some_and(|s| s.contains(&h.r))
+            (h.painted || h.scrolling) && core_set.is_some_and(|s| s.contains(&h.r))
         })
     }
 

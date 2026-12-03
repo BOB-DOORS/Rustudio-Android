@@ -5849,7 +5849,7 @@ impl RustudioApp {
                     let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
-                    if ed.game.doc.revision != rev_before && (ed.plugin_ui.has_queued_input() || !ed.plugins.is_idle()) {
+                    if ed.plugin_ui.has_queued_input() || (ed.game.doc.revision != rev_before && !ed.plugins.is_idle()) {
                         ctx.request_repaint();
                     }
                 }

@@ -38,7 +38,7 @@ Rustudio is very much a beta/prototype on Android, but provides a portable Roblo
 
 ## Download & Install
 
-Prebuilt APKs (`arm64-v8a` for physical devices, `x86_64` for emulators) are available on the [Releases page](https://github.com/GoyDevv/Rustudio-Android/releases).
+Prebuilt APKs are available on the [Releases page](https://github.com/GoyDevv/Rustudio-Android/releases). The universal APK carries `arm64-v8a` (64-bit phones and tablets), `armeabi-v7a` (32-bit ARM devices), `x86_64` (emulators and Chromebooks) and `x86` (32-bit x86 emulators and devices); Android installs the best match for the device.
 
 ### Installing the APK
 
@@ -47,7 +47,7 @@ Prebuilt APKs (`arm64-v8a` for physical devices, `x86_64` for emulators) are ava
   ```bash
   adb install rustudio-android-arm64-v8a.apk
   ```
-- For Android emulators on PC, install `rustudio-android-x86_64.apk`.
+- For Android emulators on PC, install `rustudio-android-x86_64.apk` (or the universal APK, which also covers 32-bit `x86` images).
 
 
 ### Building from Source
@@ -65,6 +65,15 @@ cargo install xbuild
 CARGO_PROFILE_RELEASE_LTO=thin x build -p rustudio-android --platform android --arch arm64 --format apk --release
 ```
 
+xbuild builds `arm64` and `x64` only. The 32-bit libraries (`armeabi-v7a`, `x86`) are built with the NDK directly and added to that APK:
+
+```bash
+export ANDROID_NDK_HOME=/path/to/android-ndk
+APK=target/x/release/android/rustudio-android.apk tools/android/build-32bit.sh armeabi-v7a x86
+```
+
+The script writes `librustudio_android.so` for each ABI under `target/android-32bit/<abi>/` and, with `APK` set, a `*-multiabi-unsigned.apk` that still has to be zip-aligned and signed ([docs/ANDROID.md](docs/ANDROID.md)).
+
 Detailed instructions for Android NDK/SDK setup, touch input architecture, and device debugging can be found in [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Platforms
@@ -72,7 +81,9 @@ Detailed instructions for Android NDK/SDK setup, touch input architecture, and d
 | Platform | Target Architecture | Graphics API | Status |
 |---|---|---|---|
 | Android Physical Devices | `arm64-v8a` | Vulkan 1.1+ / OpenGL ES 3.0+ | Supported |
+| Android Physical Devices (32-bit) | `armeabi-v7a` | Vulkan 1.1+ / OpenGL ES 3.0+ | Supported (no Turnip/PanVK driver swap, no Luau native code) |
 | Android Emulator | `x86_64` | Vulkan / OpenGL ES 3.0+ | Supported |
+| Android Emulator / Devices (32-bit) | `x86` | Vulkan / OpenGL ES 3.0+ | Supported (no Luau native code) |
 
 ## Signing in
 

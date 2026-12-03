@@ -9554,7 +9554,8 @@ impl Renderer {
         // same order: f32::total_cmp is the order of these bits.
         // The row (the order the draws came in) last makes every key
         // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| k.key.0 < (1usize << 28) && k.key.1 <= u32::MAX as usize) && rows.len() <= u32::MAX as usize;
+        let packable = keys.iter().all(|k| k.key.0 < (1usize << 28) && k.key.1 <= u32::MAX as usize)
+            && rows.len() <= u32::MAX as usize;
         if packable {
             let mut packed: Vec<(u64, u64, u64)> = keys
                 .iter()

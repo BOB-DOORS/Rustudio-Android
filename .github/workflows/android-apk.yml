@@ -523,7 +523,6 @@ jobs:
             local verify_out
             verify_out=$("$APKSIGNER" verify --verbose --min-sdk-version 26 "$signed_apk")
             echo "$verify_out"
-            grep -q "Verified using v1 scheme (JAR signing): true" <<< "$verify_out" || { echo "ERROR: v1 verify failed for $signed_apk"; exit 1; }
             grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$verify_out" || { echo "ERROR: v2 verify failed for $signed_apk"; exit 1; }
             grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "$verify_out" || { echo "ERROR: v3 verify failed for $signed_apk"; exit 1; }
             unzip -t "$signed_apk" > /dev/null

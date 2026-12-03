@@ -51,8 +51,25 @@ struct PublishDialog {
     target_refs: Vec<Ref>,
     name: String,
     description: String,
+    creator_group_id: Option<u64>,
+    groups: Vec<rustudio_account::cloud::GroupInfo>,
+    groups_loading: bool,
+    groups_rx: Option<Receiver<Result<Vec<rustudio_account::cloud::GroupInfo>, String>>>,
     status: PublishStatus,
     rx: Option<Receiver<Result<u64, String>>>,
+}
+
+/// Serializes the selected top-level instances (e.g. a `KeyframeSequence` or `Model`)
+/// into Roblox binary `.rbxm` bytes for publishing to Roblox Cloud.
+pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    let top = doc.top_level(refs);
+    if top.is_empty() {
+        return Err("No valid instances to serialize.".into());
+    }
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &doc.dom, &top)
+        .map_err(|e| format!("Serialization failed: {e}"))?;
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3342,12 +3359,34 @@ impl Editor {
 
     /// Starts the Roblox Publish dialog for an Animation or Model.
     pub(crate) fn open_publish_dialog(&mut self, asset_type: &'static str, refs: Vec<Ref>, default_name: String) {
-        let signed_in = self.current_account_session().is_some();
+        let session = self.current_account_session();
+        let signed_in = session.is_some();
+        let (groups, groups_loading, groups_rx) = if let Some(cached) = self.cloud.cached_groups() {
+            (cached.to_vec(), false, None)
+        } else if let Some(session) = session {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let api = rustudio_account::cloud::CloudApi::new(
+                    session,
+                    rustudio_account::cloud::Endpoints::default(),
+                    None,
+                );
+                let res = api.groups().map_err(|e| e.0);
+                let _ = tx.send(res);
+            });
+            (Vec::new(), true, Some(rx))
+        } else {
+            (Vec::new(), false, None)
+        };
         self.ui.anim.publish = Some(PublishDialog {
             asset_type,
             target_refs: refs,
             name: default_name,
             description: format!("Published from Rustudio ({asset_type})"),
+            creator_group_id: None,
+            groups,
+            groups_loading,
+            groups_rx,
             status: if signed_in {
                 PublishStatus::Idle
             } else {
@@ -3366,14 +3405,14 @@ impl Editor {
         guard.as_ref().map(|c| c.session.downloader())
     }
 
-    fn start_publish_upload(&mut self) {
+    fn start_publish_upload(&mut self, ctx: &egui::Context) {
         let Some(session) = self.current_account_session() else {
             if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
                 pub_dlg.status = PublishStatus::NotSignedIn;
             }
             return;
         };
-        let (asset_type, refs, name, desc) = {
+        let (asset_type, refs, name, desc, creator_group_id) = {
             let Some(pub_dlg) = self.ui.anim.publish.as_ref() else {
                 return;
             };
@@ -3382,6 +3421,7 @@ impl Editor {
                 pub_dlg.target_refs.clone(),
                 pub_dlg.name.trim().to_string(),
                 pub_dlg.description.trim().to_string(),
+                pub_dlg.creator_group_id,
             )
         };
         if name.is_empty() {
@@ -3390,20 +3430,15 @@ impl Editor {
             }
             return;
         }
-        let top = self.game.doc.top_level(&refs);
-        if top.is_empty() {
-            if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
-                pub_dlg.status = PublishStatus::Error("No valid instances to serialize.".into());
+        let bytes = match serialize_publish_rbxm(&self.game.doc, &refs) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
+                    pub_dlg.status = PublishStatus::Error(e);
+                }
+                return;
             }
-            return;
-        }
-        let mut bytes = Vec::new();
-        if let Err(e) = rbx_binary::to_writer(&mut bytes, &self.game.doc.dom, &top) {
-            if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
-                pub_dlg.status = PublishStatus::Error(format!("Serialization failed: {e}"));
-            }
-            return;
-        }
+        };
 
         let (tx, rx) = mpsc::channel();
         let safe_name: String = name
@@ -3412,6 +3447,7 @@ impl Editor {
             .collect();
         let filename = format!("{safe_name}.rbxm");
 
+        let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
             let api = rustudio_account::cloud::CloudApi::new(
                 session,
@@ -3423,13 +3459,14 @@ impl Editor {
                     asset_type,
                     &name,
                     &desc,
-                    None,
+                    creator_group_id,
                     &filename,
                     "model/x-rbxm",
                     &bytes,
                 )
                 .map_err(|e| e.0);
             let _ = tx.send(res);
+            repaint_ctx.request_repaint();
         });
 
         if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
@@ -3551,43 +3588,105 @@ impl Editor {
 
     pub fn anim_and_avatar_windows_ui(&mut self, ctx: &egui::Context) {
         self.builtin_plugins_download_popup_ui(ctx);
-        // 1. Poll publish upload background thread
+        // 1. Poll publish upload & creator groups background threads
+        let needs_session_refresh = self
+            .ui
+            .anim
+            .publish
+            .as_ref()
+            .is_some_and(|d| matches!(d.status, PublishStatus::NotSignedIn));
+        if needs_session_refresh {
+            if let Some(session) = self.current_account_session() {
+                let cached = self.cloud.cached_groups().map(|g| g.to_vec());
+                if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
+                    pub_dlg.status = PublishStatus::Idle;
+                    if let Some(list) = cached {
+                        pub_dlg.groups = list;
+                        pub_dlg.groups_loading = false;
+                        pub_dlg.groups_rx = None;
+                    } else if pub_dlg.groups.is_empty() && pub_dlg.groups_rx.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        let repaint_ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let api = rustudio_account::cloud::CloudApi::new(
+                                session,
+                                rustudio_account::cloud::Endpoints::default(),
+                                None,
+                            );
+                            let res = api.groups().map_err(|e| e.0);
+                            let _ = tx.send(res);
+                            repaint_ctx.request_repaint();
+                        });
+                        pub_dlg.groups_loading = true;
+                        pub_dlg.groups_rx = Some(rx);
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
         if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
+            if let Some(grx) = pub_dlg.groups_rx.as_ref() {
+                match grx.try_recv() {
+                    Ok(Ok(list)) => {
+                        pub_dlg.groups = list;
+                        pub_dlg.groups_loading = false;
+                        pub_dlg.groups_rx = None;
+                        ctx.request_repaint();
+                    }
+                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        pub_dlg.groups_loading = false;
+                        pub_dlg.groups_rx = None;
+                        ctx.request_repaint();
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    }
+                }
+            }
             if let Some(rx) = pub_dlg.rx.as_ref() {
-                if let Ok(res) = rx.try_recv() {
-                    pub_dlg.rx = None;
-                    match res {
-                        Ok(id) => {
-                            pub_dlg.status = PublishStatus::Success(id);
-                            if pub_dlg.asset_type == "Animation" {
-                                let anim_id = format!("rbxassetid://{id}");
-                                if let Some(clip_r) = self.ui.anim.clip_ref {
-                                    if let Some(inst) = self.game.doc.dom.get_by_ref(clip_r) {
-                                        let clip_name = inst.name.clone();
-                                        let existing_anim = self.ui.anim.rig_ref.and_then(|rr| {
-                                            self.game.doc.dom.descendants_of(rr)
-                                                .find(|d| d.class == "Animation" && d.name == clip_name)
-                                                .map(|d| d.referent())
-                                        });
-                                        let val = Variant::ContentId(rbx_dom_weak::types::ContentId::from(anim_id.clone()));
-                                        if let Some(ar) = existing_anim {
-                                            self.game.doc.set_props("Update AnimationId", vec![(ar, ustr("AnimationId"), val)], None);
-                                        } else if let Some(rr) = self.ui.anim.rig_ref {
-                                            self.game.doc.insert(
-                                                rr,
-                                                InstanceBuilder::new("Animation")
-                                                    .with_name(clip_name)
-                                                    .with_property("AnimationId", val),
-                                            );
+                match rx.try_recv() {
+                    Ok(res) => {
+                        pub_dlg.rx = None;
+                        match res {
+                            Ok(id) => {
+                                pub_dlg.status = PublishStatus::Success(id);
+                                if pub_dlg.asset_type == "Animation" {
+                                    let anim_id = format!("rbxassetid://{id}");
+                                    if let Some(clip_r) = self.ui.anim.clip_ref {
+                                        if let Some(inst) = self.game.doc.dom.get_by_ref(clip_r) {
+                                            let clip_name = inst.name.clone();
+                                            let existing_anim = self.ui.anim.rig_ref.and_then(|rr| {
+                                                self.game.doc.dom.descendants_of(rr)
+                                                    .find(|d| d.class == "Animation" && d.name == clip_name)
+                                                    .map(|d| d.referent())
+                                            });
+                                            let val = Variant::ContentId(rbx_dom_weak::types::ContentId::from(anim_id.clone()));
+                                            if let Some(ar) = existing_anim {
+                                                self.game.doc.set_props("Update AnimationId", vec![(ar, ustr("AnimationId"), val)], None);
+                                            } else if let Some(rr) = self.ui.anim.rig_ref {
+                                                self.game.doc.insert(
+                                                    rr,
+                                                    InstanceBuilder::new("Animation")
+                                                        .with_name(clip_name)
+                                                        .with_property("AnimationId", val),
+                                                );
+                                            }
                                         }
                                     }
                                 }
                             }
+                            Err(e) => pub_dlg.status = PublishStatus::Error(e),
                         }
-                        Err(e) => pub_dlg.status = PublishStatus::Error(e),
+                        ctx.request_repaint();
                     }
-                } else {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        pub_dlg.rx = None;
+                        pub_dlg.status = PublishStatus::Error("Upload thread disconnected.".into());
+                        ctx.request_repaint();
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    }
                 }
             }
         }
@@ -3906,6 +4005,45 @@ impl Editor {
         self.save_selection();
     }
 
+    fn save_clip_to_anim_saves(&mut self, rig_r: Ref, clip_r: Ref) {
+        let Some(orig) = self.game.doc.dom.get_by_ref(clip_r) else {
+            return;
+        };
+        let clip_name = orig.name.clone();
+        let mut bytes = Vec::new();
+        if rbx_binary::to_writer(&mut bytes, &self.game.doc.dom, &[clip_r]).is_err() {
+            return;
+        }
+        let anim_saves = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(rig_r)
+            .and_then(|i| {
+                i.children().iter().copied().find(|&c| {
+                    self.game
+                        .doc
+                        .dom
+                        .get_by_ref(c)
+                        .is_some_and(|ci| ci.name == "AnimSaves")
+                })
+            })
+            .unwrap_or_else(|| {
+                self.game
+                    .doc
+                    .insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+            });
+        let inserted = self
+            .game
+            .doc
+            .paste(&bytes, anim_saves, "Save Animation to AnimSaves");
+        if let Some(&new_r) = inserted.first() {
+            self.ui.anim.clip_ref = Some(new_r);
+            self.sync_timeline_to_clip(new_r);
+            self.info(format!("Saved '{clip_name}' to AnimSaves."));
+        }
+    }
+
     fn copy_current_pose(&mut self, kfs: &[KeyframeData]) {
         let evaluated = evaluate_clip(kfs, self.ui.anim.time);
         if !evaluated.is_empty() {
@@ -4181,14 +4319,79 @@ impl Editor {
                                 self.ui.anim.import_bar_open = !self.ui.anim.import_bar_open;
                             }
                             if let Some(cr) = clip_r {
-                                if icon_btn(ui, "device-floppy", "Save / Export clip as .rbxm", false, anim_pal().anim_accent, true, sq)
-                                    .clicked()
-                                {
-                                    self.export_active_clip(cr);
-                                }
-                                if icon_btn(ui, "cloud-upload", "Publish Animation to Roblox Cloud", false, anim_pal().anim_accent, true, sq)
-                                    .clicked()
-                                {
+                                let save_label = if is_narrow { "Save" } else { "Save/Export" };
+                                let save_resp = icon_label_btn(
+                                    ui,
+                                    "device-floppy",
+                                    save_label,
+                                    false,
+                                    anim_pal().anim_accent,
+                                    true,
+                                    btn_h,
+                                )
+                                .on_hover_text("Save or export active animation clip");
+                                let in_rig_anim_saves = rig_r.is_some_and(|rr| {
+                                    self.game.doc.dom.get_by_ref(cr).is_some_and(|ci| {
+                                        let p = ci.parent();
+                                        p.is_some()
+                                            && self.game.doc.dom.get_by_ref(p).is_some_and(|pi| {
+                                                pi.name == "AnimSaves" && pi.parent() == rr
+                                            })
+                                    })
+                                });
+                                let mut do_publish_roblox = false;
+                                let mut do_export_file = false;
+                                let mut do_save_anim_saves = false;
+                                egui::Popup::menu(&save_resp).show(|ui| {
+                                    ui.set_min_width(185.0);
+                                    let menu_row = |ui: &mut egui::Ui, icon: &str, label: &str| -> bool {
+                                        let pal = anim_pal();
+                                        let row_h = 26.0;
+                                        let w = ui.available_width().max(175.0);
+                                        let (rect, resp) =
+                                            ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                                        if ui.is_rect_visible(rect) {
+                                            let p = ui.painter();
+                                            if resp.hovered() {
+                                                p.rect_filled(rect, 4.0, pal.pill_hover);
+                                            }
+                                            let icon_rect = Rect::from_center_size(
+                                                Pos2::new(rect.min.x + 14.0, rect.center().y),
+                                                Vec2::splat(14.0),
+                                            );
+                                            ti::paint(
+                                                p,
+                                                icon_rect,
+                                                icon,
+                                                if resp.hovered() { pal.text } else { pal.text_muted },
+                                            );
+                                            p.text(
+                                                Pos2::new(rect.min.x + 28.0, rect.center().y),
+                                                egui::Align2::LEFT_CENTER,
+                                                label,
+                                                FontId::proportional(12.0),
+                                                pal.text,
+                                            );
+                                        }
+                                        resp.clicked()
+                                    };
+                                    if menu_row(ui, "cloud-upload", "Save to Roblox...") {
+                                        do_publish_roblox = true;
+                                        ui.close();
+                                    }
+                                    if menu_row(ui, "device-floppy", "Save to File (.rbxm)...") {
+                                        do_export_file = true;
+                                        ui.close();
+                                    }
+                                    if rig_r.is_some() && !in_rig_anim_saves {
+                                        ui.separator();
+                                        if menu_row(ui, "folder", "Save to AnimSaves") {
+                                            do_save_anim_saves = true;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if do_publish_roblox {
                                     let cname = self
                                         .game
                                         .doc
@@ -4197,6 +4400,12 @@ impl Editor {
                                         .map(|i| i.name.clone())
                                         .unwrap_or_else(|| "Animation".into());
                                     self.open_publish_dialog("Animation", vec![cr], cname);
+                                } else if do_export_file {
+                                    self.export_active_clip(cr);
+                                } else if do_save_anim_saves {
+                                    if let Some(rr) = rig_r {
+                                        self.save_clip_to_anim_saves(rr, cr);
+                                    }
                                 }
                             }
 
@@ -7243,11 +7452,44 @@ impl Editor {
             }
 
                 let d = self.ui.anim.publish.as_mut().unwrap();
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut d.name);
-                ui.add_space(4.0);
-                ui.label("Description:");
-                ui.text_edit_multiline(&mut d.description);
+                let is_uploading = matches!(d.status, PublishStatus::Uploading);
+                ui.add_enabled_ui(!is_uploading, |ui| {
+                    ui.label("Name:");
+                    ui.text_edit_singleline(&mut d.name);
+                    ui.add_space(4.0);
+                    ui.label("Description:");
+                    ui.text_edit_multiline(&mut d.description);
+                    ui.add_space(4.0);
+                    ui.label("Creator:");
+                    let selected_creator = match d.creator_group_id {
+                        None => "Me (Personal)".to_string(),
+                        Some(gid) => d
+                            .groups
+                            .iter()
+                            .find(|g| g.id == gid)
+                            .map(|g| format!("{} (Group)", g.name))
+                            .unwrap_or_else(|| format!("Group {gid}")),
+                    };
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("publish_asset_creator_combo")
+                            .selected_text(selected_creator)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.creator_group_id, None, "Me (Personal)");
+                                for g in &d.groups {
+                                    let label = if g.role.is_empty() {
+                                        g.name.clone()
+                                    } else {
+                                        format!("{} ({})", g.name, g.role)
+                                    };
+                                    ui.selectable_value(&mut d.creator_group_id, Some(g.id), label);
+                                }
+                            });
+                        if d.groups_loading {
+                            ui.spinner();
+                        }
+                    });
+                });
                 ui.add_space(8.0);
 
                 match &d.status {
@@ -7265,12 +7507,22 @@ impl Editor {
                     PublishStatus::Success(id) => {
                         let id_val = *id;
                         ui.label(
-                            RichText::new(format!("Published! rbxassetid://{id_val}"))
+                            RichText::new("Published!")
                                 .color(anim_pal().success)
                                 .strong(),
                         );
+                        let mut asset_uri = format!("rbxassetid://{id_val}");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut asset_uri)
+                                .desired_width(f32::INFINITY),
+                        );
                         ui.horizontal(|ui| {
-                            if ui.button("Copy ID").clicked() {
+                            let pal = anim_pal();
+                            let copy_btn = egui::Button::new(
+                                RichText::new("Copy ID").strong().color(pal.text_on_accent),
+                            )
+                            .fill(pal.accent);
+                            if ui.add(copy_btn).clicked() {
                                 copy_id = Some(id_val);
                             }
                             if ui.button("Upload Again").clicked() {
@@ -7304,7 +7556,7 @@ impl Editor {
             self.game.account.browser_sign_in();
         }
         if do_upload {
-            self.start_publish_upload();
+            self.start_publish_upload(ctx);
         }
         if !open {
             self.ui.anim.publish = None;
@@ -7333,7 +7585,7 @@ impl Editor {
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(egui::RichText::new("Fetching official Roblox Studio plugins…").strong());
+                            ui.label(egui::RichText::new("Fetching official Roblox Studio plugins...").strong());
                         });
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(msg).small().color(anim_pal().text_dim));
@@ -8112,7 +8364,7 @@ mod tests {
         let source = include_str!("anim_editor.rs");
         // Only inspect production code before `#[cfg(test)]`
         let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
-        let forbidden = ['\u{25B6}', '\u{275A}', '\u{25A0}', '\u{25C6}', '\u{21C4}', '\u{25CF}', '\u{2691}', '\u{25B8}', '\u{25BE}'];
+        let forbidden = ['\u{25B6}', '\u{275A}', '\u{25A0}', '\u{25C6}', '\u{21C4}', '\u{25CF}', '\u{2691}', '\u{25B8}', '\u{25BE}', '\u{2026}'];
         for (idx, line) in prod.lines().enumerate() {
             let trimmed = line.trim_start();
             if trimmed.starts_with("//") {
@@ -8130,7 +8382,7 @@ mod tests {
         }
         // Verify all Tabler vector icons used in RuANIMATOR exist in the bundled font
         for icon in [
-            "plus", "copy", "download", "device-floppy", "cloud-upload",
+            "plus", "copy", "download", "device-floppy", "cloud-upload", "folder",
             "timeline", "chart-line", "adjustments",
             "rotate-360", "arrows-move", "axis-x", "world",
             "player-skip-back-filled", "player-track-prev-filled",
@@ -8239,5 +8491,118 @@ mod tests {
             prod.contains(".show_rows(ui, row_h, tree_rows.len()"),
             "eclipse_dope_sheet_ui must use show_rows vertical virtualization"
         );
+    }
+
+    #[test]
+    fn keyframe_sequence_rbxm_publish_round_trip() {
+        let (mut doc, ws) = test_doc();
+        let rig = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+        let anim_saves = doc.dom.insert(rig, InstanceBuilder::new("Folder").with_name("AnimSaves"));
+        let clip_r = doc.dom.insert(
+            anim_saves,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name("SlashCombo")
+                .with_property("Loop", Variant::Bool(true))
+                .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
+        );
+
+        let kf0 = doc.dom.insert(
+            clip_r,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        let root_pose0 = doc.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", Variant::CFrame(Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe())),
+        );
+        doc.dom.insert(
+            root_pose0,
+            InstanceBuilder::new("Pose")
+                .with_name("RightUpperArm")
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(
+                        Xform::from_orientation_deg(Vec3::new(0.0, 0.25, 0.0), Vec3::new(10.0, 0.0, 0.0))
+                            .to_cframe(),
+                    ),
+                )
+                .with_property("EasingStyle", PoseEasingStyle::Cubic.to_variant())
+                .with_property("EasingDirection", PoseEasingDirection::InOut.to_variant()),
+        );
+
+        let kf1 = doc.dom.insert(
+            clip_r,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.75)),
+        );
+        let root_pose1 = doc.dom.insert(
+            kf1,
+            InstanceBuilder::new("Pose")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", Variant::CFrame(Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe())),
+        );
+        doc.dom.insert(
+            root_pose1,
+            InstanceBuilder::new("Pose")
+                .with_name("RightUpperArm")
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(
+                        Xform::from_orientation_deg(Vec3::new(0.0, 1.25, 0.0), Vec3::new(90.0, 0.0, 0.0))
+                            .to_cframe(),
+                    ),
+                ),
+        );
+        doc.dom.insert(
+            kf1,
+            InstanceBuilder::new("KeyframeMarker")
+                .with_name("HitFrame")
+                .with_property("Value", Variant::String("Swing".into())),
+        );
+
+        // Empty selection must fail cleanly
+        assert!(serialize_publish_rbxm(&doc, &[]).is_err());
+
+        // Serialize via the exact production publish path
+        let bytes = serialize_publish_rbxm(&doc, &[clip_r]).expect("serialize KeyframeSequence to .rbxm");
+        assert!(bytes.starts_with(b"<roblox!"), "must produce valid binary .rbxm header");
+
+        // Deserialize and verify structure, properties, keyframes, poses, and markers
+        let round_dom = rbx_binary::from_reader(bytes.as_slice()).expect("deserialize .rbxm");
+        let root_children = round_dom.root().children();
+        assert_eq!(root_children.len(), 1);
+        let rt_clip_r = root_children[0];
+        let rt_clip = round_dom.get_by_ref(rt_clip_r).expect("round-tripped KeyframeSequence");
+        assert_eq!(rt_clip.class, "KeyframeSequence");
+        assert_eq!(rt_clip.name, "SlashCombo");
+        assert_eq!(rt_clip.properties.get(&ustr("Loop")), Some(&Variant::Bool(true)));
+        assert_eq!(
+            rt_clip.properties.get(&ustr("Priority")),
+            Some(&Variant::Enum(Enum::from_u32(2)))
+        );
+
+        let rt_doc = Document::from_play_dom(round_dom, String::new());
+        let rt_kfs = read_keyframes(&rt_doc, rt_clip_r);
+        assert_eq!(rt_kfs.len(), 2);
+        assert!((rt_kfs[0].time - 0.0).abs() < 1e-4);
+        assert!((rt_kfs[1].time - 0.75).abs() < 1e-4);
+        assert!(rt_kfs[0].poses.contains_key("RightUpperArm"));
+        assert!(rt_kfs[1].poses.contains_key("RightUpperArm"));
+        assert!(
+            rt_kfs[1]
+                .markers
+                .iter()
+                .any(|m| m.name == "HitFrame" && m.value == "Swing"),
+            "KeyframeMarker must survive .rbxm publish round-trip"
+        );
+
+        let eval = evaluate_clip(&rt_kfs, 0.75);
+        let arm = eval.get("RightUpperArm").expect("evaluated RightUpperArm pose");
+        assert!((arm.pos.y - 1.25).abs() < 1e-3);
+        assert!((arm.orientation_deg().x - 90.0).abs() < 0.5);
     }
 }

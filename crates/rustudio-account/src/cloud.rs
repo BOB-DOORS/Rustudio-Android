@@ -29,6 +29,7 @@ pub struct Endpoints {
     pub groups: String,
     pub thumbnails: String,
     pub assetdelivery: String,
+    pub data: String,
 }
 
 impl Default for Endpoints {
@@ -40,6 +41,7 @@ impl Default for Endpoints {
             groups: "https://groups.roblox.com".into(),
             thumbnails: "https://thumbnails.roblox.com".into(),
             assetdelivery: "https://assetdelivery.roblox.com".into(),
+            data: "https://data.roblox.com".into(),
         }
     }
 }
@@ -55,6 +57,7 @@ impl Endpoints {
             groups: h("groups"),
             thumbnails: h("thumbnails"),
             assetdelivery: h("assetdelivery"),
+            data: h("data"),
         }
     }
 }
@@ -1739,9 +1742,10 @@ impl CloudApi {
         mime: &str,
         bytes: &[u8],
     ) -> Result<u64> {
-        upload_asset(
+        upload_asset_with_data(
             &self.session,
             &self.ep.apis,
+            &self.ep.data,
             asset_type,
             display_name,
             description,
@@ -1765,6 +1769,33 @@ pub fn upload_asset(
     mime: &str,
     bytes: &[u8],
 ) -> Result<u64> {
+    upload_asset_with_data(
+        session,
+        apis,
+        "https://data.roblox.com",
+        asset_type,
+        display_name,
+        description,
+        group_id,
+        filename,
+        mime,
+        bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_asset_with_data(
+    session: &Session,
+    apis: &str,
+    data_base: &str,
+    asset_type: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<u64> {
     let creator = match group_id {
         Some(gid) => serde_json::json!({ "groupId": gid.to_string() }),
         None => serde_json::json!({ "userId": session.profile.id.to_string() }),
@@ -1773,7 +1804,10 @@ pub fn upload_asset(
         "assetType": asset_type,
         "displayName": display_name,
         "description": description,
-        "creationContext": { "creator": creator },
+        "creationContext": {
+            "creator": creator,
+            "expectedPrice": 0,
+        },
     });
     let (content_type, body) = asset_upload::multipart(&request, filename, mime, bytes);
     let cookie = session.cookie();
@@ -1796,6 +1830,17 @@ pub fn upload_asset(
     let (status, text) = session
         .send_csrf_with_timeout("POST", &url, &content_type, &body, Some(Duration::from_secs(120)))
         .map_err(|e| error(e.0))?;
+    if asset_type == "Animation" && (400..500).contains(&status) && status != 401 {
+        return upload_animation_legacy_at(session, data_base, display_name, description, group_id, bytes)
+            .or_else(|legacy_err| {
+                let detail = error_message(&text).unwrap_or(text);
+                Err(error(format!(
+                    "HTTP {status}: {} (legacy fallback failed: {})",
+                    detail.trim(),
+                    legacy_err.0
+                )))
+            });
+    }
     let initial = check_reply(status, text)?;
     let operation = asset_upload::wait_for_operation(
         &initial,
@@ -1814,6 +1859,101 @@ pub fn upload_asset(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Asset upload: completed operation has no valid assetId"))?;
+    Ok(asset_id)
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut encoded = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Legacy fallback for uploading Animation assets via `data.roblox.com/Data/Upload.ashx`.
+pub fn upload_animation_legacy(
+    session: &Session,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_animation_legacy_at(
+        session,
+        "https://data.roblox.com",
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_animation_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    let cookie = session.cookie();
+    let error = |detail: String| {
+        if cookie.appears_in(&detail) || session.cookie().appears_in(&detail) {
+            Error::new("Legacy animation upload failed")
+        } else {
+            let detail: String = detail.chars().take(300).collect();
+            Error::new(format!("Legacy animation upload: {detail}"))
+        }
+    };
+    let mut url = format!(
+        "{data_base}/Data/Upload.ashx?assetid=0&type=Animation&name={}&description={}&ispublic=False&allowComments=False",
+        url_encode_query(display_name),
+        url_encode_query(description),
+    );
+    if let Some(gid) = group_id {
+        url.push_str(&format!("&groupId={gid}"));
+    }
+    let (status, body) = session
+        .send_csrf_with_timeout(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+        )
+        .map_err(|e| error(e.0))?;
+    if !(200..300).contains(&status) {
+        let detail = error_message(&body).unwrap_or(body);
+        return Err(error(format!("HTTP {status}: {}", detail.trim())));
+    }
+    let trimmed = body.trim();
+    let asset_id = trimmed
+        .parse::<u64>()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<Value>(trimmed).ok().and_then(|v| {
+                v.as_u64()
+                    .or_else(|| {
+                        v.get("assetId")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+                    .or_else(|| {
+                        v.get("id")
+                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
+                    })
+            })
+        })
+        .filter(|&id| id > 0)
+        .ok_or_else(|| {
+            error(format!(
+                "unexpected response: {}",
+                trimmed.chars().take(120).collect::<String>()
+            ))
+        })?;
     Ok(asset_id)
 }
 
@@ -3433,6 +3573,148 @@ mod tests {
         assert!(!changed_again);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_asset_sends_expected_price_zero_and_group_id_creator() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            let body_str = String::from_utf8_lossy(&req.body);
+            let json_start = body_str
+                .find("Content-Type: application/json\r\n\r\n")
+                .expect("multipart request part")
+                + "Content-Type: application/json\r\n\r\n".len();
+            let json_end = body_str[json_start..]
+                .find("\r\n--")
+                .map(|i| json_start + i)
+                .expect("multipart boundary");
+            let payload: Value = serde_json::from_str(&body_str[json_start..json_end]).expect("request json");
+            assert_eq!(payload["assetType"], "Animation");
+            assert_eq!(payload["displayName"], "Walk Cycle");
+            assert_eq!(payload["description"], "Published from Rustudio");
+            assert_eq!(payload["creationContext"]["expectedPrice"], 0);
+            if body_str.contains("group_clip.rbxm") {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "groupId": "98765" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777001"}}"#)
+            } else {
+                assert_eq!(payload["creationContext"]["creator"], json!({ "userId": "1" }));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"777002"}}"#)
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let group_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                Some(98765),
+                "group_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("group animation upload");
+        assert_eq!(group_asset_id, 777001);
+
+        let user_asset_id = a
+            .upload_asset(
+                "Animation",
+                "Walk Cycle",
+                "Published from Rustudio",
+                None,
+                "user_clip.rbxm",
+                "model/x-rbxm",
+                b"<roblox!anim>",
+            )
+            .expect("personal animation upload");
+        assert_eq!(user_asset_id, 777002);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn upload_animation_falls_back_to_legacy_upload_ashx_with_group_id() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/apis/assets/user-auth/v1/assets") => {
+                    MockReply::json(400, r#"{"message":"InvalidRequest"}"#)
+                }
+                ("POST", p) if p.starts_with("/data/Data/Upload.ashx?") => {
+                    assert!(p.contains("assetid=0"));
+                    assert!(p.contains("type=Animation"));
+                    assert!(p.contains("name=Run%20Fast"));
+                    assert!(p.contains("description=From%20RuANIMATOR"));
+                    assert!(p.contains("ispublic=False"));
+                    assert!(p.contains("allowComments=False"));
+                    assert!(p.contains("groupId=4242"));
+                    assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+                    assert_eq!(req.body.as_slice(), b"<roblox!legacy>");
+                    MockReply {
+                        status: 200,
+                        headers: vec![("Content-Type".into(), "text/plain".into())],
+                        body: b"99887766".to_vec(),
+                    }
+                }
+                _ => MockReply::json(404, "{}"),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset(
+                "Animation",
+                "Run Fast",
+                "From RuANIMATOR",
+                Some(4242),
+                "Run_Fast.rbxm",
+                "model/x-rbxm",
+                b"<roblox!legacy>",
+            )
+            .expect("legacy Upload.ashx fallback");
+        assert_eq!(id, 99887766);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn upload_animation_401_does_not_trigger_legacy_fallback() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.path, "/apis/assets/user-auth/v1/assets");
+            MockReply::json(401, r#"{"message":"Unauthorized"}"#)
+        }))
+        .unwrap();
+
+        let err = api(&server, None)
+            .upload_asset(
+                "Animation",
+                "Idle",
+                "Desc",
+                None,
+                "Idle.rbxm",
+                "model/x-rbxm",
+                b"<roblox!>",
+            )
+            .expect_err("401 must fail without legacy fallback");
+        assert!(err.0.contains("401"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn patch_universe_config_studio_access_to_apis_only() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "PATCH");
+            assert_eq!(req.path, "/develop/v2/universes/555123/configuration");
+            let body: Value = serde_json::from_slice(&req.body).expect("json body");
+            assert_eq!(body, json!({ "studioAccessToApisAllowed": true }));
+            MockReply::json(200, "{}")
+        }))
+        .unwrap();
+
+        api(&server, None)
+            .patch_universe_config(555123, json!({ "studioAccessToApisAllowed": true }))
+            .expect("studioAccessToApisAllowed patch");
+        assert_eq!(server.requests().len(), 1);
     }
 }
 

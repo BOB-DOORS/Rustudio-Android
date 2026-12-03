@@ -1415,7 +1415,12 @@ end
 local HANDLE_R = 0.55
 local function adornee_cf(a)
     local ad = a.Adornee
+    if ad == nil then ad = a.Parent end
+    if not ad then return nil end
+    if isa(ad, "Terrain") then return CFrame.new(), Vector3.zero end
     if isa(ad, "BasePart") then return ad.CFrame, ad.Size end
+    if isa(ad, "Bone") then return ad.TransformedWorldCFrame, Vector3.zero end
+    if isa(ad, "Attachment") then return ad.WorldCFrame, Vector3.zero end
     if isa(ad, "Model") then
         local ok, cf, size = pcall(function() return ad:GetBoundingBox() end)
         if ok then return cf, size end
@@ -1501,6 +1506,65 @@ function ADORN_H.better_hit(t, err, best_t, best_err)
     if best_err < err - 1e-4 then return false end
     return t < best_t
 end
+function ADORN_H.is_always_on_top(a)
+    if a:IsA("HandlesBase") or a.AlwaysOnTop then return true end
+    local ok, sh = pcall(function() return a.Shading end)
+    return ok and sh == Enum.AdornShading.AlwaysOnTop
+end
+function ADORN_H.ray_cylinder(o, d, cf, outer_r, inner_r, height, angle_deg)
+    if outer_r <= 1e-5 or angle_deg <= 1e-4 then return nil end
+    local lo = cf:PointToObjectSpace(o)
+    local ld = cf:VectorToObjectSpace(d)
+    local hz = math.max(0, height) * 0.5
+    local ir = math.clamp(inner_r, 0, outer_r)
+    local ir2, or2 = ir * ir, outer_r * outer_r
+    local full = angle_deg >= 359.9
+    local max_ang = math.rad(angle_deg)
+    local best = nil
+    local function ang_ok(x, y)
+        if full then return true end
+        local a = math.atan2(y, x)
+        if a < 0 then a = a + math.pi * 2 end
+        return a <= max_ang + 1e-4
+    end
+    local function accept(t)
+        if t >= 0 and (not best or t < best) then best = t end
+    end
+    if math.abs(ld.Z) > 1e-8 then
+        for _, zc in { -hz, hz } do
+            local t = (zc - lo.Z) / ld.Z
+            if t >= 0 then
+                local x, y = lo.X + ld.X * t, lo.Y + ld.Y * t
+                local r2 = x * x + y * y
+                if r2 >= ir2 - 1e-5 and r2 <= or2 + 1e-5 and ang_ok(x, y) then
+                    accept(t)
+                end
+            end
+        end
+    end
+    local qa = ld.X * ld.X + ld.Y * ld.Y
+    if qa > 1e-10 then
+        local qb = lo.X * ld.X + lo.Y * ld.Y
+        local oc2 = lo.X * lo.X + lo.Y * lo.Y
+        local function test_wall(rad2)
+            local disc = qb * qb - qa * (oc2 - rad2)
+            if disc < 0 then return end
+            local sd = math.sqrt(disc)
+            for _, t in { (-qb - sd) / qa, (-qb + sd) / qa } do
+                if t >= 0 then
+                    local z = lo.Z + ld.Z * t
+                    if math.abs(z) <= hz + 1e-5 then
+                        local x, y = lo.X + ld.X * t, lo.Y + ld.Y * t
+                        if ang_ok(x, y) then accept(t) end
+                    end
+                end
+            end
+        end
+        test_wall(or2)
+        if ir > 1e-5 then test_wall(ir2) end
+    end
+    return best
+end
 -- Distance along the ray to `a`, which part of it (face / axis name), and
 -- perpendicular ray error (0 for exact hit, >0 for touch-padded hit so overlapping
 -- gizmo axes pick the one nearest the ray).
@@ -1575,13 +1639,28 @@ local function adorn_hit(a, o, d)
         return nil
     end
     if a:IsA("CylinderHandleAdornment") then
-        local t = ray_box(o, d, base, Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+        local r = math.max(0, a.Radius or 0)
+        local ir = math.clamp(a.InnerRadius or 0, 0, r)
+        local h = math.max(0, a.Height or 0)
+        local ang = a.Angle
+        if ang == nil then ang = 360 end
+        local t = ADORN_H.ray_cylinder(o, d, base, r, ir, h, ang)
         if t then return t, nil, 0 end
         local slop = ADORN_H.world_slop(o, base.Position)
-        t = ray_box(o, d, base, Vector3.new((a.Radius + slop) * 2, (a.Radius + slop) * 2, a.Height + slop))
+        if ir > 1e-4 then
+            local pad_ir = math.max(0, ir - slop * 0.5)
+            t = ADORN_H.ray_cylinder(o, d, base, r + slop * 0.5, pad_ir, h + slop, ang)
+            if t then
+                local lp = base:PointToObjectSpace(o + d * t)
+                local pr = math.sqrt(lp.X * lp.X + lp.Y * lp.Y)
+                return t, nil, math.abs(pr - (r + ir) * 0.5)
+            end
+            return nil
+        end
+        t = ADORN_H.ray_cylinder(o, d, base, r + slop, 0, h + slop, ang)
         if t then
-            local p0 = base:PointToWorldSpace(Vector3.new(0, 0, -a.Height / 2))
-            local p1 = base:PointToWorldSpace(Vector3.new(0, 0, a.Height / 2))
+            local p0 = base:PointToWorldSpace(Vector3.new(0, 0, -h / 2))
+            local p1 = base:PointToWorldSpace(Vector3.new(0, 0, h / 2))
             return t, nil, ADORN_H.ray_seg_dist(o, d, p0, p1)
         end
         return nil
@@ -1651,13 +1730,14 @@ local function step_adorns()
             err = err or 0
             if ok and t and ADORN_H.better_hit(t, err, best, best_err) then
                 local hidden = false
-                if not (a:IsA("HandlesBase") or a.AlwaysOnTop) then
+                if not ADORN_H.is_always_on_top(a) then
                     local params = RaycastParams.new()
                     params.FilterType = Enum.RaycastFilterType.Exclude
                     local ex = {}
                     local p = local_player()
                     if p and p.Character then table.insert(ex, p.Character) end
-                    if a.Adornee then table.insert(ex, a.Adornee) end
+                    local ad = a.Adornee or a.Parent
+                    if ad and ad ~= workspace then table.insert(ex, ad) end
                     params.FilterDescendantsInstances = ex
                     local r = workspace:Raycast(o, d * t, params)
                     hidden = r ~= nil and r.Distance < t - 0.01

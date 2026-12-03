@@ -133,6 +133,7 @@ struct RegSlot {
     state: String,
     title: String,
     float: [f32; 2],
+    min_size: [f32; 2],
 }
 
 #[derive(Default)]
@@ -228,7 +229,9 @@ pub fn float_size(tab: &Tab) -> Option<[f32; 2]> {
         .filter(|s| s.state == "Float")
         .map(|s| {
             let c = float_client(s.float[0], s.float[1]);
-            [c[0] + WINDOW_FRAME[0], c[1] + WINDOW_FRAME[1]]
+            let w = c[0].max(s.min_size[0]);
+            let h = c[1].max(s.min_size[1]);
+            [w + WINDOW_FRAME[0], h + WINDOW_FRAME[1]]
         })
 }
 
@@ -467,6 +470,10 @@ pub struct PluginUi {
     /// Events deferred by 1 frame so quick taps don't collapse `Button1Down` +
     /// `Button1Up` (and paired `Uis(End, MouseButton1)`) into the same tick.
     next_frame_queue: Vec<In>,
+    /// True while a quick-tap `Button1Up` / `Uis(End, MouseButton1)` is queued
+    /// in `next_frame_queue`, preventing the out-of-viewport release fallback
+    /// from emitting a duplicate release on the next frame.
+    deferred_b1_up_pending: bool,
     /// Last non-`None` pointer position (used right after touch `PointerGone`
     /// so `GetRelativeMousePosition()` still resolves the tap location).
     last_pointer_pos: Option<Pos2>,
@@ -498,6 +505,11 @@ impl PluginUi {
     /// True when a scroll wheel at `p` lands on a CoreGui object that consumes scroll/pointer input.
     pub(crate) fn core_sinks_wheel_at(&self, p: Pos2) -> bool {
         self.core.sinks_wheel_at(p)
+    }
+
+    /// True when `pos` lands on an interactive or opaque CoreGui plugin UI element.
+    pub(crate) fn core_pointer_over_interactive_or_opaque(&self, pos: egui::Pos2) -> bool {
+        self.core.has_interactive_or_opaque_core_at(pos)
     }
 
     /// Clears local TextBox focus across CoreGui and all plugin widget slots
@@ -558,6 +570,62 @@ impl PluginUi {
                 s.gui.set_vf_textures(&tex);
             }
         }
+    }
+
+    /// Resets transient viewport pointer/button state when plugins are idle or Play starts.
+    fn reset_viewport_pointer_state(&mut self) {
+        self.view = ViewIn::default();
+        self.view_buttons = [false; 2];
+        self.deferred_b1_up_pending = false;
+        self.next_frame_queue.clear();
+        self.handle_press = false;
+    }
+
+    /// Reconciles `deferred_b1_up_pending` after processing active-viewport pointer events.
+    /// Any deferred `Button1Up` from the previous frame has already been moved into `queue`
+    /// by `prepare_plugin_ui_flush`, so unless a new tap deferred a release *this* frame,
+    /// the pending flag must clear regardless of whether `primary_down` is currently held.
+    fn reconcile_deferred_b1_up_active(&mut self, defer_b1_up: bool, primary_down: bool) {
+        if self.deferred_b1_up_pending && !defer_b1_up {
+            self.deferred_b1_up_pending = false;
+            if !primary_down {
+                self.view_buttons[0] = false;
+            }
+        }
+    }
+
+    /// Reconciles held viewport buttons when the pointer leaves the viewport, enters
+    /// interactive CoreGui, or the active plugin deactivates. Suppresses a duplicate
+    /// `Button1Up` if one was already deferred from a quick tap, and unconditionally
+    /// clears `deferred_b1_up_pending` so it can never linger into a future press.
+    fn reconcile_viewport_release_outside(
+        &mut self,
+        buttons_down: [bool; 2],
+        pointer_present: bool,
+        prev_xy: Option<[f32; 2]>,
+    ) {
+        for i in 0..2 {
+            if self.view_buttons[i] && !buttons_down[i] {
+                self.view_buttons[i] = false;
+                if i == 0 && std::mem::take(&mut self.deferred_b1_up_pending) {
+                    continue;
+                }
+                self.queue
+                    .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                if !pointer_present {
+                    let last_xy = prev_xy.unwrap_or([0.0, 0.0]);
+                    self.queue.push(In::Uis {
+                        state: "End",
+                        uit: if i == 0 { "MouseButton1" } else { "MouseButton2" },
+                        key: "Unknown".into(),
+                        pos: [last_xy[0], last_xy[1], 0.0],
+                        delta: [0.0; 2],
+                        gp: false,
+                    });
+                }
+            }
+        }
+        self.deferred_b1_up_pending = false;
     }
 
     /// The input queue of the VM a widget of `at` lives in.
@@ -678,6 +746,46 @@ fn key_name(k: egui::Key) -> Option<&'static str> {
         Backtick => "Backquote",
         _ => return None,
     })
+}
+
+fn mouse_key_char(name: &str) -> Option<String> {
+    if name.len() == 1 {
+        return Some(name.to_lowercase());
+    }
+    Some(
+        match name {
+            "Zero" => "0",
+            "One" => "1",
+            "Two" => "2",
+            "Three" => "3",
+            "Four" => "4",
+            "Five" => "5",
+            "Six" => "6",
+            "Seven" => "7",
+            "Eight" => "8",
+            "Nine" => "9",
+            "Space" => " ",
+            "Return" => "\r",
+            "Tab" => "\t",
+            "Backspace" => "\x08",
+            "Escape" => "\x1b",
+            "Delete" => "\x7f",
+            "Minus" => "-",
+            "Plus" => "+",
+            "Equals" => "=",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "BackSlash" => "\\",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "LeftBracket" => "[",
+            "RightBracket" => "]",
+            "Backquote" => "`",
+            _ => return None,
+        }
+        .to_string(),
+    )
 }
 
 impl Editor {
@@ -820,6 +928,13 @@ impl Editor {
                             UiKind::QWidget { float_x, float_y, .. } => [*float_x as f32, *float_y as f32],
                             _ => [0.0, 0.0],
                         };
+                        let min_size = match &it.kind {
+                            UiKind::DockWidget { info, .. } => [
+                                (info.min_width as f32).max(0.0),
+                                (info.min_height as f32).max(0.0),
+                            ],
+                            _ => [0.0, 0.0],
+                        };
                         let idx = match self.plugin_ui.slots.iter().position(|s| s.key == key) {
                             Some(i) => i,
                             None => {
@@ -829,6 +944,7 @@ impl Editor {
                                     state: state.clone(),
                                     title: String::new(),
                                     float,
+                                    min_size,
                                 });
                                 self.plugin_ui.slots.push(Slot {
                                     key: key.clone(),
@@ -869,6 +985,7 @@ impl Editor {
                         if let Some(rs) = reg().slots.get_mut(idx) {
                             rs.state = state;
                             rs.float = float;
+                            rs.min_size = min_size;
                         }
                     }
                 }
@@ -1003,7 +1120,7 @@ impl Editor {
             }
             s.fix_left -= 1;
             let c = float_client(rs.float[0], rs.float[1]);
-            let want = egui::vec2(c[0], c[1]);
+            let want = egui::vec2(c[0].max(rs.min_size[0]), c[1].max(rs.min_size[1]));
             let d = want - rect.size();
             if std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some() {
                 eprintln!("[plugin-float] {} content {:?} want {want:?} win {:?} area {:?}", s.key, rect.size(), s.win, r.dock_area);
@@ -1018,7 +1135,11 @@ impl Editor {
             if d.length() > 0.5 && want.x > 0.0 && want.y > 0.0 {
                 // (the window's content size as last set: float_size at first)
                 let base = s.win.or(sizes[i].map(|v| egui::vec2(v[0], v[1]))).unwrap_or(rect.size());
-                let size = (base + d).min(r.dock_area - egui::vec2(8.0, 8.0)).max(egui::vec2(60.0, 40.0));
+                let min_win = egui::vec2(
+                    if rs.min_size[0] > 0.0 { (rs.min_size[0] + WINDOW_FRAME[0]).max(60.0) } else { 60.0 },
+                    if rs.min_size[1] > 0.0 { (rs.min_size[1] + WINDOW_FRAME[1]).max(40.0) } else { 40.0 },
+                );
+                let size = (base + d).min(r.dock_area - egui::vec2(8.0, 8.0)).max(min_win);
                 s.win = Some(size);
                 out.push((Tab::Plugin(i as u32), size));
             }
@@ -1042,6 +1163,13 @@ impl Editor {
                 s.asked = None;
             }
             s.open = open;
+        }
+        if self
+            .plugin_ui
+            .text_focus
+            .is_some_and(|n| self.plugin_ui.slots.get(n as usize).is_none_or(|s| !s.open))
+        {
+            self.plugin_ui.text_focus = None;
         }
     }
 
@@ -1160,8 +1288,11 @@ impl Editor {
         let typing = slot.gui.keyboard(&ctx, doc);
         let events = std::mem::take(&mut slot.gui.events);
         // Window focus: a press in the panel focuses it; elsewhere releases.
-        let pressed_in = resp.hovered() && ctx.input(|i| i.pointer.any_pressed());
-        let pressed_out = ctx.input(|i| i.pointer.any_pressed()) && !resp.hovered();
+        let in_rect = resp.hovered()
+            || ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+        let any_pressed = ctx.input(|i| i.pointer.any_pressed());
+        let pressed_in = in_rect && any_pressed;
+        let pressed_out = any_pressed && !in_rect;
         if pressed_in && !slot.focused {
             slot.focused = true;
             q.push(In::Focus(r, true));
@@ -1195,7 +1326,7 @@ impl Editor {
     /// handle, or an active plugin with the exclusive mouse took it).
     pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool) -> bool {
         if !self.plugins_on() || self.game.play.is_some() {
-            self.plugin_ui.view = ViewIn::default();
+            self.plugin_ui.reset_viewport_pointer_state();
             return false;
         }
         reg().view = [rect.width(), rect.height()];
@@ -1253,7 +1384,9 @@ impl Editor {
                 ray: (ray.origin, ray.dir),
                 hit,
             };
-        } else if !self.plugin_ui.next_frame_queue.is_empty() && self.plugin_ui.view.xy.is_some() {
+        } else if (!self.plugin_ui.next_frame_queue.is_empty() || self.plugin_ui.deferred_b1_up_pending)
+            && self.plugin_ui.view.xy.is_some()
+        {
             // Preserve tap coordinates/ray for the 1-frame deferred Button1Up
             // after a quick touchscreen tap so PluginMouse/UIS still see the hit.
             let prev = self.plugin_ui.view;
@@ -1344,6 +1477,8 @@ impl Editor {
             let handle = adorn_handles;
             if moved || pos_changed {
                 q.push(In::Mouse("Move", None));
+            } else {
+                q.push(In::Mouse("Idle", None));
             }
             let mut saw_b1_down = false;
             for (b, down) in presses {
@@ -1355,6 +1490,9 @@ impl Editor {
                     _ => continue,
                 };
                 self.plugin_ui.view_buttons[i] = down;
+                if down && i == 0 {
+                    self.plugin_ui.deferred_b1_up_pending = false;
+                }
                 if handle && down && i == 0 {
                     self.plugin_ui.handle_press = true;
                 } else if !down && i == 0 && std::mem::take(&mut self.plugin_ui.handle_press) {
@@ -1365,6 +1503,7 @@ impl Editor {
                     // frame: defer Button1Up by 1 frame so stateful RenderStepped/
                     // Heartbeat brush/stamp plugins observe Button1Down active.
                     self.plugin_ui.view_buttons[0] = true;
+                    self.plugin_ui.deferred_b1_up_pending = true;
                     self.plugin_ui.next_frame_queue.push(In::Mouse(ev, None));
                     defer_b1_up = true;
                     ctx.request_repaint();
@@ -1378,6 +1517,9 @@ impl Editor {
                 // exclusive mouse: the editor's selection tool leaves it
                 took = true;
             }
+            let primary_down = ctx.input(|i| i.pointer.primary_down());
+            self.plugin_ui
+                .reconcile_deferred_b1_up_active(defer_b1_up, primary_down);
             let wheel: f32 = ctx.input(|i| {
                 i.raw
                     .events
@@ -1469,32 +1611,9 @@ impl Editor {
         }
         if !(active && pointer.is_some() && !over_gui) {
             // (a release outside still ends a press the mouse had)
-            for i in 0..2 {
-                let down = ctx.input(|inp| {
-                    if i == 0 {
-                        inp.pointer.primary_down()
-                    } else {
-                        inp.pointer.secondary_down()
-                    }
-                });
-                if self.plugin_ui.view_buttons[i] && !down {
-                    self.plugin_ui.view_buttons[i] = false;
-                    self.plugin_ui
-                        .queue
-                        .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
-                    if pointer.is_none() {
-                        let last_xy = prev_xy.unwrap_or([0.0, 0.0]);
-                        self.plugin_ui.queue.push(In::Uis {
-                            state: "End",
-                            uit: if i == 0 { "MouseButton1" } else { "MouseButton2" },
-                            key: "Unknown".into(),
-                            pos: [last_xy[0], last_xy[1], 0.0],
-                            delta: [0.0; 2],
-                            gp: false,
-                        });
-                    }
-                }
-            }
+            let buttons_down = ctx.input(|inp| [inp.pointer.primary_down(), inp.pointer.secondary_down()]);
+            self.plugin_ui
+                .reconcile_viewport_release_outside(buttons_down, pointer.is_some(), prev_xy);
         }
         took
     }
@@ -1525,8 +1644,6 @@ impl Editor {
                 .collect()
         });
         let active = self.plugins.active_plugin().is_some();
-        // (keys typed into a widget aren't UserInputService's either)
-        let in_widget = self.plugin_ui.slots.iter().any(|s| s.focused);
         for (k, down) in keys {
             let Some(name) = key_name(k) else { continue };
             if down {
@@ -1534,17 +1651,16 @@ impl Editor {
             } else {
                 self.plugin_ui.keys_down.remove(name);
             }
+            if text_box {
+                continue;
+            }
             // The PluginMouse's KeyDown before UserInputService's InputBegan.
-            if active && !text_box && !in_widget {
-                let ch = name.to_lowercase();
-                if ch.len() == 1 {
+            if active {
+                if let Some(ch) = mouse_key_char(name) {
                     self.plugin_ui
                         .queue
                         .push(In::Mouse(if down { "KeyDown" } else { "KeyUp" }, Some(ch)));
                 }
-            }
-            if in_widget {
-                continue;
             }
             self.plugin_ui.queue.push(In::Uis {
                 state: if down { "Begin" } else { "End" },
@@ -2496,7 +2612,10 @@ impl Editor {
     /// like Baseplate return false so 1-finger drags smoothly orbit/look the
     /// camera even while an exclusive-mouse plugin is active.
     pub(crate) fn plugin_touch_hits_3d_target(&self, rect: Rect, pos: Pos2) -> bool {
-        if self.ui.show_gui && self.plugin_ui.core.pointer_over_sink() {
+        if self.ui.show_gui
+            && (self.plugin_ui.core.pointer_over_sink()
+                || self.plugin_ui.core_pointer_over_interactive_or_opaque(pos))
+        {
             return true;
         }
         if rustudio_engine::gui::share().adorn_hot {
@@ -3032,6 +3151,71 @@ mod tests {
         );
         let out = run(&mut h, &mut doc, 4);
         assert!(out.iter().any(|l| l == "[T] after true DockWidgetPluginGui"), "{out:#?}");
+    }
+
+    #[test]
+    fn deferred_b1_up_pending_clears_without_duplication_or_loss() {
+        // 1. Active viewport next frame with primary button released: clears flag and button state
+        // without emitting a duplicate Button1Up.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_deferred_b1_up_active(false, false);
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(!ui.view_buttons[0]);
+        assert!(ui.queue.is_empty());
+
+        // 2. Active viewport next frame when primary button is held again without a new tap:
+        // flag still clears so a subsequent release outside viewport is never lost.
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_deferred_b1_up_active(false, true);
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(ui.view_buttons[0]);
+        ui.reconcile_viewport_release_outside([false, false], false, Some([12.0, 24.0]));
+        assert!(!ui.view_buttons[0]);
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Mouse("Button1Up", None))),
+            "subsequent real Button1Up must not be swallowed"
+        );
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Uis { state: "End", uit: "MouseButton1", .. })),
+            "paired Uis End(MouseButton1) must fire on outside release"
+        );
+
+        // 3. Pointer leaves viewport (or plugin deactivates) right after a quick tap:
+        // suppresses duplicate Button1Up because it is already queued, and clears both flags.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_viewport_release_outside([false, false], false, Some([5.0, 6.0]));
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(!ui.view_buttons[0]);
+        assert!(ui.queue.is_empty(), "deferred Button1Up must not be doubled on pointer leave");
+
+        // 4. Plugin deactivation / pointer leave while primary_down is still true:
+        // deferred_b1_up_pending clears unconditionally so a later release is never swallowed.
+        let mut ui = PluginUi::default();
+        ui.view_buttons[0] = true;
+        ui.deferred_b1_up_pending = true;
+        ui.reconcile_viewport_release_outside([true, false], false, Some([5.0, 6.0]));
+        assert!(!ui.deferred_b1_up_pending);
+        assert!(ui.view_buttons[0]);
+        ui.reconcile_viewport_release_outside([false, false], false, Some([5.0, 6.0]));
+        assert!(
+            ui.queue.iter().any(|e| matches!(e, In::Mouse("Button1Up", None))),
+            "release after deactivation/leave must not be lost"
+        );
+
+        // 5. Full reset (Play start / plugin idle) clears deferred state and queued events.
+        let mut ui = PluginUi::default();
+        ui.view_buttons = [true, true];
+        ui.deferred_b1_up_pending = true;
+        ui.next_frame_queue.push(In::Mouse("Button1Up", None));
+        ui.reset_viewport_pointer_state();
+        assert!(!ui.deferred_b1_up_pending);
+        assert_eq!(ui.view_buttons, [false, false]);
+        assert!(ui.next_frame_queue.is_empty());
     }
 }
 

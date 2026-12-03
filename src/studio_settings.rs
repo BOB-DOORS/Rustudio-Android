@@ -473,7 +473,7 @@ fn apply(i: usize, user_edit: bool) {
         ("Studio", "Main Volume") => {
             rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
         }
-        ("RenderSettings", "EditQualityLevel") => {
+        ("RenderSettings", "EditQualityLevel") if user_edit => {
             if let Some(Val::Enum(v)) = get("RenderSettings", "EditQualityLevel") {
                 rustudio_core::rustudio_settings::set_edit_quality_level(Some((v.min(21)) as u8));
             }
@@ -762,6 +762,8 @@ pub struct Dialog {
     pub reveal: Option<usize>,
     /// Show Roblox-only Luau `settings()` rows that don't affect rustudio directly.
     pub show_inactive: bool,
+    /// Tracks whether the dialog was already open on the previous frame.
+    was_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -837,8 +839,11 @@ impl Dialog {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         if !self.open {
+            self.was_open = false;
             return;
         }
+        let just_opened = !self.was_open;
+        self.was_open = true;
         let t = crate::studio_ui::theme::current();
         let screen = ctx.content_rect();
         let mut open = true;
@@ -866,13 +871,21 @@ impl Dialog {
         let resp = win.show(ctx, |ui| close = self.body(ui));
         if let Some(r) = &resp {
             let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
-            if !egui::Popup::is_any_open(ctx) && !modal_open {
+            let clicked_dialog = ctx.input(|inp| {
+                inp.pointer.any_pressed()
+                    && inp
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|p| r.response.rect.contains(p))
+            });
+            if !egui::Popup::is_any_open(ctx) && !modal_open && (just_opened || clicked_dialog) {
                 ctx.move_to_top(r.response.layer_id);
             }
         }
         self.rect = resp.map(|r| r.response.rect);
         if !open || close {
             self.open = false;
+            self.was_open = false;
             self.editing = None;
             flush();
             rustudio_core::rustudio_settings::flush();
@@ -1008,7 +1021,8 @@ impl Dialog {
                         );
                         ui.add_space(2.0);
                     }
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, LIST_ROW_H), Sense::click());
+                    let (_, r) = ui.allocate_space(Vec2::new(row_w, LIST_ROW_H));
+                    let resp = ui.interact(r, egui::Id::new(("studio_settings_page", i)), Sense::click());
                     self.hits.push((Hit::Page(i), r));
                     let selected = i == self.page;
                     if selected {
@@ -1043,7 +1057,15 @@ impl Dialog {
         child.set_clip_rect(grid);
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("studio_settings_grid", self.page, self.search.clone()))
-            .auto_shrink([false, false]);
+            .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: if cfg!(target_os = "android") {
+                    egui::scroll_area::DragScroll::Never
+                } else {
+                    egui::scroll_area::DragScroll::OnTouch
+                },
+                ..Default::default()
+            });
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);
         }
@@ -1159,53 +1181,67 @@ impl Dialog {
             .fold(0.0f32, f32::max);
         let col = (22.0 + label_w + 18.0).min((w * 0.54).max(160.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let mut cat = "";
-        for &i in &rows {
-            let d = &DEFS[i];
-            if d.cat != cat {
-                if !cat.is_empty() {
-                    ui.add_space(6.0);
+        let mut idx = 0;
+        let mut first_cat = true;
+        while idx < rows.len() {
+            let cat = DEFS[rows[idx]].cat;
+            let start = idx;
+            while idx < rows.len() && DEFS[rows[idx]].cat == cat {
+                idx += 1;
+            }
+            let cat_rows = &rows[start..idx];
+            if !first_cat {
+                ui.add_space(6.0);
+            }
+            first_cat = false;
+            let (_, r) = ui.allocate_space(Vec2::new(w, ROW_H));
+            let resp = ui.interact(r, egui::Id::new(("studio_settings_cat", self.page, cat)), Sense::click());
+            let mut open = !self.collapsed.contains(&(self.page, cat));
+            if resp.clicked() {
+                if open {
+                    self.collapsed.insert((self.page, cat));
+                    self.editing = None;
+                    egui::Popup::close_all(ui.ctx());
+                } else {
+                    self.collapsed.remove(&(self.page, cat));
                 }
-                cat = d.cat;
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
-                let open = !self.collapsed.contains(&(self.page, cat));
-                paint_category(ui, r, cat, open);
-                if resp.clicked() {
-                    if open {
-                        self.collapsed.insert((self.page, cat));
-                    } else {
-                        self.collapsed.remove(&(self.page, cat));
+                open = !open;
+                ui.ctx().request_repaint();
+            }
+            paint_category(ui, r, cat, open);
+            if open {
+                ui.push_id(("studio_settings_cat_body", self.page, cat), |ui| {
+                    for &i in cat_rows {
+                        self.row(ui, i, w, col);
                     }
-                }
+                });
             }
-            if self.collapsed.contains(&(self.page, d.cat)) {
-                continue;
-            }
-            self.row(ui, i, w, col);
         }
     }
 
     fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
-        let top = ui.cursor().min;
-        self.row_inner(ui, i, w, col);
-        if !has_effect(&DEFS[i]) {
-            let t = crate::studio_ui::theme::current();
-            let r = Rect::from_min_size(top, Vec2::new(w, ROW_H - 1.0));
-            let veil = if t.is_light {
-                Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 145)
-            } else {
-                Color32::from_rgba_unmultiplied(t.canvas.r(), t.canvas.g(), t.canvas.b(), 110)
-            };
-            ui.painter().rect_filled(r, 0.0, veil);
-            ui.interact(r, egui::Id::new(("studio_settings_noeffect", i)), Sense::hover())
-                .on_hover_text("No effect in rustudio yet (scripts can still read it through settings())");
-        }
+        ui.push_id(("studio_settings_row", i), |ui| {
+            let top = ui.cursor().min;
+            self.row_inner(ui, i, w, col);
+            if !has_effect(&DEFS[i]) {
+                let t = crate::studio_ui::theme::current();
+                let r = Rect::from_min_size(top, Vec2::new(w, ROW_H - 1.0));
+                let veil = if t.is_light {
+                    Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 145)
+                } else {
+                    Color32::from_rgba_unmultiplied(t.canvas.r(), t.canvas.g(), t.canvas.b(), 110)
+                };
+                ui.painter().rect_filled(r, 0.0, veil);
+                ui.interact(r, egui::Id::new(("studio_settings_noeffect", i)), Sense::hover())
+                    .on_hover_text("No effect in rustudio yet (scripts can still read it through settings())");
+            }
+        });
     }
 
     fn row_inner(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
         let t = crate::studio_ui::theme::current();
         let d = &DEFS[i];
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
         let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
         let p = ui.painter().clone();
         p.rect_filled(inner, 0.0, if resp.hovered() { t.hover } else { t.panel_alt });
@@ -1250,6 +1286,7 @@ impl Dialog {
                 let id = egui::Id::new(("studio_settings_enum", i));
                 if vresp.clicked() {
                     egui::Popup::open_id(ui.ctx(), id);
+                    ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Foreground, id));
                 }
                 let width = vr.width().clamp(140.0, 320.0);
                 let mut picked = None;
@@ -1268,21 +1305,20 @@ impl Dialog {
                     .show(|ui| {
                         ui.set_width(width - 6.0);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        egui::ScrollArea::vertical().max_height(21.0 * 12.0).auto_shrink([false, true]).show(ui, |ui| {
-                            for (_, n, s) in items.iter() {
-                                let (ir, iresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 21.0), Sense::click());
-                                if *n == *e {
-                                    ui.painter().rect_filled(ir, 4.0, t.selection);
-                                } else if iresp.hovered() {
-                                    ui.painter().rect_filled(ir, 4.0, t.hover);
-                                }
-                                let itc = if *n == *e { t.selection_text } else { t.text };
-                                ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, *s, FontId::proportional(FONT), itc);
-                                if iresp.clicked() {
-                                    picked = Some(*n);
-                                }
+                        for (opt_idx, (_, n, s)) in items.iter().enumerate() {
+                            let (_, ir) = ui.allocate_space(Vec2::new(ui.available_width(), 21.0));
+                            let iresp = ui.interact(ir, egui::Id::new(("studio_settings_enum_opt", i, opt_idx)), Sense::click());
+                            if *n == *e {
+                                ui.painter().rect_filled(ir, 4.0, t.selection);
+                            } else if iresp.hovered() {
+                                ui.painter().rect_filled(ir, 4.0, t.hover);
                             }
-                        });
+                            let itc = if *n == *e { t.selection_text } else { t.text };
+                            ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, *s, FontId::proportional(FONT), itc);
+                            if iresp.clicked() {
+                                picked = Some(*n);
+                            }
+                        }
                     });
                 if let Some(n) = picked {
                     set(d.class, d.prop, Val::Enum(n));
@@ -1304,6 +1340,9 @@ impl Dialog {
                 if sw_resp.clicked() {
                     self.editing = None;
                     egui::Popup::toggle_id(ui.ctx(), pop_id);
+                    if egui::Popup::is_id_open(ui.ctx(), pop_id) {
+                        ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Foreground, pop_id));
+                    }
                 }
                 let mut picked: Option<[f32; 3]> = None;
                 egui::Popup::new(
@@ -1822,357 +1861,377 @@ impl Dialog {
             .fold(0.0f32, f32::max);
         let col = (22.0 + label_w + 18.0).min((w * 0.54).max(160.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let mut cat = "";
-        for &i in &rows {
-            let o = &OPTS[i];
-            if o.cat != cat {
-                if !cat.is_empty() {
-                    ui.add_space(6.0);
-                }
-                cat = o.cat;
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
-                let open = !self.collapsed.contains(&(self.page, cat));
-                paint_category(ui, r, cat, open);
-                if resp.clicked() {
-                    if open {
-                        self.collapsed.insert((self.page, cat));
-                    } else {
-                        self.collapsed.remove(&(self.page, cat));
-                    }
-                }
+        let mut idx = 0;
+        let mut first_cat = true;
+        while idx < rows.len() {
+            let cat = OPTS[rows[idx]].cat;
+            let start = idx;
+            while idx < rows.len() && OPTS[rows[idx]].cat == cat {
+                idx += 1;
             }
-            if self.collapsed.contains(&(self.page, o.cat)) {
-                continue;
+            let cat_rows = &rows[start..idx];
+            if !first_cat {
+                ui.add_space(6.0);
             }
-            let env = rs::overridden_by(o);
-            let inactive = rs::inactive(o);
-            let locked = env.is_some();
-            let disabled = locked || inactive.is_some();
-            let mut note = o.desc.to_string();
-            if let Some(e) = env {
-                note = format!("Set by {e} (the environment wins over this setting). {note}");
-            } else if let Some(reason) = inactive {
-                note = format!("{reason} {note}");
-            }
-            let mut desc_job = egui::text::LayoutJob {
-                wrap: egui::text::TextWrapping::wrap_at_width((w - 22.0 - 8.0).max(80.0)),
-                ..Default::default()
-            };
-            if rs::restart_pending(o) {
-                desc_job.append(
-                    "[Restart required] ",
-                    0.0,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(DESC_FONT),
-                        color: t.warning,
-                        ..Default::default()
-                    },
-                );
-            }
-            desc_job.append(
-                &note,
-                0.0,
-                egui::TextFormat {
-                    font_id: FontId::proportional(DESC_FONT),
-                    color: t.text_muted,
-                    ..Default::default()
-                },
-            );
-            let galley = ui.fonts_mut(|f| f.layout_job(desc_job));
-            let top_h = if matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
-                ROW_H.max(30.0)
-            } else {
-                ROW_H
-            };
-            let h = top_h + galley.size().y + 12.0;
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-            let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
-            let p = ui.painter().clone();
-            p.rect_filled(inner, 0.0, if resp.hovered() { t.hover } else { t.panel_alt });
-            let top = Rect::from_min_size(r.min, Vec2::new(w, top_h));
-            p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, t.border_subtle));
-            let dim = disabled;
-            let tc = if dim { t.text_dim } else { t.text };
-            let label_rect = Rect::from_min_max(
-                Pos2::new(r.min.x + 22.0, top.min.y),
-                Pos2::new((r.min.x + 22.0 + (col - 28.0).max(1.0)).min(r.min.x + col - 6.0), top.max.y),
-            );
-            paint_clipped_label(ui, &p, label_rect, o.label, font.clone(), tc);
-            p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 4.0), galley, t.text_muted);
-            let vx = r.min.x + col;
-            let vr = Rect::from_min_max(Pos2::new(vx, top.min.y), Pos2::new(top.max.x, top.max.y - 1.0));
-            let vresp = ui.interact(
-                vr,
-                egui::Id::new(("rustudio_option_value", i)),
-                if disabled || matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
-                    Sense::hover()
+            first_cat = false;
+            let (_, r) = ui.allocate_space(Vec2::new(w, ROW_H));
+            let resp = ui.interact(r, egui::Id::new(("studio_settings_cat", self.page, cat)), Sense::click());
+            let mut open = !self.collapsed.contains(&(self.page, cat));
+            if resp.clicked() {
+                if open {
+                    self.collapsed.insert((self.page, cat));
+                    self.editing = None;
+                    egui::Popup::close_all(ui.ctx());
                 } else {
-                    Sense::click()
-                },
-            );
-            if ui.clip_rect().intersects(vr) {
-                self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
+                    self.collapsed.remove(&(self.page, cat));
+                }
+                open = !open;
+                ui.ctx().request_repaint();
             }
-            match (o.kind, rs::shown(o)) {
-                (OptKind::Bool, Shown::Bool(b)) => {
-                    let br = Rect::from_center_size(Pos2::new(vx + 10.0, top.center().y), Vec2::splat(16.0));
-                    let on = if dim { t.text_dim } else { t.accent };
-                    if b {
-                        p.rect_filled(br, 3.0, on);
-                        rustudio_engine::ti::paint(&p, br.shrink(2.0), "check", t.text_on_accent);
-                    } else {
-                        p.rect_filled(br, 3.0, t.checkbox_bg);
-                        p.rect_stroke(br, 3.0, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            paint_category(ui, r, cat, open);
+            if open {
+                ui.push_id(("studio_settings_cat_body", self.page, cat), |ui| {
+                    for &i in cat_rows {
+                        let o = &OPTS[i];
+                        ui.push_id(("studio_settings_row", DEFS.len() + i), |ui| {
+                    let env = rs::overridden_by(o);
+                    let inactive = rs::inactive(o);
+                    let locked = env.is_some();
+                    let disabled = locked || inactive.is_some();
+                    let mut note = o.desc.to_string();
+                    if let Some(e) = env {
+                        note = format!("Set by {e} (the environment wins over this setting). {note}");
+                    } else if let Some(reason) = inactive {
+                        note = format!("{reason} {note}");
                     }
-                    if vresp.clicked() {
-                        rs::set_bool(o.key, !b);
-                    }
-                }
-                (OptKind::Choice(items), Shown::Choice(_)) if o.key == "fps" => {
-                    let ei = DEFS.len() + i;
-                    let fmt = |f: f32| if f.fract() == 0.0 { format!("{}", f as u32) } else { format!("{f}") };
-                    let current = rs::fps_limit();
-                    let arrow = Rect::from_min_max(Pos2::new(top.max.x - 20.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
-                    let id = egui::Id::new(("rustudio_option_choice", i));
-                    let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
-                    if editing && !disabled {
-                        let er = Rect::from_min_max(Pos2::new(vx + 1.0, top.min.y + 1.0), Pos2::new(arrow.min.x - 2.0, top.max.y - 2.0));
-                        let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
-                        let te = ui.put(
-                            er,
-                            egui::TextEdit::singleline(&mut text)
-                                .id(egui::Id::new(("rustudio_option_edit", i)))
-                                .hint_text("FPS (empty: Unlimited)")
-                                .font(font.clone())
-                                .margin(egui::Margin::symmetric(2, 1)),
-                        );
-                        if !te.has_focus() && !te.lost_focus() {
-                            te.request_focus();
-                        }
-                        let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-                        let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
-                        if esc {
-                            self.editing = None;
-                        } else if te.lost_focus() || enter {
-                            let tr = text.trim();
-                            if tr.is_empty() || tr.eq_ignore_ascii_case("unlimited") {
-                                rs::set_choice(o.key, "unlimited", items[0].0);
-                            } else if let Some(f) = rs::parse_fps(tr) {
-                                rs::set_choice(o.key, &fmt(f), items[0].0);
-                            }
-                            self.editing = None;
-                        } else {
-                            self.editing = Some((ei, text));
-                        }
-                    } else {
-                        let label = current.map_or_else(|| "Unlimited".to_string(), |f| format!("{} FPS", fmt(f)));
-                        p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
-                        let on_arrow = ui.input(|inp| inp.pointer.interact_pos()).is_some_and(|q| arrow.contains(q));
-                        if vresp.clicked() && !on_arrow && !disabled {
-                            self.editing = Some((ei, current.map(fmt).unwrap_or_default()));
-                        }
-                        if vresp.clicked() && on_arrow && !disabled {
-                            egui::Popup::open_id(ui.ctx(), id);
-                        }
-                    }
-                    rustudio_engine::ti::paint(&p, arrow.shrink(3.0), "caret-down-filled", if disabled { t.text_dim } else { tc });
-                    let width = vr.width().clamp(140.0, 320.0);
-                    let mut picked = None;
-                    egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(vr.left_bottom()), ui.layer_id())
-                        .kind(egui::PopupKind::Menu)
-                        .open_memory(None)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                        .width(width)
-                        .frame(
-                            egui::Frame::popup(ui.style())
-                                .fill(t.popup_bg)
-                                .stroke(egui::Stroke::new(1.0, t.border))
-                                .inner_margin(egui::Margin::same(3))
-                                .corner_radius(6),
-                        )
-                        .show(|ui| {
-                            ui.set_width(width - 6.0);
-                            ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            for (n, (v, s)) in items.iter().enumerate() {
-                                let sel = rs::parse_fps(v) == current;
-                                let (ir, iresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 21.0), Sense::click());
-                                if sel {
-                                    ui.painter().rect_filled(ir, 4.0, t.selection);
-                                } else if iresp.hovered() {
-                                    ui.painter().rect_filled(ir, 4.0, t.hover);
-                                }
-                                let itc = if sel { t.selection_text } else { t.text };
-                                ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, *s, FontId::proportional(FONT), itc);
-                                if iresp.clicked() {
-                                    picked = Some(n);
-                                }
-                            }
-                        });
-                    if let Some(n) = picked {
-                        rs::set_choice(o.key, items[n].0, items[0].0);
-                        self.editing = None;
-                    }
-                }
-                (OptKind::Choice(items), Shown::Choice(sel)) => {
-                    let screen = ui.ctx().content_rect();
-                    let native_ppp = ui.ctx().native_pixels_per_point().unwrap_or(1.0).max(0.5);
-                    let longer_px = screen.width().max(screen.height()) * ui.ctx().pixels_per_point();
-                    let min_comfortable_scale = (longer_px / (native_ppp * 1100.0)).clamp(0.75, 1.60) * 0.72;
-                    let fmt_item = |val: &str, label: &str| -> String {
-                        if o.key == "ui_scale" && val != "auto" {
-                            if let Ok(pct) = val.parse::<f32>() {
-                                if (pct / 100.0) < min_comfortable_scale {
-                                    return format!("{label} (too small for your screen)");
-                                }
-                            }
-                        }
-                        label.to_string()
+                    let mut desc_job = egui::text::LayoutJob {
+                        wrap: egui::text::TextWrapping::wrap_at_width((w - 22.0 - 8.0).max(80.0)),
+                        ..Default::default()
                     };
-                    let text = items
-                        .get(sel)
-                        .map(|x| fmt_item(x.0, x.1))
-                        .unwrap_or_else(|| {
-                            if o.key == "ui_scale" {
-                                rs::ui_scale().map_or_else(|| "Auto".into(), |s| format!("{:.0}% (Custom)", s * 100.0))
+                    if rs::restart_pending(o) {
+                        desc_job.append(
+                            "[Restart required] ",
+                            0.0,
+                            egui::TextFormat {
+                                font_id: FontId::proportional(DESC_FONT),
+                                color: t.warning,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    desc_job.append(
+                        &note,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(DESC_FONT),
+                            color: t.text_muted,
+                            ..Default::default()
+                        },
+                    );
+                    let galley = ui.fonts_mut(|f| f.layout_job(desc_job));
+                    let top_h = if matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
+                        ROW_H.max(30.0)
+                    } else {
+                        ROW_H
+                    };
+                    let h = top_h + galley.size().y + 12.0;
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                    let inner = Rect::from_min_max(r.min, Pos2::new(r.max.x, r.max.y - 1.0));
+                    let p = ui.painter().clone();
+                    p.rect_filled(inner, 0.0, if resp.hovered() { t.hover } else { t.panel_alt });
+                    let top = Rect::from_min_size(r.min, Vec2::new(w, top_h));
+                    p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, t.border_subtle));
+                    let dim = disabled;
+                    let tc = if dim { t.text_dim } else { t.text };
+                    let label_rect = Rect::from_min_max(
+                        Pos2::new(r.min.x + 22.0, top.min.y),
+                        Pos2::new((r.min.x + 22.0 + (col - 28.0).max(1.0)).min(r.min.x + col - 6.0), top.max.y),
+                    );
+                    paint_clipped_label(ui, &p, label_rect, o.label, font.clone(), tc);
+                    p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 4.0), galley, t.text_muted);
+                    let vx = r.min.x + col;
+                    let vr = Rect::from_min_max(Pos2::new(vx, top.min.y), Pos2::new(top.max.x, top.max.y - 1.0));
+                    let vresp = ui.interact(
+                        vr,
+                        egui::Id::new(("rustudio_option_value", i)),
+                        if disabled || matches!(o.kind, OptKind::IntRange { .. } | OptKind::Action { .. }) {
+                            Sense::hover()
+                        } else {
+                            Sense::click()
+                        },
+                    );
+                    if ui.clip_rect().intersects(vr) {
+                        self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
+                    }
+                    match (o.kind, rs::shown(o)) {
+                        (OptKind::Bool, Shown::Bool(b)) => {
+                            let br = Rect::from_center_size(Pos2::new(vx + 10.0, top.center().y), Vec2::splat(16.0));
+                            let on = if dim { t.text_dim } else { t.accent };
+                            if b {
+                                p.rect_filled(br, 3.0, on);
+                                rustudio_engine::ti::paint(&p, br.shrink(2.0), "check", t.text_on_accent);
                             } else {
-                                String::new()
+                                p.rect_filled(br, 3.0, t.checkbox_bg);
+                                p.rect_stroke(br, 3.0, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
                             }
-                        });
-                    p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, &text, font.clone(), tc);
-                    let id = egui::Id::new(("rustudio_option_choice", i));
-                    if vresp.clicked() {
-                        egui::Popup::open_id(ui.ctx(), id);
-                    }
-                    let width = vr.width().clamp(210.0, 340.0);
-                    let mut picked = None;
-                    egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(vr.left_bottom()), ui.layer_id())
-                        .kind(egui::PopupKind::Menu)
-                        .open_memory(None)
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                        .width(width)
-                        .frame(
-                            egui::Frame::popup(ui.style())
-                                .fill(t.popup_bg)
-                                .stroke(egui::Stroke::new(1.0, t.border))
-                                .inner_margin(egui::Margin::same(3))
-                                .corner_radius(6),
-                        )
-                        .show(|ui| {
-                            ui.set_width(width - 6.0);
-                            ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for (n, (val, s)) in items.iter().enumerate() {
-                                    let label = fmt_item(val, s);
-                                    let (ir, iresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 21.0), Sense::click());
-                                    if n == sel {
-                                        ui.painter().rect_filled(ir, 4.0, t.selection);
-                                    } else if iresp.hovered() {
-                                        ui.painter().rect_filled(ir, 4.0, t.hover);
+                            if vresp.clicked() {
+                                rs::set_bool(o.key, !b);
+                            }
+                        }
+                        (OptKind::Choice(items), Shown::Choice(_)) if o.key == "fps" => {
+                            let ei = DEFS.len() + i;
+                            let fmt = |f: f32| if f.fract() == 0.0 { format!("{}", f as u32) } else { format!("{f}") };
+                            let current = rs::fps_limit();
+                            let arrow = Rect::from_min_max(Pos2::new(top.max.x - 20.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
+                            let id = egui::Id::new(("rustudio_option_choice", i));
+                            let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
+                            if editing && !disabled {
+                                let er = Rect::from_min_max(Pos2::new(vx + 1.0, top.min.y + 1.0), Pos2::new(arrow.min.x - 2.0, top.max.y - 2.0));
+                                let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                                let te = ui.put(
+                                    er,
+                                    egui::TextEdit::singleline(&mut text)
+                                        .id(egui::Id::new(("rustudio_option_edit", i)))
+                                        .hint_text("FPS (empty: Unlimited)")
+                                        .font(font.clone())
+                                        .margin(egui::Margin::symmetric(2, 1)),
+                                );
+                                if !te.has_focus() && !te.lost_focus() {
+                                    te.request_focus();
+                                }
+                                let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                                if esc {
+                                    self.editing = None;
+                                } else if te.lost_focus() || enter {
+                                    let tr = text.trim();
+                                    if tr.is_empty() || tr.eq_ignore_ascii_case("unlimited") {
+                                        rs::set_choice(o.key, "unlimited", items[0].0);
+                                    } else if let Some(f) = rs::parse_fps(tr) {
+                                        rs::set_choice(o.key, &fmt(f), items[0].0);
                                     }
-                                    let itc = if n == sel { t.selection_text } else { t.text };
-                                    ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, &label, FontId::proportional(FONT), itc);
-                                    if iresp.clicked() {
-                                        picked = Some(n);
+                                    self.editing = None;
+                                } else {
+                                    self.editing = Some((ei, text));
+                                }
+                            } else {
+                                let label = current.map_or_else(|| "Unlimited".to_string(), |f| format!("{} FPS", fmt(f)));
+                                p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
+                                let on_arrow = ui.input(|inp| inp.pointer.interact_pos()).is_some_and(|q| arrow.contains(q));
+                                if vresp.clicked() && !on_arrow && !disabled {
+                                    self.editing = Some((ei, current.map(fmt).unwrap_or_default()));
+                                }
+                                if vresp.clicked() && on_arrow && !disabled {
+                                    egui::Popup::open_id(ui.ctx(), id);
+                                    ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Foreground, id));
+                                }
+                            }
+                            rustudio_engine::ti::paint(&p, arrow.shrink(3.0), "caret-down-filled", if disabled { t.text_dim } else { tc });
+                            let width = vr.width().clamp(140.0, 320.0);
+                            let mut picked = None;
+                            egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(vr.left_bottom()), ui.layer_id())
+                                .kind(egui::PopupKind::Menu)
+                                .open_memory(None)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .width(width)
+                                .frame(
+                                    egui::Frame::popup(ui.style())
+                                        .fill(t.popup_bg)
+                                        .stroke(egui::Stroke::new(1.0, t.border))
+                                        .inner_margin(egui::Margin::same(3))
+                                        .corner_radius(6),
+                                )
+                                .show(|ui| {
+                                    ui.set_width(width - 6.0);
+                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                    for (n, (v, s)) in items.iter().enumerate() {
+                                        let sel = rs::parse_fps(v) == current;
+                                        let (_, ir) = ui.allocate_space(Vec2::new(ui.available_width(), 21.0));
+                                        let iresp = ui.interact(ir, egui::Id::new(("rustudio_option_choice_opt", i, n)), Sense::click());
+                                        if sel {
+                                            ui.painter().rect_filled(ir, 4.0, t.selection);
+                                        } else if iresp.hovered() {
+                                            ui.painter().rect_filled(ir, 4.0, t.hover);
+                                        }
+                                        let itc = if sel { t.selection_text } else { t.text };
+                                        ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, *s, FontId::proportional(FONT), itc);
+                                        if iresp.clicked() {
+                                            picked = Some(n);
+                                        }
+                                    }
+                                });
+                            if let Some(n) = picked {
+                                rs::set_choice(o.key, items[n].0, items[0].0);
+                                self.editing = None;
+                            }
+                        }
+                        (OptKind::Choice(items), Shown::Choice(sel)) => {
+                            let screen = ui.ctx().content_rect();
+                            let native_ppp = ui.ctx().native_pixels_per_point().unwrap_or(1.0).max(0.5);
+                            let longer_px = screen.width().max(screen.height()) * ui.ctx().pixels_per_point();
+                            let min_comfortable_scale = (longer_px / (native_ppp * 1100.0)).clamp(0.75, 1.60) * 0.72;
+                            let fmt_item = |val: &str, label: &str| -> String {
+                                if o.key == "ui_scale" && val != "auto" {
+                                    if let Ok(pct) = val.parse::<f32>() {
+                                        if (pct / 100.0) < min_comfortable_scale {
+                                            return format!("{label} (too small for your screen)");
+                                        }
                                     }
                                 }
-                            });
+                                label.to_string()
+                            };
+                            let text = items
+                                .get(sel)
+                                .map(|x| fmt_item(x.0, x.1))
+                                .unwrap_or_else(|| {
+                                    if o.key == "ui_scale" {
+                                        rs::ui_scale().map_or_else(|| "Auto".into(), |s| format!("{:.0}% (Custom)", s * 100.0))
+                                    } else {
+                                        String::new()
+                                    }
+                                });
+                            p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, &text, font.clone(), tc);
+                            let id = egui::Id::new(("rustudio_option_choice", i));
+                            if vresp.clicked() {
+                                egui::Popup::open_id(ui.ctx(), id);
+                                ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Foreground, id));
+                            }
+                            let width = vr.width().clamp(210.0, 340.0);
+                            let mut picked = None;
+                            egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Position(vr.left_bottom()), ui.layer_id())
+                                .kind(egui::PopupKind::Menu)
+                                .open_memory(None)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                .width(width)
+                                .frame(
+                                    egui::Frame::popup(ui.style())
+                                        .fill(t.popup_bg)
+                                        .stroke(egui::Stroke::new(1.0, t.border))
+                                        .inner_margin(egui::Margin::same(3))
+                                        .corner_radius(6),
+                                )
+                                .show(|ui| {
+                                    ui.set_width(width - 6.0);
+                                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                    for (n, (val, s)) in items.iter().enumerate() {
+                                        let label = fmt_item(val, s);
+                                        let (_, ir) = ui.allocate_space(Vec2::new(ui.available_width(), 21.0));
+                                        let iresp = ui.interact(ir, egui::Id::new(("rustudio_option_choice_opt", i, n)), Sense::click());
+                                        if n == sel {
+                                            ui.painter().rect_filled(ir, 4.0, t.selection);
+                                        } else if iresp.hovered() {
+                                            ui.painter().rect_filled(ir, 4.0, t.hover);
+                                        }
+                                        let itc = if n == sel { t.selection_text } else { t.text };
+                                        ui.painter().text(Pos2::new(ir.min.x + 6.0, ir.center().y), egui::Align2::LEFT_CENTER, &label, FontId::proportional(FONT), itc);
+                                        if iresp.clicked() {
+                                            picked = Some(n);
+                                        }
+                                    }
+                                });
+                            if let Some(n) = picked {
+                                rs::set_choice(o.key, items[n].0, items[0].0);
+                                if o.key == "quality" {
+                                    rustudio_core::rustudio_settings::set_edit_quality_level(None);
+                                }
+                            }
+                        }
+                        (OptKind::Path, Shown::Path(path)) => {
+                            let ei = DEFS.len() + i;
+                            let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
+                            if editing && !disabled {
+                                let er = Rect::from_min_max(Pos2::new(vx + 1.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
+                                let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+                                let te = ui.put(
+                                    er,
+                                    egui::TextEdit::singleline(&mut text)
+                                        .id(egui::Id::new(("rustudio_option_edit", i)))
+                                        .font(font.clone())
+                                        .margin(egui::Margin::symmetric(2, 1)),
+                                );
+                                if !te.has_focus() && !te.lost_focus() {
+                                    te.request_focus();
+                                }
+                                let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                                if esc {
+                                    self.editing = None;
+                                } else if te.lost_focus() || enter {
+                                    rs::set_path(o.key, &text);
+                                    self.editing = None;
+                                } else {
+                                    self.editing = Some((ei, text));
+                                }
+                            } else {
+                                let (lbl, col) = if path.is_empty() { ("(off)".to_string(), t.text_dim) } else { (path.clone(), tc) };
+                                p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, lbl, font.clone(), col);
+                                if vresp.clicked() {
+                                    self.editing = Some((ei, path));
+                                }
+                            }
+                        }
+                        (OptKind::IntRange { min, max, suffix }, Shown::Int(val)) => {
+                            if disabled {
+                                p.text(
+                                    Pos2::new(vx + 3.0, top.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{val}{suffix}"),
+                                    font.clone(),
+                                    tc,
+                                );
+                            } else {
+                                let er = Rect::from_min_max(
+                                    Pos2::new(vx + 2.0, top.min.y + 3.0),
+                                    Pos2::new((vx + 110.0).min(top.max.x - 4.0), top.max.y - 3.0),
+                                );
+                                let mut cur = val.clamp(min, max);
+                                let resp = ui.put(
+                                    er,
+                                    egui::DragValue::new(&mut cur)
+                                        .range(min..=max)
+                                        .speed(0.25)
+                                        .suffix(suffix),
+                                );
+                                if resp.changed() {
+                                    rs::set_int(o.key, cur);
+                                }
+                            }
+                        }
+                        (OptKind::Action { button }, Shown::Action) => {
+                            let btn_w = ui
+                                .fonts_mut(|f| f.layout_no_wrap(button.to_string(), font.clone(), tc).size().x)
+                                + 18.0;
+                            let br = Rect::from_min_max(
+                                Pos2::new(vx + 2.0, top.min.y + 3.0),
+                                Pos2::new((vx + 2.0 + btn_w).min(top.max.x - 4.0), top.max.y - 3.0),
+                            );
+                            let bresp = ui.interact(
+                                br,
+                                egui::Id::new(("rustudio_option_action", i)),
+                                if disabled { Sense::hover() } else { Sense::click() },
+                            );
+                            let fill = if disabled {
+                                t.panel_alt
+                            } else if bresp.hovered() {
+                                t.pill_hover
+                            } else {
+                                t.pill_bg
+                            };
+                            p.rect_filled(br, 5.0, fill);
+                            p.rect_stroke(br, 5.0, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                            p.text(br.center(), egui::Align2::CENTER_CENTER, button, font.clone(), tc);
+                            if !disabled && bresp.clicked() && o.key == "virtual_mouse_reset_layout" {
+                                rs::request_virtual_mouse_reset();
+                            }
+                        }
+                        _ => {}
+                    }
+                            if o.key == "discord_rpc" {
+                                self.discord_account_card(ui, w);
+                            }
                         });
-                    if let Some(n) = picked {
-                        rs::set_choice(o.key, items[n].0, items[0].0);
                     }
-                }
-                (OptKind::Path, Shown::Path(path)) => {
-                    let ei = DEFS.len() + i;
-                    let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
-                    if editing && !disabled {
-                        let er = Rect::from_min_max(Pos2::new(vx + 1.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
-                        let mut text = self.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
-                        let te = ui.put(
-                            er,
-                            egui::TextEdit::singleline(&mut text)
-                                .id(egui::Id::new(("rustudio_option_edit", i)))
-                                .font(font.clone())
-                                .margin(egui::Margin::symmetric(2, 1)),
-                        );
-                        if !te.has_focus() && !te.lost_focus() {
-                            te.request_focus();
-                        }
-                        let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-                        let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
-                        if esc {
-                            self.editing = None;
-                        } else if te.lost_focus() || enter {
-                            rs::set_path(o.key, &text);
-                            self.editing = None;
-                        } else {
-                            self.editing = Some((ei, text));
-                        }
-                    } else {
-                        let (lbl, col) = if path.is_empty() { ("(off)".to_string(), t.text_dim) } else { (path.clone(), tc) };
-                        p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, lbl, font.clone(), col);
-                        if vresp.clicked() {
-                            self.editing = Some((ei, path));
-                        }
-                    }
-                }
-                (OptKind::IntRange { min, max, suffix }, Shown::Int(val)) => {
-                    if disabled {
-                        p.text(
-                            Pos2::new(vx + 3.0, top.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{val}{suffix}"),
-                            font.clone(),
-                            tc,
-                        );
-                    } else {
-                        let er = Rect::from_min_max(
-                            Pos2::new(vx + 2.0, top.min.y + 3.0),
-                            Pos2::new((vx + 110.0).min(top.max.x - 4.0), top.max.y - 3.0),
-                        );
-                        let mut cur = val.clamp(min, max);
-                        let resp = ui.put(
-                            er,
-                            egui::DragValue::new(&mut cur)
-                                .range(min..=max)
-                                .speed(0.25)
-                                .suffix(suffix),
-                        );
-                        if resp.changed() {
-                            rs::set_int(o.key, cur);
-                        }
-                    }
-                }
-                (OptKind::Action { button }, Shown::Action) => {
-                    let btn_w = ui
-                        .fonts_mut(|f| f.layout_no_wrap(button.to_string(), font.clone(), tc).size().x)
-                        + 18.0;
-                    let br = Rect::from_min_max(
-                        Pos2::new(vx + 2.0, top.min.y + 3.0),
-                        Pos2::new((vx + 2.0 + btn_w).min(top.max.x - 4.0), top.max.y - 3.0),
-                    );
-                    let bresp = ui.interact(
-                        br,
-                        egui::Id::new(("rustudio_option_action", i)),
-                        if disabled { Sense::hover() } else { Sense::click() },
-                    );
-                    let fill = if disabled {
-                        t.panel_alt
-                    } else if bresp.hovered() {
-                        t.pill_hover
-                    } else {
-                        t.pill_bg
-                    };
-                    p.rect_filled(br, 5.0, fill);
-                    p.rect_stroke(br, 5.0, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-                    p.text(br.center(), egui::Align2::CENTER_CENTER, button, font.clone(), tc);
-                    if !disabled && bresp.clicked() && o.key == "virtual_mouse_reset_layout" {
-                        rs::request_virtual_mouse_reset();
-                    }
-                }
-                _ => {}
-            }
-            if o.key == "discord_rpc" {
-                self.discord_account_card(ui, w);
+                });
             }
         }
     }
@@ -2762,6 +2821,159 @@ mod tests {
         for o in rustudio_core::rustudio_settings::OPTS {
             let p = rustudio_subpage_for_opt(o);
             assert!(valid.contains(&p), "option {} mapped to unexpected page {}", o.key, p);
+        }
+    }
+
+    #[test]
+    fn collapse_expand_and_click_option_works_cleanly() {
+        fn step(ctx: &egui::Context, dlg: &mut Dialog, time: &mut f64, events: Vec<egui::Event>) {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                dlg.ui(ui.ctx());
+            });
+            out.textures_delta.clear();
+            *time += 1.0 / 60.0;
+        }
+        fn click(ctx: &egui::Context, dlg: &mut Dialog, time: &mut f64, pos: Pos2) {
+            step(ctx, dlg, time, vec![egui::Event::PointerMoved(pos)]);
+            step(
+                ctx,
+                dlg,
+                time,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            step(
+                ctx,
+                dlg,
+                time,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            step(ctx, dlg, time, vec![]);
+        }
+
+        let ctx = egui::Context::default();
+        let mut defs = rustudio_engine::ti::bundled_fonts();
+        let prop = defs.families[&egui::FontFamily::Proportional].clone();
+        defs.families
+            .entry(egui::FontFamily::Name("bold".into()))
+            .or_default()
+            .extend(prop);
+        ctx.set_fonts(defs);
+
+        let mut time = 0.0_f64;
+
+        // 1. Studio grid (Physics -> AllowSleep): collapse -> expand -> click option
+        let allow_sleep_idx = index("PhysicsSettings", "AllowSleep").unwrap();
+        let physics_cat = DEFS[allow_sleep_idx].cat;
+        let orig_allow_sleep = match get("PhysicsSettings", "AllowSleep") {
+            Some(Val::Bool(b)) => b,
+            other => panic!("unexpected AllowSleep value: {other:?}"),
+        };
+
+        let mut dlg = Dialog::default();
+        dlg.open_at("Physics", true);
+        step(&ctx, &mut dlg, &mut time, vec![]);
+        step(&ctx, &mut dlg, &mut time, vec![]);
+
+        let val_rect = dlg
+            .hit(Hit::Value(allow_sleep_idx))
+            .expect("AllowSleep row should be visible before collapse");
+        let cat_pos = Pos2::new(val_rect.center().x, val_rect.min.y - ROW_H * 0.5);
+
+        // Collapse category
+        click(&ctx, &mut dlg, &mut time, cat_pos);
+        assert!(
+            dlg.collapsed.contains(&(dlg.page, physics_cat)),
+            "Physics category should be collapsed after clicking its header"
+        );
+        assert!(
+            dlg.hit(Hit::Value(allow_sleep_idx)).is_none(),
+            "AllowSleep row should be hidden while its category is collapsed"
+        );
+
+        // Expand category
+        click(&ctx, &mut dlg, &mut time, cat_pos);
+        assert!(
+            !dlg.collapsed.contains(&(dlg.page, physics_cat)),
+            "Physics category should be expanded after clicking its header again"
+        );
+        let val_rect_after = dlg
+            .hit(Hit::Value(allow_sleep_idx))
+            .expect("AllowSleep row should reappear after expanding its category");
+
+        // Click option after collapse -> expand
+        click(&ctx, &mut dlg, &mut time, val_rect_after.center());
+        assert_eq!(
+            get("PhysicsSettings", "AllowSleep"),
+            Some(Val::Bool(!orig_allow_sleep)),
+            "clicking AllowSleep after collapse -> expand should toggle its value"
+        );
+        set("PhysicsSettings", "AllowSleep", Val::Bool(orig_allow_sleep));
+
+        // 2. Rustudio grid (Performance -> Graphics quality): collapse -> expand -> open dropdown popup
+        dlg.open_at("Performance", true);
+        step(&ctx, &mut dlg, &mut time, vec![]);
+        step(&ctx, &mut dlg, &mut time, vec![]);
+
+        let opts = rustudio_core::rustudio_settings::OPTS;
+        let quality_idx = opts
+            .iter()
+            .position(|o| o.key == "quality")
+            .expect("quality option should exist");
+        let first_perf_rect = dlg
+            .hits
+            .iter()
+            .find_map(|(h, r)| match h {
+                Hit::Opt(i) if opts[*i].cat == "Performance" => Some(*r),
+                _ => None,
+            })
+            .expect("Performance options should be visible before collapse");
+        let perf_cat_pos = Pos2::new(first_perf_rect.center().x, first_perf_rect.min.y - ROW_H * 0.5);
+
+        click(&ctx, &mut dlg, &mut time, perf_cat_pos);
+        assert!(
+            dlg.collapsed.contains(&(RUSTUDIO_PERF_PAGE, "Performance")),
+            "Performance category should be collapsed after clicking its header"
+        );
+        assert!(
+            dlg.hit(Hit::Opt(quality_idx)).is_none(),
+            "Graphics quality row should be hidden while Performance is collapsed"
+        );
+
+        click(&ctx, &mut dlg, &mut time, perf_cat_pos);
+        assert!(
+            !dlg.collapsed.contains(&(RUSTUDIO_PERF_PAGE, "Performance")),
+            "Performance category should be expanded after clicking its header again"
+        );
+        let quality_rect = dlg
+            .hit(Hit::Opt(quality_idx))
+            .expect("Graphics quality row should reappear after expanding Performance");
+
+        if rustudio_core::rustudio_settings::overridden_by(&opts[quality_idx]).is_none()
+            && rustudio_core::rustudio_settings::inactive(&opts[quality_idx]).is_none()
+        {
+            click(&ctx, &mut dlg, &mut time, quality_rect.center());
+            assert!(
+                egui::Popup::is_id_open(&ctx, egui::Id::new(("rustudio_option_choice", quality_idx))),
+                "Graphics quality dropdown popup should open cleanly after collapse -> expand"
+            );
+            egui::Popup::close_all(&ctx);
         }
     }
 }

@@ -31,9 +31,10 @@ use rustudio_core::doc::{self, Document, Mark, Marks, Reader};
 use rustudio_core::math::Xform;
 use rustudio_engine::runtime::Runtime;
 
-const EDIT_JOINT_CLASSES: [&str; 7] = [
+const EDIT_JOINT_CLASSES: [&str; 8] = [
     "Motor6D",
     "Weld",
+    "WeldConstraint",
     "Motor",
     "ManualWeld",
     "Snap",
@@ -50,6 +51,34 @@ fn xform_compose(a: &Xform, b: &Xform) -> Xform {
         pos: a.apply(b.pos),
         rot: a.rot * b.rot,
     }
+}
+
+/// Relative transform `Part0⁻¹ · Part1` for a `WeldConstraint`: uses its stored
+/// `CFrame0` once active (or non-identity), falling back to the parts' current
+/// world `CFrame`s when no offset has been recorded yet.
+fn edit_weld_offset(d: &Document, j: Ref, p0: Ref, p1: Ref) -> Option<Xform> {
+    let i = d.dom.get_by_ref(j)?;
+    let stored = match i.properties.get(&ustr("CFrame0")) {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+        _ => None,
+    };
+    let active = matches!(i.properties.get(&ustr("State")), Some(Variant::Int32(s)) if s & 2 != 0);
+    let ident = Xform {
+        pos: Vec3::ZERO,
+        rot: Mat3::IDENTITY,
+    };
+    match stored {
+        Some(x) if active => return Some(x),
+        None if active => return Some(ident),
+        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => return Some(x),
+        _ => {}
+    }
+    let (Some(Variant::CFrame(cf0)), Some(Variant::CFrame(cf1))) = (d.prop(p0, "CFrame"), d.prop(p1, "CFrame")) else {
+        return None;
+    };
+    let x0 = Xform::from_cframe(&cf0);
+    let x1 = Xform::from_cframe(&cf1);
+    Some(xform_compose(&x0.inverse(), &x1))
 }
 
 /// Propagates `Motor6D` / `AnimationConstraint` / `Weld` joint edits made by
@@ -73,36 +102,55 @@ fn solve_edit_joints(d: &mut Document, dirty_joints: &HashSet<Ref>) {
             continue;
         }
         let j = inst.referent();
-        if matches!(d.prop(j, "Enabled"), Some(Variant::Bool(false))) {
+        if !rustudio_core::body::joint_enabled(d, j) {
             continue;
         }
-        let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames_for(d, inst) else {
-            continue;
-        };
-        if p0 == p1 {
-            continue;
-        }
-        let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-        let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
-        if !p0_ok || !p1_ok {
-            continue;
-        }
-        let t = match cls {
-            "Motor6D" | "AnimationConstraint" => match d.prop(j, "Transform") {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-            },
-            "Motor" => {
-                let angle = match d.prop(j, "CurrentAngle") {
-                    Some(Variant::Float32(a)) => a,
-                    Some(Variant::Float64(a)) => a as f32,
-                    _ => 0.0,
-                };
-                Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(angle) }
+        let (p0, p1, rel) = if cls == "WeldConstraint" {
+            let Some((p0, p1)) = rustudio_core::body::joint_parts(d, j) else {
+                continue;
+            };
+            if p0 == p1 {
+                continue;
             }
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+            let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+            if !p0_ok || !p1_ok {
+                continue;
+            }
+            let Some(rel) = edit_weld_offset(d, j, p0, p1) else {
+                continue;
+            };
+            (p0, p1, rel)
+        } else {
+            let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames_for(d, inst) else {
+                continue;
+            };
+            if p0 == p1 {
+                continue;
+            }
+            let p0_ok = d.dom.get_by_ref(p0).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+            let p1_ok = d.dom.get_by_ref(p1).is_some_and(|i| doc::is_a(&i.class, "BasePart"));
+            if !p0_ok || !p1_ok {
+                continue;
+            }
+            let t = match cls {
+                "Motor6D" | "AnimationConstraint" => match d.prop(j, "Transform") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                },
+                "Motor" => {
+                    let angle = match d.prop(j, "CurrentAngle") {
+                        Some(Variant::Float32(a)) => a,
+                        Some(Variant::Float64(a)) => a as f32,
+                        _ => 0.0,
+                    };
+                    Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(angle) }
+                }
+                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            };
+            let rel = xform_compose(&xform_compose(&c0, &t), &c1.inverse());
+            (p0, p1, rel)
         };
-        let rel = xform_compose(&xform_compose(&c0, &t), &c1.inverse());
         by_part0.entry(p0).or_default().push((j, p1, rel));
         joint_info.insert(j, (p0, p1, rel));
     }
@@ -352,7 +400,7 @@ impl EditSync {
                     Mark::Prop(r, name) => {
                         if matches!(
                             name.as_str(),
-                            "C0" | "C1" | "Transform" | "Part0" | "Part1" | "Enabled" | "CurrentAngle"
+                            "C0" | "C1" | "CFrame0" | "Transform" | "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "State" | "CurrentAngle"
                         ) && d
                             .dom
                             .get_by_ref(r)
@@ -373,7 +421,15 @@ impl EditSync {
                                 name.as_str(),
                                 "CFrame" | "Focus" | "FieldOfView" | "CameraType" | "ViewportSize"
                             );
+                        let is_ephemeral_rig_transform = name.as_str() == "Transform"
+                            && d.dom.get_by_ref(r).is_some_and(|i| {
+                                matches!(
+                                    i.class.as_str(),
+                                    "Motor6D" | "AnimationConstraint" | "Bone"
+                                )
+                            });
                         let t = !is_current_camera_view_prop
+                            && !is_ephemeral_rig_transform
                             && (r == root || self.parents.contains_key(&r))
                             && !self.was_in_unsaved_service(d, r)
                             && !rustudio_core::doc::in_unsaved_service(d, r);
@@ -402,10 +458,15 @@ impl EditSync {
                         continue;
                     }
                     let j = inst.referent();
-                    if matches!(d.prop(j, "Enabled"), Some(Variant::Bool(false))) {
+                    if !rustudio_core::body::joint_enabled(d, j) {
                         continue;
                     }
-                    if let Some((p0, _, _, _)) = rustudio_core::body::joint_frames_for(d, inst) {
+                    let p0 = if inst.class.as_str() == "WeldConstraint" {
+                        rustudio_core::body::joint_parts(d, j).map(|(p0, _)| p0)
+                    } else {
+                        rustudio_core::body::joint_frames_for(d, inst).map(|(p0, _, _, _)| p0)
+                    };
+                    if let Some(p0) = p0 {
                         if dirty_cframe_parts.contains(&p0) {
                             dirty_joints.insert(j);
                         }
@@ -592,5 +653,160 @@ mod tests {
         // Derived Part1.CFrame writes must not echo back to Reader::Plugins on the next frame.
         let next = sync.take(&mut doc);
         assert!(next.props.is_empty(), "derived Part1.CFrame should not echo back: {:?}", next.props);
+    }
+
+    #[test]
+    fn weld_constraint_preserves_relative_offset_on_part0_move() {
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let ws = doc.workspace().expect("workspace");
+
+        // Stored CFrame0 offset (active State bit 2 set): Part1 sits at Part0 + (3, 1, -2).
+        let p0_init = Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY };
+        let rel_offset = Xform { pos: Vec3::new(3.0, 1.0, -2.0), rot: Mat3::IDENTITY };
+        let p1_init = xform_compose(&p0_init, &rel_offset);
+        // Downstream part welded to Part1 without stored CFrame0 (offset derived from initial CFrames).
+        let p2_rel = Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: Mat3::IDENTITY };
+        let p2_init = xform_compose(&p1_init, &p2_rel);
+
+        let p0 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Base")
+                .with_property("CFrame", Variant::CFrame(p0_init.to_cframe())),
+        );
+        let p1 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("WeldedChild")
+                .with_property("CFrame", Variant::CFrame(p1_init.to_cframe())),
+        );
+        let p2 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("DownstreamAccessory")
+                .with_property("CFrame", Variant::CFrame(p2_init.to_cframe())),
+        );
+        let _weld1 = doc.dom.insert(
+            p0,
+            rbx_dom_weak::InstanceBuilder::new("WeldConstraint")
+                .with_name("Weld1")
+                .with_property("Part0Internal", Variant::Ref(p0))
+                .with_property("Part1Internal", Variant::Ref(p1))
+                .with_property("CFrame0", Variant::CFrame(rel_offset.to_cframe()))
+                .with_property("State", Variant::Int32(3)),
+        );
+        let _weld2 = doc.dom.insert(
+            p1,
+            rbx_dom_weak::InstanceBuilder::new("WeldConstraint")
+                .with_name("Weld2")
+                .with_property("Part0Internal", Variant::Ref(p1))
+                .with_property("Part1Internal", Variant::Ref(p2)),
+        );
+
+        let mut sync = EditSync::default();
+        let _ = sync.take(&mut doc);
+
+        // Move Part0 to a new position and mark CFrame.
+        let p0_moved = Xform { pos: Vec3::new(10.0, 0.0, 5.0), rot: Mat3::IDENTITY };
+        if let Some(inst) = doc.dom.get_by_ref_mut(p0) {
+            inst.properties.insert(ustr("CFrame"), Variant::CFrame(p0_moved.to_cframe()));
+        }
+        doc.mark_prop(p0, ustr("CFrame"));
+
+        assert!(sync.after_frame(&mut doc));
+
+        let Some(Variant::CFrame(p1_cf)) = doc.prop(p1, "CFrame") else {
+            panic!("Part1 CFrame missing");
+        };
+        let p1_after = Xform::from_cframe(&p1_cf);
+        let expected_p1 = Vec3::new(13.0, 1.0, 3.0);
+        assert!(
+            (p1_after.pos - expected_p1).length() < 1e-4,
+            "WeldConstraint did not preserve CFrame0 offset: got {:?}, expected {:?}",
+            p1_after.pos,
+            expected_p1
+        );
+
+        let Some(Variant::CFrame(p2_cf)) = doc.prop(p2, "CFrame") else {
+            panic!("Part2 CFrame missing");
+        };
+        let p2_after = Xform::from_cframe(&p2_cf);
+        let expected_p2 = Vec3::new(13.0, 5.0, 3.0);
+        assert!(
+            (p2_after.pos - expected_p2).length() < 1e-4,
+            "Downstream WeldConstraint did not preserve relative offset: got {:?}, expected {:?}",
+            p2_after.pos,
+            expected_p2
+        );
+    }
+
+    #[test]
+    fn motor6d_and_bone_transform_do_not_dirty_document() {
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let ws = doc.workspace().expect("workspace");
+
+        let p0 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Root")
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let p1 = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("Limb")
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let motor = doc.dom.insert(
+            p0,
+            rbx_dom_weak::InstanceBuilder::new("Motor6D")
+                .with_name("Hip")
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("C1", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let bone = doc.dom.insert(
+            p0,
+            rbx_dom_weak::InstanceBuilder::new("Bone")
+                .with_name("SpineBone"),
+        );
+
+        let mut sync = EditSync::default();
+        let _ = sync.take(&mut doc);
+
+        // Mutating Motor6D.Transform and Bone.Transform must NOT dirty the document,
+        // while Motor6D.Transform still solves Part1.CFrame for the Edit viewport.
+        let posed = Xform { pos: Vec3::new(0.0, 2.5, 0.0), rot: Mat3::IDENTITY };
+        if let Some(inst) = doc.dom.get_by_ref_mut(motor) {
+            inst.properties.insert(ustr("Transform"), Variant::CFrame(posed.to_cframe()));
+        }
+        doc.mark_prop(motor, ustr("Transform"));
+        doc.mark_prop(bone, ustr("Transform"));
+
+        assert!(
+            !sync.after_frame(&mut doc),
+            "Motor6D.Transform and Bone.Transform must not mark document touched"
+        );
+
+        let Some(Variant::CFrame(p1_cf)) = doc.prop(p1, "CFrame") else {
+            panic!("Part1 CFrame missing");
+        };
+        let p1_after = Xform::from_cframe(&p1_cf);
+        assert!(
+            (p1_after.pos - posed.pos).length() < 1e-4,
+            "Motor6D.Transform should still solve Part1.CFrame: got {:?}, expected {:?}",
+            p1_after.pos,
+            posed.pos
+        );
+
+        // Persistent properties on Motor6D and Bone must still dirty the document.
+        doc.mark_prop(motor, ustr("C0"));
+        assert!(sync.after_frame(&mut doc), "Motor6D.C0 should mark touched");
+
+        doc.mark_prop(bone, ustr("CFrame"));
+        assert!(sync.after_frame(&mut doc), "Bone.CFrame should mark touched");
     }
 }

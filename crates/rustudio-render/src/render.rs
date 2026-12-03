@@ -3941,6 +3941,9 @@ pub struct Renderer {
     pending_free_textures: Vec<egui::TextureId>,
     st: StaticLayout,
     occlusion: crate::occlusion::OcclusionBuffer,
+    occlusion_cache_key: Option<([u32; 16], u64, u64, u32)>,
+    last_had_highlights: bool,
+    last_had_adorn: bool,
     pending: usize,
     pending_at: Option<Instant>,
     /// Last static rebuild / quiet-part scan (both rate-limited).
@@ -4857,6 +4860,9 @@ impl Renderer {
             pending_free_textures: Vec::new(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
+            occlusion_cache_key: None,
+            last_had_highlights: false,
+            last_had_adorn: false,
             pending: 0,
             pending_at: None,
             last_rebuild: Instant::now(),
@@ -6172,8 +6178,23 @@ impl Renderer {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
                 .create_view(&Default::default())
         };
-        let see_view = tex("viewport-see-through", scene_hdr_alpha_format(&self.caps), samples,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+        let see_view = if viewport.see.linear {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("viewport-see-through-dummy"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: scene_hdr_alpha_format(&self.caps),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        } else {
+            tex("viewport-see-through", scene_hdr_alpha_format(&self.caps), samples,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default())
+        };
         let see_encode_bg = viewport.see.bind(device, &msaa_view);
         let see_decode_bg = viewport.see.bind(device, &see_view);
         let depth = tex(
@@ -6338,6 +6359,7 @@ impl Renderer {
     /// Highlights over the finished image (highlight.rs): each one's parts
     /// as drawn this frame (their deformed / clothed meshes included).
     pub fn draw_highlights(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDraw]) {
+        self.last_had_highlights = !list.is_empty();
         if list.is_empty() {
             return;
         }
@@ -6372,6 +6394,7 @@ impl Renderer {
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
     /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        self.last_had_adorn = !list.is_empty();
         if list.is_empty() {
             return;
         }
@@ -6597,51 +6620,64 @@ impl Renderer {
         scratch.clear_for_frame();
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
-        if occlusion_enabled {
-            let _occ_scope = rustudio_core::bench::scope("r_occlusion");
-            let dyn_occluders = &mut scratch.dyn_occluders;
-            for r in &self.dyn_occluders {
-                let Some(item) = self.items.get(r) else { continue };
-                for d in &item.draws {
-                    if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
-                        continue;
-                    }
-                    let mslot = mesh_slot(d);
-                    let Some(m) = self.meshes.get(mslot) else { continue };
-                    if m.storage || m.cull == Some(false) {
-                        continue;
-                    }
-                    let Some((olo, ohi)) = m.occluder else { continue };
-                    let raw = to_raw(d, item.bias);
-                    if !raw_is_solid_occluder(&raw) {
-                        continue;
-                    }
-                    if let Some(ob) = crate::occlusion::OccluderBox::from_part(
-                        u32::MAX,
-                        raw.r0,
-                        raw.r1,
-                        raw.r2,
-                        [raw.size[0], raw.size[1], raw.size[2]],
-                        olo,
-                        ohi,
-                    ) {
-                        dyn_occluders.push(ob);
+        let total_scene_batches = self.st.batches.len() + self.per_frame.len() + self.terrain_chunks.len();
+        if occlusion_enabled && total_scene_batches >= 32 {
+            let occ_key = (
+                frame.cull_view_proj.to_cols_array().map(f32::to_bits),
+                self.caster_gen,
+                self.dyn_caster_gen,
+                draw_distance.to_bits(),
+            );
+            if self.occlusion_cache_key != Some(occ_key) {
+                let _occ_scope = rustudio_core::bench::scope("r_occlusion");
+                let dyn_occluders = &mut scratch.dyn_occluders;
+                for r in &self.dyn_occluders {
+                    let Some(item) = self.items.get(r) else { continue };
+                    for d in &item.draws {
+                        if !shows(d) || pass_of(d) != Some(Pass::Opaque) || d.alpha < 0.999 {
+                            continue;
+                        }
+                        let mslot = mesh_slot(d);
+                        let Some(m) = self.meshes.get(mslot) else { continue };
+                        if m.storage || m.cull == Some(false) {
+                            continue;
+                        }
+                        let Some((olo, ohi)) = m.occluder else { continue };
+                        let raw = to_raw(d, item.bias);
+                        if !raw_is_solid_occluder(&raw) {
+                            continue;
+                        }
+                        if let Some(ob) = crate::occlusion::OccluderBox::from_part(
+                            u32::MAX,
+                            raw.r0,
+                            raw.r1,
+                            raw.r2,
+                            [raw.size[0], raw.size[1], raw.size[2]],
+                            olo,
+                            ohi,
+                        ) {
+                            dyn_occluders.push(ob);
+                        }
                     }
                 }
+                let st_raw = &self.st.raw;
+                self.occlusion.build(
+                    frame.cull_view_proj,
+                    cam,
+                    &planes,
+                    draw_distance,
+                    &self.st.occluders,
+                    &self.st.occluder_cells,
+                    |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
+                    dyn_occluders,
+                );
+                self.occlusion_cache_key = Some(occ_key);
             }
-            let st_raw = &self.st.raw;
-            self.occlusion.build(
-                frame.cull_view_proj,
-                cam,
-                &planes,
-                draw_distance,
-                &self.st.occluders,
-                &self.st.occluder_cells,
-                |slot| st_raw.get(slot as usize).is_some_and(raw_is_solid_occluder),
-                dyn_occluders,
-            );
         } else {
-            self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
+            self.occlusion_cache_key = None;
+            if self.occlusion.is_active() {
+                self.occlusion.build(frame.cull_view_proj, cam, &planes, draw_distance, &[], &[], |_| false, &[]);
+            }
         }
 
         let r_scope = rustudio_core::bench::scope("r_static_cull");
@@ -7014,6 +7050,7 @@ impl Renderer {
         let sun_due = if let (true, Some(sun)) = (shadows_on, self.sun.as_mut()) {
             let due = sun.plan(&frame.sun_cascades, scene_gen, self.dyn_caster_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || grass_cam_moved || skin_active);
             if due.iter().any(|&d| d) {
+                sun.ensure_temp_targets(device, &frame.sun_cascades, &due);
                 sun.upload(queue, &frame.sun_cascades);
             }
             due
@@ -7742,14 +7779,13 @@ impl Renderer {
                 overlay: &viewport.see_pipes.overlay,
             }
         } else {
-            let (transparent, transparent_culled) = match frame.quality
-                .filter(|profile| profile.detail() < 2.0)
-                .zip(viewport.transparent_low.as_ref())
+            let low_detail_tier = frame.quality.map_or(globals.perf[0] < 0.5, |profile| profile.detail() < 2.0);
+            let low_shadowed = usize::from(shadows_on && frame.quality.map_or(true, |profile| profile.shadow_tile_divisor() != 0));
+            let (transparent, transparent_culled) = match low_detail_tier
+                .then_some(viewport.transparent_low.as_ref())
+                .flatten()
             {
-                Some((profile, pipes)) => {
-                    let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
-                    (&pipes[shadowed][1], &pipes[shadowed][0])
-                }
+                Some(pipes) => (&pipes[low_shadowed][1], &pipes[low_shadowed][0]),
                 None => (&viewport.transparent, &viewport.transparent_culled),
             };
             SeePipesRef {
@@ -7846,6 +7882,26 @@ impl Renderer {
                 }
             }
         };
+        let ssao_on = !self.caps.is_powervr()
+            && frame.globals.ssao[3] >= 0.5
+            && frame.quality.map_or_else(
+                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
+                |profile| profile.ssao(),
+            );
+        let pfx_depth_tier = !(self.last_postfx.raw_debug || self.last_postfx.terrain_capture_id)
+            && !self.last_postfx.is_ortho
+            && self.last_postfx.post_fx_tier >= 3;
+        let need_dof = pfx_depth_tier && (self.last_postfx.dof[2] > 0.0 || self.last_postfx.dof[3] > 0.0);
+        let sr_on = pfx_depth_tier
+            && self.last_postfx.sun_rays_enabled
+            && self.last_postfx.sun_rays_intensity > 0.0;
+        let keep_depth = ssao_on
+            || self.defer_postfx
+            || self.last_had_highlights
+            || self.last_had_adorn
+            || has_glass
+            || need_dof
+            || sr_on;
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool, resolve: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
@@ -7862,8 +7918,8 @@ impl Renderer {
                     view: &target.depth,
                     depth_ops: Some(wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load },
-                        // Kept: the world GUI pass tests against it (round 23).
-                        store: wgpu::StoreOp::Store,
+                        // Discard depth on the final scene pass when no subsequent pass reads it.
+                        store: if last && !keep_depth { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     }),
                     stencil_ops: None,
                 }),
@@ -7945,16 +8001,18 @@ impl Renderer {
 
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
-            let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0)
-                .zip(viewport.opaque_low.as_ref());
+            let low_opaque = frame.quality
+                .map_or(globals.perf[0] < 0.5, |profile| profile.detail() < 2.0)
+                .then_some(viewport.opaque_low.as_ref())
+                .flatten();
+            let low_opaque_shadowed = usize::from(shadows_on && frame.quality.map_or(true, |profile| profile.shadow_tile_divisor() != 0));
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = viewport.opaque_plain.is_some() && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), plain_ok: bool, low_ok: bool| {
                 let culls_back = self.culls_back(key.0);
-                if let Some((profile, pipes)) = low_opaque.filter(|_| low_ok) {
-                    let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
-                    return &pipes[shadowed][usize::from(!culls_back)];
+                if let Some(pipes) = low_opaque.filter(|_| low_ok) {
+                    return &pipes[low_opaque_shadowed][usize::from(!culls_back)];
                 }
                 // (texture mode 0 and no glass, water or ForceField kind:
                 // the paths opaque_plain leaves out)
@@ -8038,7 +8096,7 @@ impl Renderer {
                 if !visible_solid.is_empty() || !visible_grass.is_empty() {
                     visible_solid.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                     visible_grass.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-                    let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
+                    let use_low = globals.perf[0] < 1.5;
                     pass.set_bind_group(1, &self.terrain_bg, &[]);
                     if !visible_solid.is_empty() {
                         let terrain = if use_low {
@@ -8329,12 +8387,7 @@ impl Renderer {
         // SSAO, then its multiply into the scene.
         // Performance > Ambient occlusion Off skips both (a full-resolution
         // pass on a weak chip).
-        if !self.caps.is_powervr()
-            && frame.globals.ssao[3] >= 0.5
-            && frame.quality.map_or_else(
-                || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
-                |profile| profile.ssao(),
-            ) {
+        if ssao_on {
             // On Android SSAO_FAST_APPLY uses direct multiplicative blending without
             // sampling scene_copy, eliminating a full-screen HDR copy every frame.
             if !cfg!(target_os = "android") {

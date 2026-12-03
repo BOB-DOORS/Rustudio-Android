@@ -985,21 +985,21 @@ fn subtype_str(n: &Node) -> String {
 fn mat4_to_rot_pos(m: DMat4) -> (glam::Mat3, Vec3) {
     let raw_pos = m.w_axis.truncate().as_vec3();
     let pos = if raw_pos.is_finite() { raw_pos } else { Vec3::ZERO };
-    let x = m.x_axis.truncate().normalize_or_zero().as_vec3();
-    let y = m.y_axis.truncate().normalize_or_zero().as_vec3();
-    let z = m.z_axis.truncate().normalize_or_zero().as_vec3();
+    let x_d = m.x_axis.truncate().normalize_or_zero();
+    let y_raw = m.y_axis.truncate();
+    let y_d = (y_raw - x_d * y_raw.dot(x_d)).normalize_or_zero();
+    let x = x_d.as_vec3();
+    let y = y_d.as_vec3();
     let rot = if x.is_finite()
         && y.is_finite()
-        && z.is_finite()
-        && x.length_squared() > 1e-6
-        && y.length_squared() > 1e-6
-        && z.length_squared() > 1e-6
+        && x.length_squared() > 0.5
+        && y.length_squared() > 0.5
     {
-        let candidate = glam::Mat3::from_cols(x, y, z);
-        if candidate.determinant() < 0.0 {
-            glam::Mat3::from_cols(x, y, -z)
+        let z = x.cross(y).normalize_or_zero();
+        if z.is_finite() && z.length_squared() > 0.5 {
+            glam::Mat3::from_cols(x, y, z)
         } else {
-            candidate
+            glam::Mat3::IDENTITY
         }
     } else {
         glam::Mat3::IDENTITY
@@ -1494,6 +1494,20 @@ pub fn import_with_base_dir(
                     .collect()
             })
             .unwrap_or_default();
+        if pre_stack.is_empty() {
+            let mut roots: Vec<i64> = by_id
+                .iter()
+                .filter(|&(&id, n)| {
+                    n.name == "Model"
+                        && !parent.get(&id).is_some_and(|p| *p != 0 && is(*p, "Model"))
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            roots.sort_unstable();
+            for id in roots.into_iter().rev() {
+                pre_stack.push((id, DMat4::IDENTITY));
+            }
+        }
         let mut pre_vis: HashSet<i64> = HashSet::new();
         while let Some((id, parent_m)) = pre_stack.pop() {
             if !pre_vis.insert(id) {
@@ -1773,6 +1787,7 @@ pub fn import_with_base_dir(
             }
             let mut per_geo_clusters: Vec<Vec<RawCluster>> = Vec::with_capacity(geo_chunks.len());
             let mut bone_link_xform: HashMap<i64, DMat4> = HashMap::new();
+            let mut fallback_mesh_delta: Option<DMat4> = None;
             let mut bone_order: Vec<i64> = Vec::new();
             let mut bone_set: HashSet<i64> = HashSet::new();
 
@@ -1814,7 +1829,13 @@ pub fn import_with_base_dir(
                         let transform_mesh = parse_mat4(cl_node.child("Transform"));
                         let effective_link = match (transform_link, transform_mesh) {
                             (Some(tl), Some(tm)) if tm.determinant().abs() > 1e-12 => {
-                                Some(mesh_world_geo * tm.inverse() * tl)
+                                let delta = mesh_world_geo * tm.inverse();
+                                if delta.is_finite() {
+                                    fallback_mesh_delta.get_or_insert(delta);
+                                    Some(delta * tl)
+                                } else {
+                                    Some(tl)
+                                }
                             }
                             (Some(tl), _) => Some(tl),
                             _ => None,
@@ -1915,7 +1936,12 @@ pub fn import_with_base_dir(
                     let bind_fbx = bone_link_xform
                         .get(&b_id)
                         .copied()
-                        .or_else(|| model_world.get(&b_id).copied())
+                        .or_else(|| {
+                            model_world.get(&b_id).copied().map(|w| match fallback_mesh_delta {
+                                Some(delta) => delta * w,
+                                None => w,
+                            })
+                        })
                         .unwrap_or(DMat4::IDENTITY);
                     let (rot, pos) = mat4_to_rot_pos(to_roblox * bind_fbx);
                     fbx_bones.push(FbxBone {
@@ -1939,7 +1965,12 @@ pub fn import_with_base_dir(
                         let b_u16 = b_idx as u16;
                         for (&v_idx, &w) in cl.indexes.iter().zip(cl.weights.iter()) {
                             if v_idx >= 0 && w.is_finite() && w > 0.0 {
-                                cp_infs.entry(v_idx as usize).or_default().push((b_u16, w as f32));
+                                let list = cp_infs.entry(v_idx as usize).or_default();
+                                if let Some(existing) = list.iter_mut().find(|(b, _)| *b == b_u16) {
+                                    existing.1 += w as f32;
+                                } else {
+                                    list.push((b_u16, w as f32));
+                                }
                             }
                         }
                     }
@@ -3668,5 +3699,63 @@ Connections: {
         let mut nasty = String::from("; FBX 7.4.0\n");
         nasty.push_str(&",".repeat(50_000));
         assert!(parse(nasty.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn negative_scale_mirrored_skinned_fbx_without_root_scene_link() {
+        // Mirrored Lcl Scaling (-1, 1, 1) on a skinned mesh + unweighted parent bone
+        // with NO explicit C: "OO", root_id, 0 connection: must flip winding, keep
+        // right-handed orthonormal bone rotations (det = +1), and resolve parent hierarchy.
+        let ascii = r#"; FBX 7.4.0 project file
+Objects: {
+    Geometry: 10, "Geometry::Mirrored", "Mesh" {
+        Vertices: *9 { a: 0,0,0, 100,0,0, 0,100,0 }
+        PolygonVertexIndex: *3 { a: 0, 1, -3 }
+    }
+    Model: 20, "Model::Mirrored", "Mesh" {
+        Properties70: {
+            P: "Lcl Scaling", "Lcl Scaling", "", "A", -1.0, 1.0, 1.0
+        }
+    }
+    Model: 30, "Model::RootBone", "LimbNode" {
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 0.0, 50.0, 0.0
+        }
+    }
+    Model: 31, "Model::ChildBone", "LimbNode" {
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 0.0, 50.0, 0.0
+        }
+    }
+    Deformer: 40, "Deformer::Skin", "Skin" {}
+    Deformer: 50, "SubDeformer::Cluster", "Cluster" {
+        Indexes: *3 { a: 0, 1, 2 }
+        Weights: *3 { a: 1.0, 1.0, 1.0 }
+        Transform: *16 { a: -1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }
+        TransformLink: *16 { a: -1,0,0,0, 0,1,0,0, 0,0,1,0, 0,100,0,1 }
+    }
+}
+Connections: {
+    C: "OO", 10, 20
+    C: "OO", 31, 30
+    C: "OO", 40, 10
+    C: "OO", 50, 40
+    C: "OO", 31, 50
+}
+"#;
+        let nodes = import(ascii.as_bytes()).unwrap();
+        let mesh_node = nodes.iter().find(|n| n.name == "Mirrored").unwrap();
+        let g = mesh_node.mesh.as_ref().unwrap();
+        assert_eq!(g.positions.len(), 3);
+        let skin = mesh_node.skin.as_ref().unwrap();
+        assert_eq!(skin.bones.len(), 2, "unweighted RootBone must be included via model_parent_id fallback");
+        assert_eq!(skin.bones[0].name, "RootBone");
+        assert_eq!(skin.bones[1].name, "ChildBone");
+        assert_eq!(skin.bones[1].parent, Some(0));
+        for b in &skin.bones {
+            assert!((b.rot.determinant() - 1.0).abs() < 1e-4, "bone {} rot must be right-handed, det={}", b.name, b.rot.determinant());
+        }
+        assert!((skin.bones[0].pos - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-4, "RootBone pos {:?}", skin.bones[0].pos);
+        assert!((skin.bones[1].pos - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4, "ChildBone pos {:?}", skin.bones[1].pos);
     }
 }

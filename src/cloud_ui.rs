@@ -956,6 +956,15 @@ impl CloudUi {
         self.jobs > 0 || self.live.as_ref().is_some_and(|v| v.document_id.is_none())
     }
 
+    /// Returns the cached list of Roblox groups if already fetched and non-empty.
+    pub fn cached_groups(&self) -> Option<&[GroupInfo]> {
+        self.groups
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+
     /// The API for a job: the session's (a downloader copy, so the account
     /// lock isn't held), or the self-test's mock.
     fn factory(&self, client: Option<rustudio_core::assets::SharedClient>) -> ApiFactory {
@@ -5548,15 +5557,30 @@ impl Editor {
         if !self.cloud.settings_open {
             return;
         }
-        let origin = self.game.doc.cloud.clone();
-        if let Some(o) = &origin {
-            if self.cloud.exp_settings.loaded_universe != Some(o.universe_id) {
-                self.cloud.exp_settings.name = o.experience.clone();
+        let origin = self.game.doc.cloud.clone().or_else(|| {
+            self.cloud
+                .live
+                .as_ref()
+                .filter(|l| l.document_id == Some(self.game.doc.id))
+                .and_then(|l| l.origin.clone())
+        });
+        let effective_universe_id = origin
+            .as_ref()
+            .map(|o| o.universe_id)
+            .filter(|&u| u > 0)
+            .or_else(|| self.live_team_create_ids().map(|(u, _)| u).filter(|&u| u > 0));
+        if let Some(u) = effective_universe_id {
+            if self.cloud.exp_settings.loaded_universe != Some(u) {
+                let fallback_name = origin
+                    .as_ref()
+                    .map(|o| o.experience.clone())
+                    .unwrap_or_default();
+                self.cloud.exp_settings.name = fallback_name.clone();
                 self.cloud.exp_settings.description.clear();
                 self.cloud.exp_settings.playable_devices.clear();
                 self.cloud.exp_settings.studio_access_to_apis = false;
                 self.cloud.exp_settings.cloud_avatar_type = None;
-                self.fetch_universe_config(o.universe_id, &o.experience);
+                self.fetch_universe_config(u, &fallback_name);
             }
         }
 
@@ -5879,13 +5903,44 @@ impl Editor {
                                         SettingsTab::Security => {
                                             ui.label(RichText::new("Roblox API Access").strong().size(14.0));
                                             ui.add_space(6.0);
-                                            if origin.is_some() {
+                                            if effective_universe_id.is_some() {
                                                 ui.add_enabled_ui(!busy_cfg, |ui| {
-                                                    ui.checkbox(
-                                                        &mut self.cloud.exp_settings.studio_access_to_apis,
-                                                        "Enable Studio Access to API Services",
-                                                    );
+                                                    egui::Frame::new()
+                                                        .fill(pal.card)
+                                                        .stroke(egui::Stroke::new(1.0, pal.border))
+                                                        .corner_radius(6.0)
+                                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                                        .show(ui, |ui| {
+                                                            ui.scope(|ui| {
+                                                                let w = &mut ui.style_mut().visuals.widgets;
+                                                                w.noninteractive.bg_stroke =
+                                                                    egui::Stroke::new(1.25, pal.text_muted);
+                                                                w.noninteractive.bg_fill = pal.panel_alt;
+                                                                w.noninteractive.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.text_muted);
+                                                                w.inactive.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.text_muted);
+                                                                w.inactive.bg_fill = pal.panel_alt;
+                                                                w.inactive.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.accent);
+                                                                w.hovered.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.accent);
+                                                                w.hovered.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.accent);
+                                                                w.active.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.accent);
+                                                                w.active.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.text_on_accent);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.studio_access_to_apis,
+                                                                    RichText::new("Enable Studio Access to API Services")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
+                                                            });
+                                                        });
                                                 });
+                                                ui.add_space(4.0);
                                                 ui.label(
                                                     RichText::new("Controls studioAccessToApisAllowed on Roblox for DataStore and API access in Studio.")
                                                         .small()
@@ -6099,7 +6154,7 @@ impl Editor {
                 ui.separator();
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if origin.is_some()
+                    if effective_universe_id.is_some()
                         && ui
                             .add_enabled(!busy_cfg, egui::Button::new("Reload").min_size(egui::vec2(64.0, 28.0)))
                             .clicked()
@@ -6134,8 +6189,8 @@ impl Editor {
                                     && !self.cloud.exp_settings.name.trim().is_empty()
                             }
                             SettingsTab::Security => {
-                                if origin.is_some() {
-                                    self.cloud.exp_settings.loaded_ok && !busy_cfg
+                                if effective_universe_id.is_some() {
+                                    !busy_cfg
                                 } else {
                                     !is_playing
                                 }
@@ -6153,7 +6208,7 @@ impl Editor {
                             match self.cloud.exp_settings.tab {
                                 SettingsTab::BasicInfo => save_basic_info = true,
                                 SettingsTab::Security => {
-                                    if origin.is_some() {
+                                    if effective_universe_id.is_some() {
                                         save_security_api = true;
                                     } else {
                                         close_requested = true;
@@ -6184,8 +6239,12 @@ impl Editor {
         }
 
         if reload_cfg {
-            if let Some(o) = &origin {
-                self.fetch_universe_config(o.universe_id, &o.experience);
+            if let Some(u) = effective_universe_id {
+                let fallback_name = origin
+                    .as_ref()
+                    .map(|o| o.experience.clone())
+                    .unwrap_or_else(|| self.cloud.exp_settings.name.clone());
+                self.fetch_universe_config(u, &fallback_name);
             }
         }
         if save_basic_info && self.cloud.exp_settings.loaded_ok {
@@ -6241,9 +6300,8 @@ impl Editor {
                 }
             }
         }
-        if save_security_api && self.cloud.exp_settings.loaded_ok {
-            if let Some(o) = &origin {
-                let u = o.universe_id;
+        if save_security_api {
+            if let Some(u) = effective_universe_id {
                 let allow = self.cloud.exp_settings.studio_access_to_apis;
                 let patch = serde_json::json!({
                     "studioAccessToApisAllowed": allow,

@@ -5815,7 +5815,8 @@ impl RustudioApp {
         // phone, where no pointer hovers, a still editor's few frames a
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
-        const IDLE_PAUSE_S: f32 = 0.25;
+        // Periodic idle wakeups (e.g. 100 ms plugin idle poll) are not active frame pacing.
+        const IDLE_PAUSE_S: f32 = 0.055;
         let continuous = ed.game.play.is_some() || ctx.requested_repaint_last_pass();
         let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
         if dt > 0.0 && !is_idle_gap && dt < 2.0 {
@@ -5848,7 +5849,7 @@ impl RustudioApp {
                     let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
-                    if ed.game.doc.revision != rev_before {
+                    if ed.game.doc.revision != rev_before && (ed.plugin_ui.has_queued_input() || !ed.plugins.is_idle()) {
                         ctx.request_repaint();
                     }
                 }
@@ -6166,7 +6167,7 @@ impl RustudioApp {
                 });
             let mr = menu_resp.response.rect;
             ui.painter().hline(mr.x_range(), mr.max.y, egui::Stroke::new(1.0, theme::current().divider));
-            egui::Panel::top("testbar")
+            let testbar_resp = egui::Panel::top("testbar")
                 .frame(
                     egui::Frame::new()
                         .fill(theme::current().chrome)
@@ -6176,6 +6177,10 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
+            if hide_ribbon_for_kb || ed.ui.ribbon_collapsed {
+                let tbr = testbar_resp.response.rect;
+                ui.painter().hline(tbr.x_range(), tbr.max.y, egui::Stroke::new(1.0, theme::current().divider));
+            }
             if !hide_ribbon_for_kb && !ed.ui.ribbon_collapsed {
                 let toolbar_resp = egui::Panel::top("toolbar")
                     .frame(
@@ -6189,51 +6194,6 @@ impl RustudioApp {
                     });
                 let tr = toolbar_resp.response.rect;
                 ui.painter().hline(tr.x_range(), tr.max.y, egui::Stroke::new(1.0, theme::current().divider));
-                // Centered pull-tab chevron handle along the bottom edge of the ribbon.
-                let handle_interactable = !ed.is_modal_open(&ctx);
-                let handle_pos = egui::pos2(tr.center().x - 32.0, tr.max.y - 1.0);
-                egui::Area::new(egui::Id::new("toolbar_collapse_handle"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(handle_pos)
-                    .movable(false)
-                    .constrain(false)
-                    .interactable(handle_interactable)
-                    .show(&ctx, |ui| {
-                        let (hit_rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 24.0), egui::Sense::click());
-                        let resp = resp.on_hover_text("Hide Toolbar");
-                        let pal = theme::current();
-                        let pill_rect = egui::Rect::from_min_size(
-                            egui::pos2(hit_rect.center().x - 28.0, hit_rect.min.y),
-                            egui::vec2(56.0, 16.0),
-                        );
-                        let rounding = egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
-                        let fill = if resp.is_pointer_button_down_on() {
-                            pal.tab_active
-                        } else if resp.hovered() {
-                            pal.hover
-                        } else {
-                            pal.chrome
-                        };
-                        ui.painter().rect_filled(pill_rect, rounding, fill);
-                        ui.painter().rect_stroke(
-                            pill_rect,
-                            rounding,
-                            egui::Stroke::new(1.0, pal.divider),
-                            egui::StrokeKind::Inside,
-                        );
-                        let icon_rect = egui::Rect::from_center_size(pill_rect.center(), egui::vec2(12.0, 12.0));
-                        rustudio_engine::ti::paint(
-                            ui.painter(),
-                            icon_rect,
-                            "chevron-up",
-                            if resp.hovered() { pal.text } else { pal.text_dim },
-                        );
-                        if resp.clicked() {
-                            ed.ui.ribbon_collapsed = true;
-                            ctx.request_repaint();
-                        }
-                        ed.game.touch.zones.ui.push(hit_rect);
-                    });
                 #[cfg(target_os = "android")]
                 {
                     let tb_rect = toolbar_resp.response.rect;
@@ -6619,17 +6579,19 @@ impl RustudioApp {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
         // Sync live DockWidgetPluginGui titles into any floating plugin windows.
-        let plugin_titles: Vec<(Tab, String)> = self
-            .mobile_windows
-            .windows()
-            .iter()
-            .filter_map(|w| match w.tab {
-                Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
-                _ => None,
-            })
-            .collect();
-        for (tab, title) in plugin_titles {
-            self.mobile_windows.set_title(&tab, title);
+        if self.mobile_windows.windows().iter().any(|w| matches!(w.tab, Tab::Plugin(_))) {
+            let plugin_titles: Vec<(Tab, String)> = self
+                .mobile_windows
+                .windows()
+                .iter()
+                .filter_map(|w| match w.tab {
+                    Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
+                    _ => None,
+                })
+                .collect();
+            for (tab, title) in plugin_titles {
+                self.mobile_windows.set_title(&tab, title);
+            }
         }
         let mobile_actions = {
             let mut viewer = Viewer { ed: &mut self.ed, window: None, windows: &windows };
@@ -6675,6 +6637,14 @@ impl RustudioApp {
             }
 
         });
+        if self.ed.ui.studio_settings.open {
+            if let Some(r) = self.ed.ui.studio_settings.rect {
+                self.ed.mobile_drag_rects.push(egui::Rect::from_min_max(
+                    r.min,
+                    egui::Pos2::new(r.max.x, (r.min.y + 36.0).min(r.max.y)),
+                ));
+            }
+        }
         if let Some(sr) = self.ed.scripts.portrait_slider_rect {
             self.ed.mobile_drag_rects.push(sr);
         }
@@ -6897,6 +6867,17 @@ impl RustudioApp {
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
         let _ = ed;
+        if !self.ed.game.play_game_input() && self.ed.ui.studio_settings.open {
+            if let Some(r) = self.ed.ui.studio_settings.rect {
+                let title_bar = egui::Rect::from_min_max(
+                    r.min,
+                    egui::Pos2::new(r.max.x, (r.min.y + 36.0).min(r.max.y)),
+                );
+                if !self.ed.game.touch.zones.direct_drag.contains(&title_bar) {
+                    self.ed.game.touch.zones.direct_drag.push(title_bar);
+                }
+            }
+        }
         let end_modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), end_modal_open));
         rustudio_engine::touch_input::set_modal_open(end_modal_open);

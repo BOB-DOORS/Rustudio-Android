@@ -516,7 +516,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     .map(|i| i.children().iter().filter(|c| d.class_of(**c).as_deref() == Some("Player")).count())
                     .unwrap_or(1)
             };
-            one(Value::Integer(n as i64))
+            one(Value::Integer(n as mlua::Integer))
         }
         "GetPlayerFromCharacter" | "getPlayerFromCharacter" | "playerFromCharacter" => {
             let found = opt_inst(&arg(args, 1)).and_then(|ch| {
@@ -859,7 +859,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         .unwrap_or(0) as i64
                 }
             };
-            Ok(Some(Value::Integer(idx)))
+            Ok(Some(Value::Integer(idx as mlua::Integer)))
         }
         ("TextChannel", "DirectChatRequester") => Ok(Some(lua_prop(lua, r, key)?.unwrap_or(Value::Nil))),
         ("TextChannel", "IsDefaultTextChannel") => {

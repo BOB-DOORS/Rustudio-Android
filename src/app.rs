@@ -6682,8 +6682,9 @@ impl RustudioApp {
             std::mem::take(d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("rustudio_modal_direct_drag")))
         });
         self.ed.mobile_drag_rects.extend(modal_drag_rects);
-        self.ed.game.touch.zones.direct_drag.clear();
-        if !self.ed.game.play_game_input() {
+        if self.ed.game.play_game_input() {
+            self.ed.game.touch.zones.direct_drag.clear();
+        } else {
             self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
         }
         self.reset_document_tabs();
@@ -6803,8 +6804,7 @@ impl RustudioApp {
             crate::plugin_host::widgets_ui::set_dock_area(dock_rect);
             let (dock, panels, mobile_windows) = (&self.dock, &self.panels, &self.mobile_windows);
             self.ed.plugin_ui_note_open(|t| {
-                panels.locate(dock, t).is_some()
-                    || mobile_windows.windows().iter().any(|w| !w.minimized && w.tab == *t)
+                panels.locate(dock, t).is_some() || mobile_windows.contains_tab(t)
             });
             // Float widgets' windows sized so their content is Studio's client area.
             for (tab, size) in self.ed.plugin_float_fixes() {
@@ -7305,8 +7305,11 @@ impl RustudioApp {
                 .iter()
                 .any(|w| w.tab == Tab::AnimEditor && w.minimized)
             {
+                // Plugin Mode has no edge minimize rails: minimizing RuANIMATOR
+                // collapses it back into the Exit-pill RuANIMATOR toggle.
                 let id = crate::mobile_windows::window_id_for_tab(&Tab::AnimEditor);
                 self.mobile_windows.restore(&id);
+                self.ed.plugin_mode_ruanim_open = Some(false);
             }
         }
 
@@ -7348,9 +7351,7 @@ impl RustudioApp {
 
         {
             let mobile_windows = &self.mobile_windows;
-            self.ed.plugin_ui_note_open(|t| {
-                mobile_windows.windows().iter().any(|w| !w.minimized && w.tab == *t)
-            });
+            self.ed.plugin_ui_note_open(|t| mobile_windows.contains_tab(t));
             for (tab, size) in self.ed.plugin_float_fixes() {
                 if self.mobile_windows.contains_tab(&tab) {
                     self.mobile_windows.set_size(&tab, size, dock_rect);
@@ -7398,7 +7399,6 @@ impl RustudioApp {
             self.ed.mobile_window_rects.push(exit_r);
             self.ed.game.touch.zones.ui.push(exit_r);
         }
-        self.ed.game.touch.zones.direct_drag.clear();
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
 
         let ed = &mut self.ed;

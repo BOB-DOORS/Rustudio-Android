@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## v1.1.1 (2026-12-03)
+
+A stabilization, Android UX, Team Create, Plugin/Animator, and High-Graphics FPS release over `v1.1.0` (`versionCode 16842772`), including full **4-ABI Universal APK support (`arm64-v8a`, `x86_64`, `armeabi-v7a`, `x86`)**.
+
+### Team Create & Property Replication
+- Fixed collaborator camera spheres not updating in real time by matching both 32-bit `Int` and 64-bit `Int64` wire payloads for `Player.UserId`, `Collaborator.CurScriptLineNumber`, and `LiveEvent::Ready` DOM fallback.
+- Fixed `LocalScript` draft commits timing out after 60 seconds (`SendAtomicUpdateResponse` `Int`/`Int64` matching, empty `ScriptGuid` guard, automatic `ScriptGuid` generation on newly inserted scripts).
+- Fixed `LinearVelocity` and physics constraint properties not updating in Team Create by preserving explicit constraint properties during `create_props`, reporting unbound `Mark::Prop` edits, and adding safe `Int`<->`Float` wire coercions.
+- Hardened Properties panel editing (`active_edit_rendered_this_frame` preventing same-frame clobber, selection-change auto-commit including `CustomPhysicalProperties`, `UDim`/`UDim2`, and `Attachment.WorldPosition`/`WorldOrientation` routing to `CFrame`).
+
+### Playtest, Lighting & 3D Imports
+- Fixed equipped `Tool` child values despawning during Playtest by gating client `Equipped`/`Unequipped` notifications on replicated `Character` parentage, preserving handle-less `RequiresHandle` tools parented under `Character`, adopting direct `tool.Parent = character` equips, and gating native hotbar keybinds when CoreScripts handle Backpack.
+- Fixed Workspace lights (`PointLight`, `SpotLight`, `SurfaceLight`) not appearing on Custom + Medium/Low detail by wiring `voxel_lights` and `local_grid_light` uniformly across Parts and Terrain, adding native 3D wireframe light guides in edit mode, and auto-wrapping standalone lights in an anchored `Part`.
+- Fixed silent `.rbxm`/`.rbxmx` model import failures and invisible imported models with binary chunk salvage (`SIGN`/`HASH`/unsupported `PROP` types, BOM stripping), XML `ReadUnknown` fallback, extensionless SAF magic-byte sniffing, translucent placeholder boxes for failed `MeshPart` downloads, `FileMesh` rendering support, visible import-error modal, Start Page dismissal, and camera-relative placement.
+
+### Mobile UI, Modals, Plugins & Eclipse Animator
+- Fixed top ribbon overlap (`Plugins` / `File Sync`) with measured 3-zone flex layout, added a bottom-center collapsible toolbar chevron, and introduced the floating viewport tab-switcher dropdown (`[Icon] <Tab> ▾`) with dynamic per-tab Left/Right/Bottom floating icon rails.
+- Eliminated dark-scrim modal soft-locks on outside clicks across Android File Picker (`Choose Folder`), Crash Dialog, and Experience Settings using single-layer `egui::Modal` and `set_sublayer` popovers, with explicit SAF `ERR:` error surfacing.
+- Fixed RuANIMATOR and plugin clicks/dragging in both Normal Mode and Fullscreen Plugin Mode by restricting `EditorJoystick` strictly to `zones.joystick`, preserving `direct_drag` zones across viewport/timeline/floating-dock title bars, and hosting plugins + RuANIMATOR in draggable `MobileWindowManager` windows.
+- Fixed Eclipse Animator rig part movement with `Pending -> Press` ray preservation, `ConeHandleAdornment` Z-axis alignment, `ArcHandles` 360-degree ring hit-testing, Luau 200-register-safe `ADORN_H` helpers, and `BasePart.CFrame` root move propagation.
+
+### High-Graphics Raw-Quality FPS Optimizations
+- Zero visual quality downgrades or disabled post-processing: removed `dyn_caster_gen` from static-only `lshadow.key`, gated `SunShadows::plan` `turn` on `stale_dyn`, stabilized `trim_from` on cascades 1–3, added skinned-safe dynamic shadow & env-probe frustum culling, batched sun V-blur pass, merged `SeeThrough` into a single pass, packed `plain_ok` into 28-bit 32-bit-safe sort keys, O(1) `scene_lod`, and cached bind groups in `clouds.rs` and `world_gui.rs`.
 
 ### Android: 32-bit ABIs
 - **`armeabi-v7a` (armv7) and `x86` (i686) builds.** The universal APK now carries `lib/armeabi-v7a` and `lib/x86` beside `lib/arm64-v8a` and `lib/x86_64`. xbuild can't build them, so `tools/android/build-32bit.sh` compiles `librustudio_android.so` with the NDK directly and `tools/android/add_abi_libs.py` adds the libraries to the APK; CI got a `build-32bit` job and the universal-APK verification checks for both libraries.

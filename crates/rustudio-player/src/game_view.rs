@@ -714,6 +714,8 @@ impl Game {
                         d.color = [0, 1, 2].map(|c| sp.draw.color[c] * mul[c]);
                         if !alpha_forced {
                             d.alpha = sp.draw.alpha;
+                        } else if d.placeholder {
+                            d.alpha = sp.draw.alpha.min(0.55);
                         }
                         d.reflectance = sp.draw.reflectance;
                         d.cast_shadow = sp.draw.cast_shadow;
@@ -2464,12 +2466,7 @@ impl Game {
                 continue;
             };
             let (pos, rot, size) = if rustudio_core::doc::is_a(&hclass, "BasePart") {
-                let Some(xf) = self
-                    .scene
-                    .get(host)
-                    .map(|sp| sp.xf)
-                    .or_else(|| rustudio_core::doc::xform_of(&self.doc, host))
-                else {
+                let Some(xf) = self.scene.get(host).map(|sp| sp.xf) else {
                     continue;
                 };
                 let sz = match self.doc.prop(host, "Size") {
@@ -2478,6 +2475,21 @@ impl Game {
                 };
                 (xf.pos, xf.rot, sz)
             } else if rustudio_core::doc::is_a(&hclass, "Attachment") {
+                let in_ws = self.doc.workspace().is_some_and(|ws| {
+                    let mut cur = host;
+                    let mut ok = false;
+                    for _ in 0..64 {
+                        let Some(inst) = self.doc.dom.get_by_ref(cur) else { break };
+                        let p = inst.parent();
+                        if p == ws { ok = true; break; }
+                        if p == self.doc.dom.root_ref() || p == cur { break; }
+                        cur = p;
+                    }
+                    ok
+                });
+                if !in_ws {
+                    continue;
+                }
                 let Some(xf) = rustudio_core::attachment::world(&self.doc, host, true) else {
                     continue;
                 };
@@ -2625,7 +2637,9 @@ impl Game {
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
-        self.push_selected_light_guides(&mut lines);
+        if !playing {
+            self.push_selected_light_guides(&mut lines);
+        }
         let ppp = ctx.pixels_per_point();
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,

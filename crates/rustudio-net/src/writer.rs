@@ -360,13 +360,13 @@ pub(crate) fn encode_value(
             put_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
-        (0x12, PropValue::Int(v)) => out.extend_from_slice(
+        (0x12, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(
             &u16::try_from(*v)
                 .map_err(|_| "u16 property range")?
                 .to_le_bytes(),
         ),
         (0x12, PropValue::Raw(bytes)) if bytes.len() == 2 => out.extend_from_slice(bytes),
-        (0x22, PropValue::Int(v)) => put_varint(
+        (0x22, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(
             out,
             u64::try_from(*v).map_err(|_| "unsigned property range")?,
         ),

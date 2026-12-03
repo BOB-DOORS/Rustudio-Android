@@ -7317,7 +7317,7 @@ impl Renderer {
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in opaque_runs {
-                    if !box_visible(&sp, r.lo, r.hi) {
+                    if !skinned(r.key) && !box_visible(&sp, r.lo, r.hi) {
                         continue;
                     }
                     cast(pass, r.key, r.start..r.end);
@@ -7331,7 +7331,7 @@ impl Renderer {
                     let mut bound_t = usize::MAX;
                     let mut started = false;
                     for r in cutout_runs {
-                        if !box_visible(&sp, r.lo, r.hi) {
+                        if !skinned(r.key) && !box_visible(&sp, r.lo, r.hi) {
                             continue;
                         }
                         if !started {
@@ -7678,14 +7678,16 @@ impl Renderer {
                         }
                         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                         for r in opaque_runs {
-                            if !box_visible(&face_planes, r.lo, r.hi) {
+                            let is_skinned = self.meshes.get(r.key.0).is_some_and(|m| m.storage);
+                            if !is_skinned && !box_visible(&face_planes, r.lo, r.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(r.key.0) { &pv.opaque } else { &pv.opaque_two_sided });
                             draw_uncounted(&mut pass, r.key, r.start..r.end, 0);
                         }
                         for r in cutout_runs {
-                            if !box_visible(&face_planes, r.lo, r.hi) {
+                            let is_skinned = self.meshes.get(r.key.0).is_some_and(|m| m.storage);
+                            if !is_skinned && !box_visible(&face_planes, r.lo, r.hi) {
                                 continue;
                             }
                             pass.set_pipeline(if self.culls_back(r.key.0) { &pv.cutout } else { &pv.cutout_two_sided });
@@ -9011,6 +9013,8 @@ impl Renderer {
                     && pass_of(a) == pass_of(b)
                     && draw_key(a) == draw_key(b)
                     && shows(a) == shows(b)
+                    && a.cast_shadow == b.cast_shadow
+                    && (pass_of(a) != Some(Pass::Cutout) || a.uvt == b.uvt)
             });
         item.draws = draws;
         update_item_slots(r, item, st, per_frame, pending, same_place, static_ok);

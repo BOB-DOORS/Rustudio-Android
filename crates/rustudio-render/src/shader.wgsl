@@ -874,7 +874,7 @@ fn local_grid_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 
 /// Light from the local lights on a surface, the shadowed ones blocked by parts.
 fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    if (g.sun_color.w > 0.5) {
+    if (g.sun_color.w > 0.5 || g.perf.x < 1.5) {
         return local_grid_light(world, n);
     }
     var sum = vec3<f32>(0.0);
@@ -1463,6 +1463,10 @@ fn shade_transparent_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
         base *= surface_shade(faces, in.objn, in.local, in.half, local_dx, local_dy);
+    }
+    if ((packed & 1u) != 0u) {
+        let diag = (in.world.x + in.world.y + in.world.z) * 1.4;
+        if (fract(diag) < 0.5) { base *= 0.72; }
     }
     let n = normalize(in.normal);
     let grid = light_grid_channels(in.world, n);

@@ -1057,7 +1057,12 @@ impl Game {
         // Also handle Backspace directly from hotbar_taps when running without the UI viewport.
         if !drop_requested {
             if let Some(s) = self.play.as_mut() {
-                if !s.game.menu_open && !s.game.core_scripts_active {
+                let backpack_on = s
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .is_none_or(|w| !w.core_gui_off.contains("Backpack"));
+                if !s.game.menu_open && !s.game.core_scripts_active && backpack_on {
                     if let Some(pos) = s.game.hotbar_taps.iter().position(|k| *k == egui::Key::Backspace) {
                         s.game.hotbar_taps.remove(pos);
                         drop_requested = true;
@@ -1412,7 +1417,13 @@ impl Game {
         let requires_handle = !matches!(self.doc.prop(tool, "RequiresHandle"), Some(Variant::Bool(false)));
         let handle = tool_handle(&self.doc, tool);
         let in_char = self.doc.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
-        if requires_handle && handle.is_none() && !in_char {
+        let in_client_char = self.client_of(tool).zip(self.client_of(model)).is_some_and(|(ct, cm)| {
+            self.play
+                .as_ref()
+                .and_then(|s| s.other_doc.as_ref())
+                .is_some_and(|cd| cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm))
+        });
+        if requires_handle && handle.is_none() && !in_char && !in_client_char {
             // Skip equipping on hotbar click while the tool is still in Backpack.
             // If already parented under Character (via Humanoid:EquipTool or script
             // `tool.Parent = character`), keep it in Character without a RightGrip weld.
@@ -1687,7 +1698,12 @@ impl Game {
                     s.physics.refresh(e.parts);
                 }
                 if self.doc.exists(e.tool) {
-                    self.fire_both(e.tool, "Unequipped");
+                    self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
+                    if e.client_told {
+                        if let Some(ct) = self.client_of(e.tool) {
+                            self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
+                        }
+                    }
                 }
             } else {
                 self.follow_server_tool_parts();
@@ -1696,6 +1712,9 @@ impl Game {
 
         let Some(model) = model else { return };
         let current = self.play.as_ref().and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
+        if current.is_some() && self.backpack().is_none() {
+            return;
+        }
         let untracked = self.doc.dom.get_by_ref(model).and_then(|m| {
             m.children().iter().copied().find(|&c| {
                 Some(c) != current
@@ -1729,6 +1748,10 @@ impl Game {
 
         let Some(model) = model else { return };
         let current = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool));
+        let has_client_bp = self.backpack().and_then(|bp| self.client_of(bp)).is_some();
+        if current.is_some() && !has_client_bp {
+            return;
+        }
         let untracked = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
             cd.dom.get_by_ref(model)?.children().iter().copied().find(|&c| {
                 Some(c) != current
@@ -1799,7 +1822,12 @@ impl Game {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
-        self.fire_both(e.tool, "Unequipped");
+        self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
+        if e.client_told {
+            if let Some(ct) = self.client_of(e.tool) {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
+            }
+        }
     }
 
     /// Drops the currently equipped Tool into Workspace in front of the character
@@ -1839,7 +1867,12 @@ impl Game {
                 s.physics.skip.retain(|r| !e.parts.contains(r));
                 s.physics.refresh(e.parts);
             }
-            self.fire_both(e.tool, "Unequipped");
+            self.with_side(Side::Server, |rt, _, _| rt.fire(e.tool, "Unequipped", vec![]));
+            if e.client_told {
+                if let Some(ct) = self.client_of(e.tool) {
+                    self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Unequipped", vec![]));
+                }
+            }
             return;
         }
         if let Some(ct) = self.play.as_ref().and_then(|s| s.game.client_tool.as_ref().map(|e| e.tool)) {

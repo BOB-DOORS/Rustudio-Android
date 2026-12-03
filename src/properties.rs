@@ -882,6 +882,9 @@ impl Editor {
         // the next frame before switching to `pending_edit`.
         if !self.props.active_edit_rendered_this_frame {
             if let Some((pk, pv)) = self.props.pending_edit.take() {
+                if let Some((old_k, old_t)) = self.props.editing.take() {
+                    commit_text_edit_doc(&mut self.game.doc, &sel, &old_k, &old_t);
+                }
                 use egui::text::{CCursor, CCursorRange};
                 self.props.commit_active_edit = false;
                 let eid = egui::Id::new(("prop_edit", pk.as_str()));
@@ -4182,17 +4185,15 @@ fn set_attachment_world_prop_doc(doc: &mut doc::Document, sel: &[Ref], name: &st
                 mul(&parent_world.inverse(), &Xform::from_cframe(wcf)).orthonormalized()
             }
             ("WorldPosition", Variant::Vector3(wpos)) => {
-                let new_world = Xform {
-                    pos: rustudio_core::math::v3(*wpos),
-                    rot: cur_world.rot,
-                };
+                let p = rustudio_core::math::v3(*wpos);
+                if !p.is_finite() { continue; }
+                let new_world = Xform { pos: p, rot: cur_world.rot };
                 mul(&parent_world.inverse(), &new_world).orthonormalized()
             }
             ("WorldOrientation", Variant::Vector3(wori)) => {
-                let new_world = Xform::from_orientation_deg(
-                    cur_world.pos,
-                    rustudio_core::math::v3(*wori),
-                );
+                let o = rustudio_core::math::v3(*wori);
+                if !o.is_finite() { continue; }
+                let new_world = Xform::from_orientation_deg(cur_world.pos, o);
                 mul(&parent_world.inverse(), &new_world).orthonormalized()
             }
             ("Axis", Variant::Vector3(ax)) => attachment_cframe_from_axis(local, rustudio_core::math::v3(*ax), false),
@@ -4478,11 +4479,10 @@ fn commit_text_edit_doc(doc: &mut doc::Document, prev_sel: &[Ref], key: &str, te
                     if *sub == "Scale" {
                         text.trim().parse::<f32>().ok().map(|x| Edit::Prop(prop.to_string(), Variant::UDim(UDim::new(x, u.offset))))
                     } else {
-                        text.trim().parse::<i32>().ok().map(|x| Edit::Prop(prop.to_string(), Variant::UDim(UDim::new(u.scale, x))))
+                        text.trim().parse::<f64>().ok().map(|x| Edit::Prop(prop.to_string(), Variant::UDim(UDim::new(u.scale, x.round() as i32))))
                     }
                 }
-                (Variant::UDim2(u), "X" | "Y") => parse_nums(text, 2).map(|nums| {
-                    let nu = UDim::new(nums[0], nums[1].round() as i32);
+                (Variant::UDim2(u), "X" | "Y") => parse_udim(text).map(|nu| {
                     let next = if *sub == "X" { UDim2::new(nu, u.y) } else { UDim2::new(u.x, nu) };
                     Edit::Prop(prop.to_string(), Variant::UDim2(next))
                 }),
@@ -4505,7 +4505,7 @@ fn commit_text_edit_doc(doc: &mut doc::Document, prev_sel: &[Ref], key: &str, te
                     match *sub { "X" => next.x = x, "Y" => next.y = x, _ => next.z = x }
                     Edit::Prop(prop.to_string(), Variant::Vector3int16(next))
                 }),
-                (Variant::PhysicalProperties(_), "Density" | "Friction" | "Elasticity" | "FrictionWeight" | "ElasticityWeight" | "AcousticAbsorption") => {
+                (Variant::Bool(true), "Density" | "Friction" | "Elasticity" | "FrictionWeight" | "ElasticityWeight" | "AcousticAbsorption") if prop == "CustomPhysicalProperties" => {
                     text.trim().parse::<f32>().ok().map(|nv| {
                         let cur_pp = match doc.prop(first, "CustomPhysicalProperties") {
                             Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c,
@@ -4542,7 +4542,7 @@ fn commit_text_edit_doc(doc: &mut doc::Document, prev_sel: &[Ref], key: &str, te
                     let next_u = if *sub2 == "Scale" {
                         text.trim().parse::<f32>().ok().map(|x| UDim::new(x, cur.offset))
                     } else {
-                        text.trim().parse::<i32>().ok().map(|x| UDim::new(cur.scale, x))
+                        text.trim().parse::<f64>().ok().map(|x| UDim::new(cur.scale, x.round() as i32))
                     };
                     next_u.map(|nu| {
                         let next = if *sub1 == "X" { UDim2::new(nu, u.y) } else { UDim2::new(u.x, nu) };

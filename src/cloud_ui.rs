@@ -3800,6 +3800,7 @@ impl Editor {
                     };
                     let line = match inst.properties.get(&"CurScriptLineNumber".into()) {
                         Some(rbx_types::Variant::Int64(v)) => *v,
+                        Some(rbx_types::Variant::Int32(v)) => i64::from(*v),
                         _ => 0,
                     };
                     Some((name, own, frame, idle, guid, line))

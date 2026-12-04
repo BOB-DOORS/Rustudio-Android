@@ -1,16 +1,16 @@
 [Desktop Entry]
 Type=Application
-Name=rustudio
+Name=studio
 GenericName=Roblox Studio
 Comment=Edit and play Roblox places natively
-Exec=rustudio %f
-Icon=rustudio
+Exec=studio %f
+Icon=studio
 Terminal=false
 Categories=Development;IDE;
 Keywords=roblox;studio;luau;rbxl;rbxm;
-StartupWMClass=rustudio
+StartupWMClass=studio
 Actions=demo;
 
 [Desktop Action demo]
 Name=Open demo scene
-Exec=rustudio --demo
+Exec=studio --demo

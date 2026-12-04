@@ -68,7 +68,7 @@ pub enum Tab {
     /// File Sync (src/file_sync): the project attached to the place.
     FileSync,
     /// View > MicroProfiler (Ctrl+F6): the profiler window
-    /// (crates/rustudio-profiler-ui), its own OS window by default.
+    /// (crates/studio-profiler-ui), its own OS window by default.
     Profiler,
     /// A script open in the code editor.
     Script(Ref),
@@ -720,7 +720,7 @@ impl RustudioApp {
         if let Some(hz) = std::env::var("RUSTUDIO_FIXED_DT").ok().and_then(|v| v.parse::<f32>().ok()).filter(|h| *h > 0.0) {
             ed.game.fixed_dt = Some(1.0 / hz);
         }
-        // --fixed-dt (crates/rustudio-core/src/sim_clock.rs): the same fixed step, every clock on it.
+        // --fixed-dt (crates/studio-core/src/sim_clock.rs): the same fixed step, every clock on it.
         if let Some(dt) = rustudio_core::sim_clock::dt() {
             ed.game.fixed_dt = Some(dt);
         }
@@ -947,9 +947,9 @@ impl Editor {
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
         match level {
-            Level::Info => log::info!(target: "rustudio::editor", "{text}"),
-            Level::Warn => log::warn!(target: "rustudio::editor", "{text}"),
-            Level::Error => log::error!(target: "rustudio::editor", "{text}"),
+            Level::Info => log::info!(target: "studio::editor", "{text}"),
+            Level::Warn => log::warn!(target: "studio::editor", "{text}"),
+            Level::Error => log::error!(target: "studio::editor", "{text}"),
         }
         self.game.push_log(level, text);
         self.flush_output_changes();
@@ -4052,7 +4052,7 @@ impl Editor {
         }
     }
 
-    /// Starts a new rustudio on what's open now (the live Team Create
+    /// Starts a new Studio on what's open now (the live Team Create
     /// session, the file or project folder, or a Roblox place's local copy)
     /// and exits this one.
     fn restart(&mut self) {
@@ -4891,7 +4891,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     // The button: its own OS window and back (dragging a tab out floats it
-    // inside rustudio instead).
+    // inside Studio instead).
     fn pop_out_docks_back(&self, _tab: &Tab) -> bool {
         self.window.is_some()
     }

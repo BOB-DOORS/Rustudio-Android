@@ -1,4 +1,4 @@
-package com.logosforgestudios.studio;
+package com.engine.studio;
 
 import android.Manifest;
 import android.app.ActivityManager;
@@ -82,7 +82,7 @@ public class StudioActivity extends NativeActivity {
     private static final int REQ_SAF_OPEN_DOC = 0x5254;
     private static final String PREFS_NAME = "Studio_prefs";
     private static final String PREF_STORAGE_PROMPTED = "storage_perm_prompted_v1";
-    private static final String ACTION_INSTALL_COMMIT = "com.logosforgestudios.studio.ACTION_INSTALL_COMMIT";
+    private static final String ACTION_INSTALL_COMMIT = "com.engine.studio.ACTION_INSTALL_COMMIT";
     private ImeProxyView imeView;
     private String pendingInstallApkPath = null;
     private BroadcastReceiver installReceiver = null;

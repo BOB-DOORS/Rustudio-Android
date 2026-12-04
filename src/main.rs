@@ -1,6 +1,6 @@
 //! Studio's entry point. The program itself is the library (`src/lib.rs`),
 //! so `tests/` and `examples/` can use `rustudio::…` instead of including
-//! source files by path, and the Android `cdylib` (crates/rustudio-android)
+//! source files by path, and the Android `cdylib` (crates/studio-android)
 //! shares it.
 //!
 //! This file stays a binary on purpose: the attributes below are the ones that

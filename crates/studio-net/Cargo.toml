@@ -10,7 +10,7 @@ name = "rustudio_net"
 
 [dependencies]
 log = "0.4"
-rustudio-account = { package = "studio-account", path = "../rustudio-account" }
+rustudio-account = { package = "studio-account", path = "../studio-account" }
 rbx_dom_weak = "4"
 rbx_types = "3"
 serde = { version = "1", features = ["derive"] }

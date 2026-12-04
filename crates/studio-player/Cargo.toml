@@ -9,14 +9,14 @@ license.workspace = true
 name = "rustudio_player"
 
 [dependencies]
-rustudio-account = { package = "studio-account", path = "../rustudio-account" }
-rustudio-core = { package = "studio-core", path = "../rustudio-core" }
-rustudio-physics = { package = "studio-physics", path = "../rustudio-physics" }
-rustudio-render = { package = "studio-render", path = "../rustudio-render" }
-rustudio-engine = { package = "studio-engine", path = "../rustudio-engine" }
+rustudio-account = { package = "studio-account", path = "../studio-account" }
+rustudio-core = { package = "studio-core", path = "../studio-core" }
+rustudio-physics = { package = "studio-physics", path = "../studio-physics" }
+rustudio-render = { package = "studio-render", path = "../studio-render" }
+rustudio-engine = { package = "studio-engine", path = "../studio-engine" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 egui = "0.36"
-rustudio-profiler-ui = { package = "studio-profiler-ui", path = "../rustudio-profiler-ui" }
+rustudio-profiler-ui = { package = "studio-profiler-ui", path = "../studio-profiler-ui" }
 egui-wgpu = "0.36"
 rbx_dom_weak = "4"
 gilrs = "0.11"

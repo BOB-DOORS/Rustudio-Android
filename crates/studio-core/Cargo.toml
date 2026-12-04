@@ -13,7 +13,7 @@ name = "rustudio_core"
 
 [dependencies]
 log = "0.4"
-rustudio-account = { package = "studio-account", path = "../rustudio-account" }
+rustudio-account = { package = "studio-account", path = "../studio-account" }
 libc = "0.2"
 rbx_dom_weak = "4"
 rbx_binary = "3"

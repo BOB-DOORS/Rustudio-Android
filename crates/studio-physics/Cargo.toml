@@ -12,7 +12,7 @@ test-support = []
 name = "rustudio_physics"
 
 [dependencies]
-rustudio-core = { package = "studio-core", path = "../rustudio-core" }
+rustudio-core = { package = "studio-core", path = "../studio-core" }
 glam = { version = "0.30", features = ["bytemuck"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"

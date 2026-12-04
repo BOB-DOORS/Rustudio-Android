@@ -47,10 +47,10 @@ jobs:
           import re
           from pathlib import Path
           cargo_ver = re.search(r'version\s*=\s*"([^"]+)"', Path("Cargo.toml").read_text()).group(1)
-          manifest = Path("crates/rustudio-android/manifest.yaml").read_text()
+          manifest = Path("crates/studio-android/manifest.yaml").read_text()
           m_ver = re.search(r'version_name:\s*"v?([^"]+)"', manifest).group(1)
           assert cargo_ver == m_ver, f"Version mismatch: Cargo.toml={cargo_ver} vs manifest.yaml={m_ver}"
-          bad = [str(p) for p in Path("crates/rustudio-android/libs").rglob("*.so")]
+          bad = [str(p) for p in Path("crates/studio-android/libs").rglob("*.so")]
           assert not bad, f"Unexpected third-party .so files in libs/: {bad}"
           print(f"OK: version={cargo_ver}, clean native-only libs/")
           PY
@@ -59,9 +59,9 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-check /tmp/dex-check
           javac --release 11 -Xlint:deprecation -classpath "$ANDROID_JAR" -d /tmp/java-check \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
+            crates/studio-android/java/com/engine/studio/StudioActivity.java crates/studio-android/java/com/engine/studio/StudioDocumentsProvider.java crates/studio-android/java/com/engine/studio/DiscordPresenceService.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-check \
-            /tmp/java-check/com/logosforgestudios/studio/*.class
+            /tmp/java-check/com/engine/studio/*.class
           ls -lh /tmp/dex-check/classes.dex
 
       - name: Set up Rust
@@ -144,10 +144,10 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
+            crates/studio-android/java/com/engine/studio/StudioActivity.java crates/studio-android/java/com/engine/studio/StudioDocumentsProvider.java crates/studio-android/java/com/engine/studio/DiscordPresenceService.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/studio/*.class
-          cp /tmp/dex-out/classes.dex crates/rustudio-android/classes.dex
+            /tmp/java-classes/com/engine/studio/*.class
+          cp /tmp/dex-out/classes.dex crates/studio-android/classes.dex
 
       - name: Build release APK for ${{ matrix.arch }}
         env:
@@ -261,8 +261,8 @@ jobs:
           set -euo pipefail
           if [ -n "${DISCORD_SDK_TOKEN:-}" ]; then
             git -c http.userAgent="studio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/GoyDevv/rustudio-discord-sdk.git" /tmp/discord-sdk
-            mkdir -p crates/rustudio-android/discord_sdk
-            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
+            mkdir -p crates/studio-android/discord_sdk
+            cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/studio-android/discord_sdk/
             rm -rf /tmp/discord-sdk
             echo "Discord Social SDK fetched from private repo"
           else
@@ -276,12 +276,12 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out /tmp/androidx-deps dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
+            crates/studio-android/java/com/engine/studio/StudioActivity.java crates/studio-android/java/com/engine/studio/StudioDocumentsProvider.java crates/studio-android/java/com/engine/studio/DiscordPresenceService.java
           DISCORD_JARS=()
-          if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
-            DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
-            if [ -f crates/rustudio-android/discord_sdk/libwebrtc.jar ]; then
-              DISCORD_JARS+=(crates/rustudio-android/discord_sdk/libwebrtc.jar)
+          if [ -f crates/studio-android/discord_sdk/discord_partner_sdk.jar ]; then
+            DISCORD_JARS+=(crates/studio-android/discord_sdk/discord_partner_sdk.jar)
+            if [ -f crates/studio-android/discord_sdk/libwebrtc.jar ]; then
+              DISCORD_JARS+=(crates/studio-android/discord_sdk/libwebrtc.jar)
             fi
             # Download AndroidX Browser (Custom Tabs) + Core transitive deps required by
             # com.discord.socialsdk.AuthenticationActivity and ForegroundService.
@@ -313,7 +313,7 @@ jobs:
             fetch_jar kotlin-stdlib-1.8.22 "$MC/org/jetbrains/kotlin/kotlin-stdlib/1.8.22/kotlin-stdlib-1.8.22.jar"
           fi
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/studio/*.class "${DISCORD_JARS[@]}"
+            /tmp/java-classes/com/engine/studio/*.class "${DISCORD_JARS[@]}"
           cp /tmp/dex-out/classes*.dex dist/dex/
           ls -lh dist/dex/
 
@@ -370,12 +370,12 @@ jobs:
           # 3. Register StudioDocumentsProvider (Android SAF storage roots)
           app_el = root.find("application")
           if app_el is not None:
-              provider_cls = "com.logosforgestudios.studio.StudioDocumentsProvider"
+              provider_cls = "com.engine.studio.StudioDocumentsProvider"
               existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
               if not existing:
                   provider_el = ET.SubElement(app_el, "provider", {
                       a_name: provider_cls,
-                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.studio.documents",
+                      f"{{{ANDROID_NS}}}authorities": "com.engine.studio.documents",
                       f"{{{ANDROID_NS}}}exported": "true",
                       f"{{{ANDROID_NS}}}grantUriPermissions": "true",
                       f"{{{ANDROID_NS}}}permission": "android.permission.MANAGE_DOCUMENTS",
@@ -384,7 +384,7 @@ jobs:
                   ET.SubElement(if_el, "action", {a_name: "android.content.action.DOCUMENTS_PROVIDER"})
 
               # 4. Register DiscordPresenceService (24/7 background Discord Rich Presence keepalive)
-              service_cls = "com.logosforgestudios.studio.DiscordPresenceService"
+              service_cls = "com.engine.studio.DiscordPresenceService"
               existing_svc = [s for s in app_el.findall("service") if s.attrib.get(a_name) == service_cls]
               if not existing_svc:
                   ET.SubElement(app_el, "service", {
@@ -446,7 +446,7 @@ jobs:
               # Bundle Discord Social SDK native libraries (uncompressed for 4KB alignment)
               import pathlib
               for abi in ("arm64-v8a", "x86_64"):
-                  so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
+                  so_src = pathlib.Path(f"crates/studio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
                   dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
                   if so_src.is_file() and dst_name not in written:
                       zi = zipfile.ZipInfo(dst_name)
@@ -502,7 +502,7 @@ jobs:
             echo "::warning::ANDROID_SIGNING_PEM not set; signing non-release CI builds with ephemeral test key"
             keytool -genkeypair -v -keystore /tmp/ci-test.jks -storepass android \
               -keypass android -alias ci -keyalg RSA -keysize 2048 -validity 365 \
-              -dname "CN=Rustudio CI Test"
+              -dname "CN=Studio CI Test"
             KS_ARGS=(--ks /tmp/ci-test.jks --ks-pass pass:android --key-pass pass:android)
           fi
 
@@ -593,11 +593,11 @@ jobs:
             "android.support.customtabs.action.CustomTabsService" \
             "com.discord.socialsdk.rpc.IDiscordRpcService" \
             "com.discord" \
-            "com.logosforgestudios.studio.StudioDocumentsProvider" \
-            "com.logosforgestudios.studio.documents" \
+            "com.engine.studio.StudioDocumentsProvider" \
+            "com.engine.studio.documents" \
             "android.permission.MANAGE_DOCUMENTS" \
             "android.content.action.DOCUMENTS_PROVIDER" \
-            "com.logosforgestudios.studio.DiscordPresenceService" \
+            "com.engine.studio.DiscordPresenceService" \
             "android.permission.FOREGROUND_SERVICE" \
             "android.permission.FOREGROUND_SERVICE_DATA_SYNC"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
@@ -685,5 +685,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber
           else
-            gh release create "$TAG" "${FILES[@]}" --title "Rustudio $TAG" --generate-notes
+            gh release create "$TAG" "${FILES[@]}" --title "Studio $TAG" --generate-notes
           fi

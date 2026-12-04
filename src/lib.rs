@@ -16,7 +16,7 @@
 //! the boundary this crate sits on top of.
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`]; the Android
-//! `cdylib` (crates/rustudio-android, the library `NativeActivity` loads)
+//! `cdylib` (crates/studio-android, the library `NativeActivity` loads)
 //! calls [`android::run`] from its `android_main` instead. What only one
 //! kind of system has is behind `#[cfg(target_os = "android")]` /
 //! `#[cfg(not(target_os = "android"))]`.
@@ -293,10 +293,10 @@ fn rerun_headless() -> Option<i32> {
         .unwrap_or(("1265".into(), h.into()));
     // gamescope's own lines (and its Xwayland's: swapchain notes, "failed to
     // read Wayland events" at exit) go to a file. gamescope closes inherited
-    // descriptors, so rustudio inside writes to two FIFOs (RUSTUDIO_PARENT_OUT
+    // descriptors, so Studio inside writes to two FIFOs (RUSTUDIO_PARENT_OUT
     // / _ERR, see restore_parent_fds) that this process copies to its own
     // stdout / stderr.
-    let tmp = std::env::temp_dir().join(format!("rustudio-headless-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("studio-headless-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let gs_log = tmp.join("gamescope.log");
     let gs_out = std::fs::File::create(&gs_log).ok();
@@ -323,7 +323,7 @@ fn rerun_headless() -> Option<i32> {
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
                 std::thread::spawn(move || {
                     // (Line by line, leaving out the notes gamescope's Vulkan
-                    // WSI layer prints from inside rustudio's process.)
+                    // WSI layer prints from inside Studio's process.)
                     if let Ok(r) = std::fs::File::open(&p) {
                         use std::io::{BufRead, Write};
                         let mut r = std::io::BufReader::new(r);
@@ -351,7 +351,7 @@ fn rerun_headless() -> Option<i32> {
     }
     // gamescope exits 0 even if its client panics or is killed.
     // Without the client status, a run with no screenshot looked successful.
-    // A shell inside records rustudio's own exit status (128 + signal when
+    // A shell inside records Studio's own exit status (128 + signal when
     // killed); no status at all means the run was killed from outside.
     let status_file = tmp.join("status");
     let status = cmd
@@ -378,7 +378,7 @@ fn rerun_headless() -> Option<i32> {
         .ok(); // no gamescope: fall back to a normal window
     let inner: Option<i32> = std::fs::read_to_string(&status_file).ok().and_then(|s| s.trim().parse().ok());
     for (fifo, done) in pumps {
-        // (A FIFO rustudio never opened: open its write end so the copier's
+        // (A FIFO Studio never opened: open its write end so the copier's
         // open returns, then let it see the end.)
         let _ = std::fs::OpenOptions::new()
             .write(true)
@@ -411,7 +411,7 @@ fn rerun_headless() -> Option<i32> {
         }
     };
     // A failed run shows gamescope's lines after all (it may never have
-    // started rustudio).
+    // started Studio).
     if code != 0 && !gs_text.is_empty() {
         eprintln!("gamescope output:\n{gs_text}");
     }
@@ -719,7 +719,7 @@ pub(crate) fn wgpu_setup(mut setup: egui_wgpu::WgpuSetupCreateNew) -> egui_wgpu:
 /// command or a harness run (`src/main.rs` calls this; the Android app
 /// starts in `android::run` instead, with no command line).
 pub fn run() -> eframe::Result<()> {
-    // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
+    // `Studio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
     {
         let argv: Vec<String> = std::env::args().collect();
@@ -836,7 +836,7 @@ pub fn run() -> eframe::Result<()> {
         }
     }
     // `--solver-ticks SCENE.json [--out FILE]`: one compiled physics scene
-    // stepped tick by tick, every body's state printed (crates/rustudio-physics/src/solver_ticks.rs).
+    // stepped tick by tick, every body's state printed (crates/studio-physics/src/solver_ticks.rs).
     if let Some(i) = argv.iter().position(|a| a == "--solver-ticks") {
         let scene = argv.get(i + 1).cloned().unwrap_or_default();
         let out = argv.iter().position(|a| a == "--out").and_then(|j| argv.get(j + 1)).map(|s| s.as_str());
@@ -1269,7 +1269,7 @@ pub fn run() -> eframe::Result<()> {
                 return Ok(());
             }
             "--fetch-assets" => {
-                // Downloads public assets by id (rustudio's cache path) into
+                // Downloads public assets by id (Studio's cache path) into
                 // DIR as <id>.<ext>; a texture pack's maps come along. Used to
                 // give the offline Studio the terrain packs (round 21).
                 let dir = args.next().map(PathBuf::from).unwrap_or_default();
@@ -1386,7 +1386,7 @@ pub fn run() -> eframe::Result<()> {
         demo = true;
     }
 
-    // --fixed-dt: simulated clocks from here (crates/rustudio-core/src/sim_clock.rs).
+    // --fixed-dt: simulated clocks from here (crates/studio-core/src/sim_clock.rs).
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
@@ -1456,8 +1456,8 @@ pub fn run() -> eframe::Result<()> {
     };
     // Studio Settings: the user's for plain runs (src/studio_settings.rs).
     studio_settings::init(layout_store::enabled(&harness));
-    // rustudio's own options: likewise only for runs a person drives, never
-    // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
+    // Studio's own options: likewise only for runs a person drives, never
+    // under RUSTUDIO_DETERMINISTIC (crates/studio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
@@ -1518,7 +1518,7 @@ pub fn run() -> eframe::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport,
         wgpu_options: wgpu_options.clone(),
-        // macOS: rustudio sets the app menu itself (macos.rs).
+        // macOS: Studio sets the app menu itself (macos.rs).
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(|b| {
             use winit::platform::macos::EventLoopBuilderExtMacOS;

@@ -9,13 +9,13 @@ license.workspace = true
 name = "rustudio_engine"
 
 [dependencies]
-rustudio-core = { package = "studio-core", path = "../rustudio-core" }
-rustudio-physics = { package = "studio-physics", path = "../rustudio-physics" }
-rustudio-render = { package = "studio-render", path = "../rustudio-render" }
+rustudio-core = { package = "studio-core", path = "../studio-core" }
+rustudio-physics = { package = "studio-physics", path = "../studio-physics" }
+rustudio-render = { package = "studio-render", path = "../studio-render" }
 # The web-backed domains (avatar's appearance fetch, assets_cloud, web_social,
 # data_messaging) and the account session go through it. No cycle: account is
 # a leaf.
-rustudio-account = { package = "studio-account", path = "../rustudio-account" }
+rustudio-account = { package = "studio-account", path = "../studio-account" }
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
 # those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }
@@ -54,4 +54,4 @@ libc = "0.2"
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 
 [dev-dependencies]
-rustudio-physics = { package = "studio-physics", path = "../rustudio-physics", features = ["test-support"] }
+rustudio-physics = { package = "studio-physics", path = "../studio-physics", features = ["test-support"] }

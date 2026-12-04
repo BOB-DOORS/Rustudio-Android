@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icons/rustudio-256.png" width="128" alt="Studio icon">
+  <img src="assets/icons/studio-256.png" width="128" alt="Studio icon">
 </p>
 
 <h1 align="center">Studio (Android)</h1>
@@ -25,7 +25,7 @@ Studio is very much a beta/prototype on Android, but provides a portable Roblox 
 
 ## Features
 
-- **Android Mobile UI (`com.logosforgestudios.studio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
+- **Android Mobile UI (`com.engine.studio`):** Native Vulkan/GLES3 mobile build with touch-friendly floating collapsible panels for Explorer, Properties, Output, and Toolbox.
 - **Touch Controls:** Edit-mode virtual joystick, touch-look camera controls, and pinch-to-zoom gestures with clean multi-touch isolation so UI panels never leak into 3D navigation.
 - **Graphics & Performance:** Full user-controlled graphics settings with native Vulkan 1.1+ and OpenGL ES 3.0+ backends, tile-memory optimized render passes, SSAO, shadows, and a live performance overlay (see [docs/ANDROID.md](docs/ANDROID.md)).
 - **Editor:** Explorer, Properties, Output, script tabs, move/scale/rotate tools with drag duplication and selection rotation, pop-out panels, terrain brushes, threaded generation, and undo/redo.

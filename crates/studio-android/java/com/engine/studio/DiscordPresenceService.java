@@ -1,4 +1,4 @@
-package com.logosforgestudios.studio;
+package com.engine.studio;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -26,9 +26,9 @@ import android.util.Log;
  */
 public class DiscordPresenceService extends Service {
     public static final String ACTION_START =
-            "com.logosforgestudios.studio.action.DISCORD_PRESENCE_START";
+            "com.engine.studio.action.DISCORD_PRESENCE_START";
     public static final String ACTION_STOP =
-            "com.logosforgestudios.studio.action.DISCORD_PRESENCE_STOP";
+            "com.engine.studio.action.DISCORD_PRESENCE_STOP";
 
     private static final String TAG = "StudioDiscord";
     private static final String CHANNEL_ID = "Studio_discord_presence";

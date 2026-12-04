@@ -10,11 +10,11 @@ name = "rustudio_render"
 
 [dependencies]
 log = "0.4"
-rustudio-core = { package = "studio-core", path = "../rustudio-core" }
+rustudio-core = { package = "studio-core", path = "../studio-core" }
 # matpack's KTX2 pack fetch asks assetdelivery as the editor's session does
 # (agent(), PLACE_CONTEXT), the same way assets does; core already depends on
 # account, so this adds no crate to the build.
-rustudio-account = { package = "studio-account", path = "../rustudio-account" }
+rustudio-account = { package = "studio-account", path = "../studio-account" }
 # wgpu comes through egui-wgpu (`use egui_wgpu::wgpu`), the same wgpu the
 # editor's eframe surface uses: one wgpu in the graph, not a second copy.
 egui-wgpu = "0.36"
@@ -35,7 +35,7 @@ zstd = "0.13"
 blake3 = "1"
 
 [dev-dependencies]
-rustudio-core = { package = "studio-core", path = "../rustudio-core", features = ["test-support"] }
+rustudio-core = { package = "studio-core", path = "../studio-core", features = ["test-support"] }
 # render.rs's `gpu_tests` module builds a device on the machine's adapter,
 # and examples/dof_regression.rs runs a compute pass (an example builds with
 # the dev-dependencies).

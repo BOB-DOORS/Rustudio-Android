@@ -7340,4 +7340,5 @@ end_header
         assert_eq!(ply_meshes.len(), 1);
         assert_eq!(ply_meshes[0].positions.len(), 3);
     }
+
 }

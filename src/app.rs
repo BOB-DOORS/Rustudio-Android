@@ -1823,12 +1823,39 @@ impl Editor {
                                     self.game.doc.set_props("Place inserted model", changes, None);
                                 }
                             }
+                            let mut first_anim_clip: Option<Ref> = None;
+                            let mut anim_clip_count = 0usize;
+                            let mut clip_stack = refs.clone();
+                            while let Some(cr) = clip_stack.pop() {
+                                if let Some(ci) = self.game.doc.dom.get_by_ref(cr) {
+                                    if matches!(ci.class.as_str(), "KeyframeSequence" | "CurveAnimation") {
+                                        if first_anim_clip.is_none() {
+                                            first_anim_clip = Some(cr);
+                                        }
+                                        anim_clip_count += 1;
+                                    } else {
+                                        clip_stack.extend_from_slice(ci.children());
+                                    }
+                                }
+                            }
+                            if let Some(clip_r) = first_anim_clip {
+                                self.select_imported_clip(clip_r);
+                            }
                             self.explorer.expanded.insert(parent);
-                            self.info(format!(
-                                "Inserted {} object(s) from {}",
-                                refs.len(),
-                                path.display()
-                            ));
+                            if anim_clip_count > 0 {
+                                self.info(format!(
+                                    "Inserted {} object(s) ({} animation clip(s)) from {}",
+                                    refs.len(),
+                                    anim_clip_count,
+                                    path.display()
+                                ));
+                            } else {
+                                self.info(format!(
+                                    "Inserted {} object(s) from {}",
+                                    refs.len(),
+                                    path.display()
+                                ));
+                            }
                             self.select(refs);
                         }
                     }

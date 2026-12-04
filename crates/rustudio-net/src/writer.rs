@@ -88,6 +88,94 @@ fn encode_tagged(out: &mut Vec<u8>, schema: &Schema, value: &PropValue, compress
     encode_value(out,schema,ty,value,compress_content)
 }
 
+
+/// Encodes a `0x8d` (`packet_id::TERRAIN`) Team Create terrain chunk update frame,
+/// matching `replicator::terrain_packet` byte-for-byte.
+pub fn terrain(
+    id: u64,
+    streaming: bool,
+    chunks: &[crate::replicator::TerrainChunk],
+) -> Result<Vec<u8>, String> {
+    if chunks.len() > 4096 {
+        return Err("too many terrain chunks in one packet".into());
+    }
+    let mut raw = Vec::new();
+    let mut previous = [0i32; 3];
+    for chunk in chunks {
+        if chunk.size_log2 > 4 {
+            return Err("unsupported terrain chunk size".into());
+        }
+        let shift = u32::from(chunk.size_log2 + chunk.lod);
+        let mut deltas = [0i32; 3];
+        let mut width_bits: u8 = 0; // 0 = i8, 0x10 = i16, 0x20 = i32
+        for a in 0..3 {
+            let cur = chunk.origin[a] >> shift;
+            let d = cur.checked_sub(previous[a]).ok_or("terrain coordinate delta overflow")?;
+            deltas[a] = d;
+            previous[a] = cur;
+            if i8::try_from(d).is_err() {
+                if i16::try_from(d).is_ok() {
+                    width_bits = width_bits.max(0x10);
+                } else {
+                    width_bits = 0x20;
+                }
+            }
+        }
+        let header = ((chunk.lod & 3) << 6) | width_bits | (chunk.size_log2 & 15);
+        raw.push(header);
+        for d in deltas {
+            match width_bits {
+                0 => raw.push(d as i8 as u8),
+                0x10 => raw.extend_from_slice(&(d as i16).to_le_bytes()),
+                _ => raw.extend_from_slice(&d.to_le_bytes()),
+            }
+        }
+        if chunk.runs.is_empty() {
+            raw.push(1); // empty chunk
+        } else {
+            raw.push(0);
+            for run in &chunk.runs {
+                if run.length == 0 || run.length > 256 {
+                    return Err("terrain run length out of range (1..=256)".into());
+                }
+                let has_occ = run.occupancy != 255;
+                let has_extra = run.length > 1 || run.water > 0;
+                let flags = (run.material & 0x3f)
+                    | if has_occ { 0x40 } else { 0 }
+                    | if has_extra { 0x80 } else { 0 };
+                raw.push(flags);
+                if has_occ {
+                    raw.push(run.occupancy);
+                }
+                if run.length > 1 {
+                    raw.push((run.length - 1) as u8);
+                } else if run.water > 0 {
+                    raw.push(0);
+                    raw.push((run.water.saturating_sub(1).min(255)) as u8);
+                }
+            }
+        }
+        let box_count = u8::try_from(chunk.boxes.len()).map_err(|_| "too many terrain boxes")?;
+        raw.push(box_count);
+        for &(offset, extent) in &chunk.boxes {
+            for a in 0..3 {
+                raw.push((offset[a] & 15) | ((extent[a].saturating_sub(1) & 15) << 4));
+            }
+        }
+    }
+    let compressed = zstd::bulk::compress(&raw, 3).map_err(|e| format!("zstd compress terrain: {e}"))?;
+    let mut out = Vec::with_capacity(16 + compressed.len());
+    out.push(crate::replicator::packet_id::TERRAIN);
+    put_reference(&mut out, id);
+    if streaming {
+        out.push(0); // mode 0 = standard chunk update
+    }
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
 pub fn wire_name(name: &str) -> &str {
     match name {
         "Attributes"=>"AttributesReplicate",
@@ -264,9 +352,12 @@ pub(crate) fn encode_value(
         }
         (0x09, PropValue::Bool(v)) => out.push(u8::from(*v)),
         (0x0a | 0x2c, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(out, zigzag(*v)),
+        (0x0a | 0x2c, PropValue::Float(v)) if v.is_finite() => put_varint(out, zigzag(v.round() as i64)),
         (0x07, PropValue::Enum(v)) => put_varint(out, u64::from(*v)),
         (0x0b, PropValue::Float(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
+        (0x0b, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f32).to_le_bytes()),
         (0x0c, PropValue::Float(v)) => out.extend_from_slice(&v.to_le_bytes()),
+        (0x0c, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(&(*v as f64).to_le_bytes()),
         (0x02, PropValue::BinaryString(v)) => put_varstr(out, v),
         (0x02, PropValue::String(v)) => put_varstr(out, v.as_bytes()),
         (0x21, PropValue::BinaryString(v)) => {
@@ -357,13 +448,13 @@ pub(crate) fn encode_value(
             put_varint(out, bytes.len() as u64);
             out.extend_from_slice(bytes);
         }
-        (0x12, PropValue::Int(v)) => out.extend_from_slice(
+        (0x12, PropValue::Int(v) | PropValue::Int64(v)) => out.extend_from_slice(
             &u16::try_from(*v)
                 .map_err(|_| "u16 property range")?
                 .to_le_bytes(),
         ),
         (0x12, PropValue::Raw(bytes)) if bytes.len() == 2 => out.extend_from_slice(bytes),
-        (0x22, PropValue::Int(v)) => put_varint(
+        (0x22, PropValue::Int(v) | PropValue::Int64(v)) => put_varint(
             out,
             u64::try_from(*v).map_err(|_| "unsigned property range")?,
         ),
@@ -1683,4 +1774,173 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn int_float_coercions_round_trip_and_reject_non_finite() {
+        // Float / Float32 -> Int (0x0a) and Int64 (0x2c)
+        for (ty, expect_int64) in [(0x0au8, false), (0x2cu8, true)] {
+            let schema = Schema {
+                classes: vec![SchemaClass {
+                    name: "IntValue".into(),
+                    props: vec![SchemaProp { name: "Value".into(), ty }],
+                    events: vec![],
+                }],
+                global_props: vec![(0, 0)],
+                ..Default::default()
+            };
+            for (input, expected) in [
+                (PropValue::Float(42.6), 43i64),
+                (PropValue::Float(-7.4), -7i64),
+                (PropValue::Float32(19.5), 20i64),
+            ] {
+                let frame = property(&schema, 12, "IntValue", "Value", &input).unwrap();
+                let mut dec = Decoder::new();
+                dec.schema = Some(schema.clone());
+                let ops = dec.decode_frame(frame[0], &frame[1..]);
+                assert!(dec.errors.is_empty(), "ty {ty:#x}: {:?}", dec.errors);
+                let expected_val = if expect_int64 {
+                    PropValue::Int64(expected)
+                } else {
+                    PropValue::Int(expected)
+                };
+                assert!(
+                    matches!(&ops[0], RepOp::ChangeProperty { value, .. } if value == &expected_val),
+                    "ty {ty:#x} input {input:?} -> {ops:?}"
+                );
+            }
+            for non_finite in [
+                PropValue::Float(f64::NAN),
+                PropValue::Float(f64::INFINITY),
+                PropValue::Float(f64::NEG_INFINITY),
+                PropValue::Float32(f32::NAN),
+                PropValue::Float32(f32::INFINITY),
+            ] {
+                assert!(
+                    property(&schema, 12, "IntValue", "Value", &non_finite).is_err(),
+                    "non-finite {non_finite:?} must fail on ty {ty:#x}"
+                );
+            }
+        }
+
+        // Int / Int64 -> Float32 (0x0b) and Float64 (0x0c) with exact LE wire bytes
+        let schema_f32 = Schema {
+            classes: vec![SchemaClass {
+                name: "NumberValue".into(),
+                props: vec![SchemaProp { name: "Value".into(), ty: 0x0b }],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0)],
+            ..Default::default()
+        };
+        for (input, expected_f32) in [
+            (PropValue::Int(42), 42.0f32),
+            (PropValue::Int64(-123_456), -123_456.0f32),
+        ] {
+            let frame = property(&schema_f32, 13, "NumberValue", "Value", &input).unwrap();
+            let expected_bytes = expected_f32.to_le_bytes();
+            assert!(
+                frame.windows(4).any(|w| w == expected_bytes),
+                "missing LE f32 bytes for {input:?}"
+            );
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema_f32.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            assert!(
+                matches!(&ops[0], RepOp::ChangeProperty { value: PropValue::Float32(v), .. } if *v == expected_f32),
+                "{ops:?}"
+            );
+        }
+
+        let schema_f64 = Schema {
+            classes: vec![SchemaClass {
+                name: "NumberValue".into(),
+                props: vec![SchemaProp { name: "Value".into(), ty: 0x0c }],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0)],
+            ..Default::default()
+        };
+        for (input, expected_f64) in [
+            (PropValue::Int(-99), -99.0f64),
+            (PropValue::Int64(9_007_199_254_740_991), 9_007_199_254_740_991.0f64),
+        ] {
+            let frame = property(&schema_f64, 14, "NumberValue", "Value", &input).unwrap();
+            let expected_bytes = expected_f64.to_le_bytes();
+            assert!(
+                frame.windows(8).any(|w| w == expected_bytes),
+                "missing LE f64 bytes for {input:?}"
+            );
+            let mut dec = Decoder::new();
+            dec.schema = Some(schema_f64.clone());
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+            assert!(
+                matches!(&ops[0], RepOp::ChangeProperty { value: PropValue::Float(v), .. } if *v == expected_f64),
+                "{ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terrain_packet_roundtrip() {
+        use crate::replicator::{Decoder, RepOp, TerrainChunk, TerrainRun};
+        let chunks = vec![
+            TerrainChunk {
+                mode: Some(0),
+                origin: [16, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: vec![
+                    TerrainRun { length: 256, material: 2, occupancy: 255, water: 0 },
+                    TerrainRun { length: 256, material: 2, occupancy: 200, water: 0 },
+                    // Remaining 4096 - 512 = 3584 voxels as 14 runs of 256 Air
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                    TerrainRun { length: 256, material: 0, occupancy: 0, water: 0 },
+                ],
+                boxes: vec![([0, 0, 0], [16, 16, 16])],
+            },
+            TerrainChunk {
+                mode: Some(0),
+                origin: [32, 0, -32],
+                size_log2: 4,
+                lod: 0,
+                runs: Vec::new(),
+                boxes: Vec::new(),
+            },
+        ];
+        let frame = terrain(0x42, true, &chunks).expect("encode terrain");
+        assert_eq!(frame[0], 0x8d);
+        let mut dec = Decoder::new();
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+        assert_eq!(ops.len(), 1);
+        match &ops[0] {
+            RepOp::Terrain { id, chunks: out } => {
+                assert_eq!(*id, 0x42);
+                assert_eq!(out.len(), 2);
+                assert_eq!(out[0].origin, [16, 0, -32]);
+                assert_eq!(out[0].runs.len(), 16);
+                assert_eq!(out[0].runs[0].material, 2);
+                assert_eq!(out[0].runs[1].occupancy, 200);
+                assert_eq!(out[0].boxes, vec![([0, 0, 0], [16, 16, 16])]);
+                assert_eq!(out[1].origin, [32, 0, -32]);
+                assert!(out[1].runs.is_empty());
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+    }
+
 }

@@ -305,7 +305,6 @@ impl Document {
             }
         }
         self.prune_selection();
-        self.gc_limbo();
         self.revision += 1;
         true
     }

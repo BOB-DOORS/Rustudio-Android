@@ -1533,7 +1533,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(match super::avatar::web::poll(id) {
                 None => MultiValue::new(),
                 Some(Ok((status, text))) => MultiValue::from_vec(vec![
-                    Value::Integer(status as i64),
+                    Value::Integer(status as mlua::Integer),
                     Value::String(lua.create_string(text)?),
                 ]),
                 Some(Err(e)) => MultiValue::from_vec(vec![Value::Integer(0), Value::String(lua.create_string(e)?)]),
@@ -1797,4 +1797,20 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gui_input_luau_compile_tests {
+    #[test]
+    fn gui_input_luau_compiles_within_register_limit() {
+        let lua = mlua::Lua::new();
+        let src = include_str!("gui_input.luau");
+        let decl = src.find("local ADORN_H = {}").expect("ADORN_H declaration");
+        let first_use = src.find("ADORN_H.").expect("ADORN_H usage");
+        assert!(decl < first_use, "ADORN_H must be declared before first use");
+        lua.load(src)
+            .set_name("rustudio.gui_input")
+            .into_function()
+            .expect("gui_input.luau must compile without hitting Luau local register limit");
+    }
 }

@@ -26,3 +26,4 @@
 
 ## Round Progress Log
 - **Round 1 (`round-1-verified`):** Completed 10/10 worker audit + reviewer sign-off. All 91 files classified (`82 PORT`, `8 SPLIT`, `1 DROP_RENDERER`).
+- **Round 2 (`round-2-verified`):** Ported all 55 core/backend `PORT` files (Team Create `rustudio-net`/`live_sync`, Cloud `rustudio-account`/`cloud_ui`/`cloud_mcp`, Model Import `rustudio-core`/`import_studio`, `rustudio-engine` 26 files, `plugin_host` 8 files, `android/storage.rs`, build/cargo/luau/tools). Verified `cargo check --locked --offline -p rustudio-core -p rustudio-net -p rustudio-account -p rustudio-engine` (exit 0), `cargo test -p rustudio-core --lib` (276 passed, 0 failed, 12 ignored), `cargo test -p rustudio-net --lib` (153 passed, 0 failed), `cargo test -p rustudio-account --lib` (89 passed, 0 failed, 18 ignored), and 0-byte diff across all blacklisted renderer/player/physics/Android-runtime files.

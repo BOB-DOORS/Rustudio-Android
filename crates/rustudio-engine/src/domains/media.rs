@@ -760,7 +760,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         ("AudioSearchParams", "MaxPageSize") => {
             let w = world(lua)?;
             Some(Value::Integer(match w.d().prop(r, "MaxPageSize") {
-                Some(Variant::Int32(i)) => i as i64,
+                Some(Variant::Int32(i)) => i as mlua::Integer,
                 _ => 0,
             }))
         }
@@ -1306,7 +1306,11 @@ fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
     // Studio loads an AudioPlayer's asset once it's in the DataModel: a
     // Clone() not yet parented reads IsReady false, TimeLength 0 (Laser
     // Tag's playSoundFromSource clones, measured 2026-11-12).
-    if id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
+    let auto_load = world(lua)?.d().prop(r, "AutoLoad").and_then(|v| match v {
+        Variant::Bool(b) => Some(b),
+        _ => None,
+    }).unwrap_or(true);
+    if !auto_load || id.trim().is_empty() || !in_dm(world(lua)?.d(), r) {
         return Ok(());
     }
     let got = start_load(&id, true);
@@ -1405,7 +1409,7 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         let id = m.next_action;
         m.next_action += 1;
         m.actions.push(Action { id, target: r, play, at });
-        return Ok(one(Value::Integer(id)));
+        return Ok(one(Value::Integer(id as mlua::Integer)));
     }
     set_playing(lua, r, play)?;
     Ok(MultiValue::new())
@@ -1797,7 +1801,7 @@ fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> 
     for v in t.sequence_values::<Value>() {
         if let Some(n) = match v? {
             Value::Number(n) => Some(n.round() as i64),
-            Value::Integer(i) => Some(i),
+            Value::Integer(i) => Some(i.into()),
             _ => None,
         } {
             if !ids.contains(&n) {

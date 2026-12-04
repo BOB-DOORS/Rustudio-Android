@@ -361,17 +361,18 @@ const SAF_OPEN_DOC_REQUEST_CODE: i32 = 0x5254;
 /// Dedicated result slot for Android's SAF System Picker (`REQ_SAF_OPEN_DOC`).
 /// Completely separate from [`OPENED`] (which handles external "Open with" VIEW
 /// intents) so picking images/models/audio never triggers place-open prompts.
-static SAF_PICKER_RESULT: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+static SAF_PICKER_RESULT: std::sync::Mutex<Option<Result<Vec<PathBuf>, String>>> =
+    std::sync::Mutex::new(None);
 
 fn clear_saf_picker_result() {
     *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn set_saf_picker_result(paths: Vec<PathBuf>) {
-    *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths);
+fn set_saf_picker_result(outcome: Result<Vec<PathBuf>, String>) {
+    *SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
 }
 
-fn take_saf_picker_result() -> Option<Vec<PathBuf>> {
+fn take_saf_picker_result() -> Option<Result<Vec<PathBuf>, String>> {
     SAF_PICKER_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -691,12 +692,18 @@ impl Picker {
     fn show_inner(&mut self, ctx: &egui::Context) -> Option<Option<Vec<PathBuf>>> {
         let sp = storage_palette();
         // 1. Check if Android's System Picker (SAF) returned a result while paused/resumed.
-        if let Some(paths) = take_saf_picker_result() {
+        if let Some(outcome) = take_saf_picker_result() {
             self.waiting_system_picker = false;
-            if !paths.is_empty() {
-                self.clear_thumbnails();
-                let picked = if self.multi { paths } else { vec![paths[0].clone()] };
-                return Some(Some(picked));
+            match outcome {
+                Ok(paths) if !paths.is_empty() => {
+                    self.clear_thumbnails();
+                    let picked = if self.multi { paths } else { vec![paths[0].clone()] };
+                    return Some(Some(picked));
+                }
+                Ok(_) => {}
+                Err(msg) => {
+                    self.error = Some(msg);
+                }
             }
         }
         if self.waiting_system_picker {
@@ -726,24 +733,8 @@ impl Picker {
         let mut open = true;
         let mut nav_dir: Option<PathBuf> = None;
 
-        egui::Area::new(egui::Id::new("android-file-picker-backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                ui.painter().rect_filled(screen, 0.0, sp.overlay_scrim);
-            });
-
-        egui::Window::new(RichText::new(title).strong().color(sp.text_primary))
-            .id(egui::Id::new("android-file-picker"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .fixed_size(win_size)
-            .min_size(win_size)
-            .max_size(win_size)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        let modal = egui::Modal::new(egui::Id::new("android-file-picker"))
+            .backdrop_color(sp.overlay_scrim)
             .frame(
                 egui::Frame::new()
                     .fill(sp.bg_window)
@@ -752,9 +743,34 @@ impl Picker {
                     .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
+                ui.set_min_size(win_size);
+                ui.set_max_size(win_size);
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                 ui.spacing_mut().button_padding = Vec2::new(7.0, 4.0);
                 let inner_w = ui.available_width().max(280.0);
+
+                // Modal header row (title + close button)
+                ui.allocate_ui_with_layout(
+                    egui::vec2(inner_w, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(&title).size(14.0).strong().color(sp.text_primary));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("×").size(15.0).color(sp.text_muted))
+                                        .frame(false)
+                                        .min_size(Vec2::new(26.0, 24.0)),
+                                )
+                                .on_hover_text("Close")
+                                .clicked()
+                            {
+                                open = false;
+                            }
+                        });
+                    },
+                );
+                ui.separator();
 
                 // ==================== 1. TOP TOOLBAR (~30px, clipped) ====================
                 ui.allocate_ui_with_layout(
@@ -1290,10 +1306,13 @@ Use System Picker or copy files into this folder.".to_string()
                 );
             });
 
+        if modal.should_close() {
+            open = false;
+        }
         if let Some(dir) = nav_dir {
             self.go(&dir);
         }
-        if !open {
+        if !open && result.is_none() {
             result = Some(None);
         }
         if result.is_some() {
@@ -2039,10 +2058,31 @@ pub unsafe fn jni_on_saf_document_opened(
         }
     };
 
+    set_saf_picker_result(parse_saf_callback_payload(&s, import_uri));
+    super::lifecycle::wake();
+}
+
+/// Parses the newline-delimited payload passed by `RustudioActivity.java` to
+/// [`jni_on_saf_document_opened`] into either selected local file paths (`Ok`)
+/// or a user-facing error (`Err`) when `ERR:` lines were reported and no files
+/// succeeded. An empty/whitespace-only payload represents user cancellation
+/// (`Ok(Vec::new())`).
+fn parse_saf_callback_payload(
+    payload: &str,
+    mut resolve_uri: impl FnMut(&str) -> Option<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
-    for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("content://") || line.starts_with("file://") {
-            if let Some(p) = import_uri(line) {
+    let mut saf_error: Option<String> = None;
+    for line in payload.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(err) = line.strip_prefix("ERR:") {
+            let msg = err.trim();
+            saf_error = Some(if msg.is_empty() {
+                "Failed to read selected file from system picker".to_string()
+            } else {
+                format!("Failed to read selected file: {msg}")
+            });
+        } else if line.starts_with("content://") || line.starts_with("file://") {
+            if let Some(p) = resolve_uri(line) {
                 paths.push(p);
             }
         } else {
@@ -2052,8 +2092,15 @@ pub unsafe fn jni_on_saf_document_opened(
             }
         }
     }
-    set_saf_picker_result(paths);
-    super::lifecycle::wake();
+    if paths.is_empty() {
+        if let Some(err) = saf_error {
+            Err(err)
+        } else {
+            Ok(paths)
+        }
+    } else {
+        Ok(paths)
+    }
 }
 
 // ------------------------------------------------------- the opening marker
@@ -2162,4 +2209,49 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saf_callback_parses_err_vs_empty_cancel() {
+        // Empty or whitespace-only payload means the user cancelled the SAF picker.
+        assert_eq!(parse_saf_callback_payload("", |_| None), Ok(Vec::new()));
+        assert_eq!(parse_saf_callback_payload("  \n\t  \n", |_| None), Ok(Vec::new()));
+
+        // `ERR:` with detail surfaces as Err so Picker.error displays it rather than swallowing it.
+        assert_eq!(
+            parse_saf_callback_payload("ERR:Failed to copy selected document", |_| None),
+            Err("Failed to read selected file: Failed to copy selected document".to_string()),
+        );
+
+        // Bare `ERR:` with blank message falls back to a default user-facing error.
+        assert_eq!(
+            parse_saf_callback_payload("  ERR:   ", |_| None),
+            Err("Failed to read selected file from system picker".to_string()),
+        );
+
+        // If at least one URI succeeds alongside an ERR line, return the resolved file(s).
+        let picked = PathBuf::from("/tmp/picked_asset.png");
+        assert_eq!(
+            parse_saf_callback_payload(
+                "content://com.android.providers.downloads/doc/1\nERR:Second file unreadable",
+                |uri| (uri == "content://com.android.providers.downloads/doc/1").then(|| picked.clone()),
+            ),
+            Ok(vec![picked]),
+        );
+
+        // Static slot preserves Err vs Ok(vec![]) distinguishably.
+        clear_saf_picker_result();
+        set_saf_picker_result(parse_saf_callback_payload("ERR:Permission denied", |_| None));
+        assert_eq!(
+            take_saf_picker_result(),
+            Some(Err("Failed to read selected file: Permission denied".to_string())),
+        );
+        set_saf_picker_result(parse_saf_callback_payload("", |_| None));
+        assert_eq!(take_saf_picker_result(), Some(Ok(Vec::new())));
+        assert_eq!(take_saf_picker_result(), None);
+    }
 }

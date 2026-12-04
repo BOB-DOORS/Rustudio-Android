@@ -306,15 +306,28 @@ fn gltf_node_rest_trs(node: &serde_json::Value) -> (Vec3, Quat, Vec3) {
             }
             if ok {
                 let mat = Mat4::from_cols_array(&arr);
-                let (s, r, t) = mat.to_scale_rotation_translation();
-                let t = if t.is_finite() { t } else { Vec3::ZERO };
-                let r = if r.is_finite() && r.length_squared() > 1e-12 {
-                    r.normalize()
-                } else {
-                    Quat::IDENTITY
-                };
-                let s = if s.is_finite() { s } else { Vec3::ONE };
-                return (t, r, s);
+                let det = mat.determinant();
+                if det.is_finite() && det.abs() > 1e-12 {
+                    let (s, r, t) = mat.to_scale_rotation_translation();
+                    let t = if t.is_finite() { t } else { Vec3::ZERO };
+                    let r = if r.is_finite() && r.length_squared() > 1e-12 {
+                        r.normalize()
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    let s = if s.is_finite() { s } else { Vec3::ONE };
+                    return (t, r, s);
+                }
+                let rigid = RigidTr::from_mat4(mat);
+                let sx = mat.x_axis.truncate().length();
+                let sy = mat.y_axis.truncate().length();
+                let sz = mat.z_axis.truncate().length();
+                let s = Vec3::new(
+                    if sx.is_finite() { sx } else { 1.0 },
+                    if sy.is_finite() { sy } else { 1.0 },
+                    if sz.is_finite() { sz } else { 1.0 },
+                );
+                return (rigid.pos, rigid.rot, s);
             }
         }
     }
@@ -416,29 +429,36 @@ pub(crate) fn compute_rig_scale_ratio(
         }
         if let Some(Variant::CFrame(cf)) = doc.prop(desc.referent(), "CFrame") {
             let len = Vec3::new(cf.position.x, cf.position.y, cf.position.z).length();
-            if len.is_finite() && len > 1e-4 {
+            if len.is_finite() && len > 1e-6 {
                 rig_bone_len.entry(desc.name.clone()).or_insert(len);
             }
         }
     }
+    let model_scale_fallback = || -> f32 {
+        match doc.prop(rig_ref, "Scale") {
+            Some(Variant::Float32(s)) if s.is_finite() && s > 1e-4 => s,
+            Some(Variant::Float64(s)) if s.is_finite() && s > 1e-4 => s as f32,
+            _ => 1.0,
+        }
+    };
     if rig_bone_len.is_empty() {
-        return 1.0;
+        return model_scale_fallback();
     }
     let mut ratios: Vec<f32> = Vec::new();
     for &(bname, rest_local_pos) in anim_child_bones {
         let anim_len = rest_local_pos.length();
-        if !anim_len.is_finite() || anim_len <= 1e-4 {
+        if !anim_len.is_finite() || anim_len <= 1e-6 {
             continue;
         }
         if let Some(&rig_len) = rig_bone_len.get(bname) {
             let r = rig_len / anim_len;
-            if r.is_finite() && r > 1e-4 && r < 1e4 {
+            if r.is_finite() && r > 1e-6 && r < 1e6 {
                 ratios.push(r);
             }
         }
     }
     if ratios.is_empty() {
-        return 1.0;
+        return model_scale_fallback();
     }
     ratios.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let med = ratios[ratios.len() / 2];
@@ -771,6 +791,30 @@ pub(crate) fn parse_gltf_animations(
                             skin_bone_nodes.insert(anc);
                         }
                     }
+                }
+            } else {
+                // Even when `skin.skeleton` is omitted, include unweighted intermediate
+                // nodes lying between two weighted joints so their animations are preserved.
+                let mut extra_ancs = Vec::new();
+                for &ji in &joint_ids {
+                    let mut chain = Vec::new();
+                    let mut cur = ji;
+                    let mut guard = 0usize;
+                    while guard < nodes.len() {
+                        let Some(p) = node_parent.get(cur).copied().flatten() else {
+                            break;
+                        };
+                        guard += 1;
+                        if skin_bone_nodes.contains(&p) {
+                            extra_ancs.extend(chain.drain(..));
+                            break;
+                        }
+                        chain.push(p);
+                        cur = p;
+                    }
+                }
+                for anc in extra_ancs {
+                    skin_bone_nodes.insert(anc);
                 }
             }
         }
@@ -1314,7 +1358,9 @@ impl Editor {
                 matches!(d.class.as_str(), "Motor6D" | "AnimationConstraint")
             });
             let has_bone = self.game.doc.dom.descendants_of(rig_ref).any(|d| d.class == "Bone");
-            if has_bone && !has_motor {
+            let is_standard_humanoid = self.game.doc.find_named(rig_ref, "UpperTorso").is_some()
+                || self.game.doc.find_named(rig_ref, "Torso").is_some();
+            if has_bone && (!has_motor || !is_standard_humanoid) {
                 None
             } else if self.game.doc.find_named(rig_ref, "UpperTorso").is_some() {
                 Some(RigKind::R15)
@@ -1488,7 +1534,6 @@ impl Editor {
                                 let child_bones: Vec<(&str, Vec3)> = clip
                                     .bones
                                     .iter()
-                                    .filter(|b| b.parent.is_some())
                                     .map(|b| (b.name.as_str(), b.rest_local_pos))
                                     .collect();
                                 compute_rig_scale_ratio(&self.game.doc, rr, &child_bones)
@@ -1610,7 +1655,6 @@ impl Editor {
                     let child_bones: Vec<(&str, Vec3)> = clip
                         .bones
                         .iter()
-                        .filter(|b| b.parent.is_some())
                         .map(|b| (b.name.as_str(), b.rest_local_pos))
                         .collect();
                     let scale_ratio = compute_rig_scale_ratio(&self.game.doc, rig_ref, &child_bones);
@@ -2674,5 +2718,84 @@ Connections: {{\n\
         let ply_meshes = crate::export_3d::parse_ply(Path::new("tri.ply"), ascii_ply).expect("parse_ply");
         assert_eq!(ply_meshes.len(), 1);
         assert_eq!(ply_meshes[0].positions.len(), 3);
+    }
+
+    #[test]
+    fn gltf_negative_scale_mirror_singular_matrix_and_scale_100_partial_clip() {
+        // 1. Singular (zero-scale) node matrix must not panic in gltf_node_rest_trs.
+        let singular = serde_json::json!({
+            "matrix": [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 1.0,2.0,3.0,1.0]
+        });
+        let (t, r, s) = gltf_node_rest_trs(&singular);
+        assert!(t.abs_diff_eq(Vec3::new(1.0, 2.0, 3.0), 1e-5));
+        assert!(r.is_finite() && s.is_finite());
+
+        // 2. Negative-scaled (mirrored) Armature ancestor + partial clip animating only a child bone.
+        let mut bin = Vec::new();
+        let push_f32s = |bin: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            let off = bin.len();
+            for &x in xs {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        };
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let (off_t, len_t) = push_f32s(&mut bin, &[0.0, 1.0]);
+        let (off_r, len_r) = push_f32s(&mut bin, &[q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]);
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": off_t, "byteLength": len_t },
+                { "buffer": 0, "byteOffset": off_r, "byteLength": len_r }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "nodes": [
+                { "name": "MirroredArmature", "scale": [-0.01, 0.01, 0.01], "children": [1] },
+                { "name": "Root", "translation": [0.0, 0.0, 0.0], "children": [2] },
+                { "name": "Arm", "translation": [0.0, 100.0, 0.0] }
+            ],
+            "skins": [{ "joints": [1, 2] }],
+            "animations": [{
+                "name": "Wave",
+                "samplers": [{ "input": 0, "output": 1, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 2, "path": "rotation" } }]
+            }]
+        });
+        let glb = build_test_glb(&json, &bin);
+        let clips = parse_gltf_animations(&glb, None, None).expect("parse mirrored glb");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].bones.len(), 1);
+        assert_eq!(clips[0].bones[0].name, "Arm");
+        // Rest frame delta must be identity even under negative-scale Armature.
+        let xf0 = rustudio_core::math::Xform::from_cframe(&clips[0].frames[0].poses[&0]);
+        assert!(xf0.pos.length() < 1e-4);
+        assert!(xf0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
+        // Partial clip child bone rest_local_pos is measured against skin parent Root (1.0m),
+        // so compute_rig_scale_ratio resolves 100x on a Model.Scale = 100 rig.
+        let mut doc = rustudio_core::doc::Document::empty();
+        let root = doc.dom.root_ref();
+        let ws = doc.insert(root, InstanceBuilder::new("Workspace"));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_property("Scale", Variant::Float32(100.0)));
+        let part = doc.insert(model, InstanceBuilder::new("MeshPart"));
+        let rb = doc.insert(part, InstanceBuilder::new("Bone").with_name("Root"));
+        let _ab = doc.insert(
+            rb,
+            InstanceBuilder::new("Bone")
+                .with_name("Arm")
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 100.0, 0.0), Matrix3::identity())),
+        );
+        let all_bones: Vec<(&str, Vec3)> = clips[0]
+            .bones
+            .iter()
+            .map(|b| (b.name.as_str(), b.rest_local_pos))
+            .collect();
+        let ratio = compute_rig_scale_ratio(&doc, model, &all_bones);
+        assert!((ratio - 100.0).abs() < 1e-2, "expected 100.0 scale ratio on partial clip, got {ratio}");
     }
 }

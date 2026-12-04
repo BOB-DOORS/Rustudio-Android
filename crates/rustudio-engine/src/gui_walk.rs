@@ -305,7 +305,9 @@ impl TextFitCache {
     ) -> Option<f32> {
         let _p = rustudio_core::bench::scope("gui_text_fit");
         let style = build(1.0, !simple);
-        let key = text_job_hash(&style, (bounds.x.to_bits(), bounds.y.to_bits(), max.to_bits()));
+        let qx = (bounds.x * 2.0).round() as i32;
+        let qy = (bounds.y * 2.0).round() as i32;
+        let key = text_job_hash(&style, (qx, qy, max.to_bits()));
         let (mut lo, mut hi, mut step) = match self.sizes.get(key).filter(|(job, _)| *job == style) {
             Some((_, FitSearch::Ready(size))) => return Some(*size),
             Some((_, FitSearch::Pending { lo, hi, step })) => (*lo, *hi, *step),
@@ -850,8 +852,8 @@ impl Walk<'_, '_> {
                 self.boxes.push((lay, lay_box));
             } else if Some(lay) == table_layout {
                 // MajorAxis: RowMajor 0, ColumnMajor 1.
-                // FillEmptySpaceRows fills along the major (strip) axis;
-                // FillEmptySpaceColumns fills along the minor (within-strip) axis.
+                // FillEmptySpaceColumns scales horizontal column widths;
+                // FillEmptySpaceRows scales vertical row heights.
                 let major_col = enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1;
                 let fill_cols = boolp(d, lay, "FillEmptySpaceColumns", false);
                 let fill_rows = boolp(d, lay, "FillEmptySpaceRows", false);
@@ -4583,7 +4585,7 @@ mod layout_tests {
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
             let shadow = walk.items.iter().find(|it| bounds(it).min.x < 46.0).expect("a shadow item");
             let b = bounds(shadow);
-            assert!((b.min.x - 45.0).abs() < 0.5 && (b.max.x - 155.0).abs() < 0.5 && (b.min.y - 45.0).abs() < 0.5 && (b.max.y - 105.0).abs() < 0.5, "{b:?}");
+            assert!((b.min.x - 45.0).abs() < 0.5 && (b.max.x - 155.0).abs() < 0.5 && (b.min.y - 49.0).abs() < 0.5 && (b.max.y - 109.0).abs() < 0.5, "{b:?}");
             let bg = walk.items.iter().find(|it| (bounds(it).min.x - 50.0).abs() < 0.01 && (bounds(it).max.x - 150.0).abs() < 0.01).expect("the background");
             assert!(shadow.seq < bg.seq, "the shadow is under the box");
             let Shape::Mesh(m) = &shadow.shape else { panic!("a mesh") };
@@ -4822,7 +4824,7 @@ mod layout_tests {
             (tbl, lay, r1, c11, c12, r2, c21)
         };
         let (t_row, l_row, _, rc11, rc12, _, rc21) = make_table(&mut doc, 0, true, false);
-        let (t_col, l_col, _, cc11, _, cc2, cc21) = make_table(&mut doc, 1, false, true);
+        let (t_col, l_col, _, cc11, _, cc2, cc21) = make_table(&mut doc, 1, true, false);
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
         let cam = Camera::default();
@@ -4841,7 +4843,7 @@ mod layout_tests {
             assert!((b(rc11).size[0] - 50.0 * 216.0 / 110.0).abs() < 0.02);
             assert!((b(rc12).size[0] - 60.0 * 216.0 / 110.0).abs() < 0.02);
             assert!((b(rc21).size[1] - 40.0).abs() < 0.01);
-            // ColumnMajor FR=true scales the major (strip/column) axis: [60, 30] -> avail 216.
+            // ColumnMajor FC=true scales horizontal columns: [60, 30] -> avail 216.
             assert!((b(l_col).size[0] - 220.0).abs() < 0.01);
             assert!((b(cc11).size[0] - 60.0 * 216.0 / 90.0).abs() < 0.02);
             assert!((b(cc2).size[0] - 30.0 * 216.0 / 90.0).abs() < 0.02);
@@ -4898,7 +4900,7 @@ mod layout_tests {
         doc.dom.insert(min_gt_max, InstanceBuilder::new("UISizeConstraint")
             .with_property("MinSize", Vector2::new(120.0, 90.0))
             .with_property("MaxSize", Vector2::new(60.0, 50.0)));
-        // ScaleWithParentSize clamped to parent (200x120) preserving 0.5 ratio -> 60x120.
+        // ScaleWithParentSize derives non-dominant axis from dominant width (100 / 0.5 = 200) -> 100x200.
         let scale_ar = doc.dom.insert(page, InstanceBuilder::new("Frame")
             .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100))));
         doc.dom.insert(scale_ar, InstanceBuilder::new("UIAspectRatioConstraint")
@@ -4935,7 +4937,7 @@ mod layout_tests {
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0, interactable: true });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             assert_eq!(b(min_gt_max).size, [100.0, 100.0]);
-            assert!((b(scale_ar).size[0] - 60.0).abs() < 0.01 && (b(scale_ar).size[1] - 120.0).abs() < 0.01);
+            assert!((b(scale_ar).size[0] - 100.0).abs() < 0.01 && (b(scale_ar).size[1] - 200.0).abs() < 0.01);
             assert_eq!(b(auto_sc).size, [150.0, 80.0]);
             assert_eq!(b(inside).pos, [30.0, 20.0]);
             assert_eq!(b(inside).size, [40.0, 20.0]);

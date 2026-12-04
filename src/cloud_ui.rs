@@ -166,6 +166,8 @@ struct ExperienceSettingsState {
     description: String,
     playable_devices: HashSet<String>,
     studio_access_to_apis: bool,
+    allow_third_party_sales: bool,
+    allow_third_party_teleports: bool,
     cloud_avatar_type: Option<u32>,
 }
 
@@ -438,6 +440,7 @@ struct LiveView {
     /// brought a Terrain without any (`saved_terrain`).
     saved_terrain: Option<std::sync::mpsc::Receiver<SavedPlaceTerrain>>,
     terrain_lods: HashMap<[i32; 3], u8>,
+    last_terrain: Option<rustudio_core::terrain::Voxels>,
 }
 
 impl LiveView {
@@ -608,6 +611,7 @@ const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 fn disconnect_reason(error: &str) -> String {
     let code = error.rsplit("error ").next().and_then(|n| n.trim().parse::<u64>().ok()).filter(|c| c >> 40 == 1).map(|c| c & 0xffff);
     let text = match code {
+        Some(0x101) => "the server closed the session (try rejoining in a moment)",
         Some(0x102) => "unsupported version",
         Some(0x103) => "protocol mismatch",
         Some(0x104) => "the server could not read an edit rustudio sent (Error while receiving data)",
@@ -954,6 +958,15 @@ impl CloudUi {
 
     pub fn busy(&self) -> bool {
         self.jobs > 0 || self.live.as_ref().is_some_and(|v| v.document_id.is_none())
+    }
+
+    /// Returns the cached list of Roblox groups if already fetched and non-empty.
+    pub fn cached_groups(&self) -> Option<&[GroupInfo]> {
+        self.groups
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
     }
 
     /// The API for a job: the session's (a downloader copy, so the account
@@ -1579,12 +1592,22 @@ impl CloudUi {
         self.conflict = None;
         self.save_pending = true;
         let avatar_type = doc_avatar_type(doc);
-        let (dom, roots) = doc.save_snapshot();
+        let (mut dom, roots) = doc.save_snapshot();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
+                // Upload any local imported `rbxtemp://rustudio/import/...` meshes,
+                // textures, and audio to Roblox before serializing so published
+                // MeshParts never render invisible in live Roblox games.
+                let uploaded_count = materialize_local_assets_for_publish(&api, None, &mut dom);
+                if uploaded_count > 0 {
+                    let _ = tx.send(Msg::Log(
+                        Level::Info,
+                        format!("Uploaded {uploaded_count} local imported asset(s) to Roblox before publishing"),
+                    ));
+                }
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
                 let mut bytes = Vec::new();
@@ -1966,6 +1989,18 @@ impl Editor {
                                 }
                                 s.studio_access_to_apis = cfg
                                     .get("studioAccessToApisAllowed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.allow_third_party_sales = cfg
+                                    .pointer("/permissions/IsThirdPartyPurchaseAllowed")
+                                    .or_else(|| cfg.pointer("/permissions/isThirdPartyPurchaseAllowed"))
+                                    .or_else(|| cfg.get("allowThirdPartySales"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.allow_third_party_teleports = cfg
+                                    .pointer("/permissions/IsThirdPartyTeleportAllowed")
+                                    .or_else(|| cfg.pointer("/permissions/isThirdPartyTeleportAllowed"))
+                                    .or_else(|| cfg.get("allowThirdPartyTeleports"))
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
                                 s.cloud_avatar_type = cfg
@@ -2419,7 +2454,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
-                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
+                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
             }
@@ -2513,7 +2548,7 @@ impl Editor {
             let live=self.cloud.live.as_mut().unwrap();
             let result=live.drafts.commit_text(id,conflict).and_then(|text| {
                 let inst=self.game.doc.dom.get_by_ref(reference).ok_or("The script was removed")?;
-                let guid=inst.properties.get(&"ScriptGuid".into()).and_then(|v| if let rbx_types::Variant::String(g)=v {Some(g.clone())} else {None});
+                let guid=inst.properties.get(&"ScriptGuid".into()).and_then(|v| match v { rbx_types::Variant::String(g) if !g.is_empty() => Some(g.clone()), _ => None });
                 if let (Some(service),Some(guid))=(live.script_service,guid) {
                     if !live.script_configuration_sent {
                         live.session.send_event(service,"LiveScriptingService".into(),"LiveEditingClientConfiguration".into(),vec![rustudio_net::scripts::client_configuration()]).map_err(|e|e.to_string())?;
@@ -2579,7 +2614,36 @@ impl Editor {
                     (format!("moved {}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_reparent(id, parent))
                 }
                 LiveOp::Property { reference, id, class, name, value } => {
-                    (format!("set {}.{name}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_property(id, class, name, value))
+                    if class == "Terrain" && name == "SmoothGrid" {
+                        let bytes = match &value {
+                            rustudio_net::replicator::PropValue::BinaryString(b) => Some(b.as_slice()),
+                            _ => None,
+                        };
+                        if let Some(b) = bytes {
+                            if let Ok(new_voxels) = rustudio_core::terrain::Voxels::decode(b) {
+                                let chunks = build_live_terrain_chunks(live.last_terrain.as_ref(), &new_voxels);
+                                live.last_terrain = Some(new_voxels);
+                                if chunks.is_empty() {
+                                    continue;
+                                }
+                                let mut send_res = Ok(());
+                                let count = chunks.len();
+                                for batch in chunks.chunks(32) {
+                                    if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                                        send_res = Err(e);
+                                        break;
+                                    }
+                                }
+                                (format!("terrain ({count} chunk(s))"), send_res)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (format!("set {}.{name}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_property(id, class, name, value))
+                    }
                 }
                 LiveOp::Source { id, text } => {
                     if let Err(error) = live.drafts.edit(id, text) { self.warn(error); }
@@ -2736,6 +2800,9 @@ impl Editor {
                         if let Some(inst) = self.game.doc.dom.get_by_ref_mut(terrain) {
                             if need_voxels {
                                 if let Some(grid) = saved.smooth_grid {
+                                    if let Ok(v) = rustudio_core::terrain::Voxels::decode(&grid) {
+                                        live.last_terrain = Some(v);
+                                    }
                                     inst.properties.insert("SmoothGrid".into(), rbx_types::Variant::BinaryString(grid.into()));
                                     live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "SmoothGrid".into()));
                                     loaded_voxels = true;
@@ -2819,6 +2886,11 @@ impl Editor {
                 LiveEvent::Stage(stage) => {
                     log::info!("Team Create join stage (place={}): {stage:?}", live.place);
                     if live.document_id.is_none() {
+                        if matches!(stage, rustudio_net::live::JoinStage::Connecting) {
+                            live.model = Default::default();
+                            live.terrain_lods.clear();
+                            live.last_terrain = None;
+                        }
                         if let Some(j) = self.cloud.join.as_mut() { j.stage(stage); }
                     }
                 }
@@ -2854,16 +2926,30 @@ impl Editor {
                             }
                         }
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
-                            if Some(*id)==live.script_service && name=="LiveScriptingService.SendAtomicUpdateResponse" {
-                                use rustudio_net::replicator::PropValue as P;
-                                if let [P::Int(request),P::Enum(status)]=args.as_slice() {
-                                    if let Some((script,_,text))=live.script_commits.remove(request) {
+                            if Some(*id) == live.script_service && name == "LiveScriptingService.SendAtomicUpdateResponse" {
+                                if let Some((request, status)) = parse_atomic_update_response(args) {
+                                    if let Some((script, _, text)) = live.script_commits.remove(&request) {
                                         match status {
-                                            0=>{live.drafts.confirmed(script,text);self.info("Script draft committed by the Team Create server");},
-                                            2=>{live.drafts.rejected(script);self.warn("The script changed on the server; your draft was retained for comparison");},
-                                            _=>self.error("The server rejected the script commit; your draft was retained"),
+                                            0 => {
+                                                log::info!("Team Create (place={}): confirmed script draft commit (request={request}, script={script:#x})", live.place);
+                                                live.drafts.confirmed(script, text);
+                                                self.info("Script draft committed by the Team Create server");
+                                            }
+                                            2 => {
+                                                log::warn!("Team Create (place={}): script draft commit conflict (request={request}, script={script:#x}, status=2)", live.place);
+                                                live.drafts.rejected(script);
+                                                self.warn("The script changed on the server; your draft was retained for comparison");
+                                            }
+                                            other => {
+                                                log::warn!("Team Create (place={}): script draft commit rejected (request={request}, script={script:#x}, status={other})", live.place);
+                                                self.error(format!("The server rejected the script commit (status {other}); your draft was retained"));
+                                            }
                                         }
+                                    } else {
+                                        log::debug!("Team Create (place={}): SendAtomicUpdateResponse for unknown request={request} (status={status})", live.place);
                                     }
+                                } else {
+                                    log::warn!("Team Create (place={}): unexpected SendAtomicUpdateResponse args: {args:?}", live.place);
                                 }
                             }
 
@@ -2877,13 +2963,7 @@ impl Editor {
                                 if !matches!(args.first(), Some(P::Bool(true))) {
                                     self.fail_live_save(&mut live, "The Team Create server could not save the place");
                                 } else if let Some(save) = live.save_pending.take() {
-                                    let version = match args.get(1) {
-                                        Some(P::Dictionary(metadata)) => metadata.iter().find_map(|(key, value)| match (key.as_str(), value) {
-                                            ("version_number", P::Int(v)) if *v > 0 => Some(*v as u64),
-                                            _ => None,
-                                        }),
-                                        _ => None,
-                                    };
+                                    let version = parse_upload_version_number(args);
                                     if let Some(version) = version {
                                         if let Some(origin) = self.game.doc.cloud.as_mut() {
                                             origin.version = version;
@@ -2952,12 +3032,18 @@ impl Editor {
                                 }
                             }
                         }
-                        if let rustudio_net::replicator::RepOp::NewInstance { id, class, props, .. } = &op {
-                            if class=="Player" {
-                                if let Some(user)=props.iter().find_map(|(k,v)| if k=="UserId" {if let rustudio_net::replicator::PropValue::Int(user)=v {Some(*user as u64)} else {None}} else {None}) {live.players.insert(*id,user);}
-                            }
-                            if class == "Player" && props.iter().any(|(k, v)| k == "UserId" && matches!(v, rustudio_net::replicator::PropValue::Int(uid) if Some(*uid as u64) == live.owner_user)) { live.own_player = Some(*id); }
-                        }
+                        track_player_user_id_op(
+                            &op,
+                            &mut live.players,
+                            &mut live.own_player,
+                            live.owner_user,
+                            |id| {
+                                live.model
+                                    .reference(id)
+                                    .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                    .is_some_and(|inst| inst.class.as_str() == "Player")
+                            },
+                        );
                         let source_id=match &op {
                             rustudio_net::replicator::RepOp::NewInstance {id,props,..} => {
                                 let source=props.iter().find_map(|(k,v)| (k=="Source").then(|| live_source_text(v)).flatten());
@@ -3072,10 +3158,34 @@ impl Editor {
                         }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
                         live.collaborators = self.game.doc.dom.descendants().filter(|inst| inst.class.as_str()=="Collaborator").map(|inst| inst.referent()).collect();
+                        for inst in self.game.doc.dom.descendants() {
+                            if inst.class.as_str() == "Player" {
+                                if let Some(id) = live.model.server_id(inst.referent()) {
+                                    let uid = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
+                                    if let Some(uid) = uid {
+                                        live.players.entry(id).or_insert(uid);
+                                        if live.own_player.is_none() && Some(uid) == live.owner_user {
+                                            live.own_player = Some(id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
                         live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        if live.last_terrain.is_none() {
+                            if let Some(ws) = self.game.doc.workspace() {
+                                if let Some(t) = self.game.doc.find_child(ws, "Terrain") {
+                                    if let Some(rbx_types::Variant::BinaryString(b)) = self.game.doc.prop(t, "SmoothGrid") {
+                                        if let Ok(v) = rustudio_core::terrain::Voxels::decode(b.as_ref()) {
+                                            live.last_terrain = Some(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
                             || live_missing_terrain_style(&self.game.doc)
@@ -3203,6 +3313,11 @@ impl Editor {
                         }
                         log::debug!("Team Create applied {applied} terrain chunks (place={})", live.place);
                         live.saved_terrain = None;
+                        if let Some(rbx_types::Variant::BinaryString(b)) = inst.properties.get(&rbx_dom_weak::ustr("SmoothGrid")) {
+                            if let Ok(v) = rustudio_core::terrain::Voxels::decode(b.as_ref()) {
+                                live.last_terrain = Some(v);
+                            }
+                        }
                         if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
                             live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
                             changed = true;
@@ -3291,10 +3406,7 @@ impl Editor {
         for reference in &live.collaborators {
             let Some(inst) = self.game.doc.dom.get_by_ref(*reference) else { continue; };
             // Studio 0.748 CloudEditAdornable: skip local player.
-            let user = inst.properties.get(&"UserId".into()).and_then(|v| match v {
-                rbx_types::Variant::Int64(id) => Some(*id as u64),
-                _ => None,
-            });
+            let user = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
             if user.is_some() && user == live.owner_user {
                 continue;
             }
@@ -3756,10 +3868,7 @@ impl Editor {
             .flat_map(|live| {
                 live.collaborators.iter().filter_map(|r| {
                     let inst = self.game.doc.dom.get_by_ref(*r)?;
-                    let user = match inst.properties.get(&"UserId".into()) {
-                        Some(rbx_types::Variant::Int64(v)) => *v as u64,
-                        _ => 0,
-                    };
+                    let user = inst.properties.get(&"UserId".into()).and_then(variant_user_id).unwrap_or(0);
                     let own = Some(user) == live.owner_user;
                     let name = match inst.properties.get(&"Username".into()) {
                         Some(rbx_types::Variant::String(v)) => v.clone(),
@@ -3779,6 +3888,7 @@ impl Editor {
                     };
                     let line = match inst.properties.get(&"CurScriptLineNumber".into()) {
                         Some(rbx_types::Variant::Int64(v)) => *v,
+                        Some(rbx_types::Variant::Int32(v)) => i64::from(*v),
                         _ => 0,
                     };
                     Some((name, own, frame, idle, guid, line))
@@ -5526,15 +5636,32 @@ impl Editor {
         if !self.cloud.settings_open {
             return;
         }
-        let origin = self.game.doc.cloud.clone();
-        if let Some(o) = &origin {
-            if self.cloud.exp_settings.loaded_universe != Some(o.universe_id) {
-                self.cloud.exp_settings.name = o.experience.clone();
+        let origin = self.game.doc.cloud.clone().or_else(|| {
+            self.cloud
+                .live
+                .as_ref()
+                .filter(|l| l.document_id == Some(self.game.doc.id))
+                .and_then(|l| l.origin.clone())
+        });
+        let effective_universe_id = origin
+            .as_ref()
+            .map(|o| o.universe_id)
+            .filter(|&u| u > 0)
+            .or_else(|| self.live_team_create_ids().map(|(u, _)| u).filter(|&u| u > 0));
+        if let Some(u) = effective_universe_id {
+            if self.cloud.exp_settings.loaded_universe != Some(u) {
+                let fallback_name = origin
+                    .as_ref()
+                    .map(|o| o.experience.clone())
+                    .unwrap_or_default();
+                self.cloud.exp_settings.name = fallback_name.clone();
                 self.cloud.exp_settings.description.clear();
                 self.cloud.exp_settings.playable_devices.clear();
                 self.cloud.exp_settings.studio_access_to_apis = false;
+                self.cloud.exp_settings.allow_third_party_sales = false;
+                self.cloud.exp_settings.allow_third_party_teleports = false;
                 self.cloud.exp_settings.cloud_avatar_type = None;
-                self.fetch_universe_config(o.universe_id, &o.experience);
+                self.fetch_universe_config(u, &fallback_name);
             }
         }
 
@@ -5581,12 +5708,6 @@ impl Editor {
         let win_h = (screen.height() - 28.0).clamp(240.0, 420.0);
 
         let pal = theme::current();
-        ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Middle,
-            egui::Id::new("exp_settings_scrim"),
-        ))
-        .rect_filled(screen, 0.0, pal.overlay_scrim);
-
         let frame = egui::Frame::new()
             .fill(pal.popup_bg)
             .stroke(egui::Stroke::new(1.0, pal.border))
@@ -5599,18 +5720,31 @@ impl Editor {
                 color: egui::Color32::from_black_alpha(if pal.is_light { 45 } else { 140 }),
             });
 
-        egui::Window::new("Experience Settings")
-            .id(egui::Id::new("experience_settings_window"))
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .fixed_size(egui::vec2(win_w, win_h))
-            .constrain_to(screen.shrink(8.0))
-            .collapsible(false)
-            .resizable(false)
-            .order(egui::Order::Foreground)
+        let modal = egui::Modal::new(egui::Id::new("experience_settings_window"))
+            .backdrop_color(pal.overlay_scrim)
             .frame(frame)
             .show(ctx, |ui| {
+                ui.set_width(win_w);
+                ui.set_height(win_h);
                 let busy_cfg = self.cloud.exp_settings.loading || self.cloud.exp_settings.saving;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Experience Settings")
+                            .strong()
+                            .size(15.0)
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("×").frame(false))
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+                ui.separator();
                 let footer_h = 44.0;
                 let body_h = (ui.available_height() - footer_h).max(120.0);
                 let sidebar_w = 136.0f32.min((ui.available_width() * 0.34).max(108.0));
@@ -5850,15 +5984,60 @@ impl Editor {
                                         SettingsTab::Security => {
                                             ui.label(RichText::new("Roblox API Access").strong().size(14.0));
                                             ui.add_space(6.0);
-                                            if origin.is_some() {
+                                            if effective_universe_id.is_some() {
                                                 ui.add_enabled_ui(!busy_cfg, |ui| {
-                                                    ui.checkbox(
-                                                        &mut self.cloud.exp_settings.studio_access_to_apis,
-                                                        "Enable Studio Access to API Services",
-                                                    );
+                                                    egui::Frame::new()
+                                                        .fill(pal.card)
+                                                        .stroke(egui::Stroke::new(1.0, pal.border))
+                                                        .corner_radius(6.0)
+                                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                                        .show(ui, |ui| {
+                                                            ui.scope(|ui| {
+                                                                let w = &mut ui.style_mut().visuals.widgets;
+                                                                w.noninteractive.bg_stroke =
+                                                                    egui::Stroke::new(1.25, pal.text_muted);
+                                                                w.noninteractive.bg_fill = pal.panel_alt;
+                                                                w.noninteractive.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.text_muted);
+                                                                w.inactive.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.text_muted);
+                                                                w.inactive.bg_fill = pal.panel_alt;
+                                                                w.inactive.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.accent);
+                                                                w.hovered.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.accent);
+                                                                w.hovered.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.accent);
+                                                                w.active.bg_stroke =
+                                                                    egui::Stroke::new(1.5, pal.accent);
+                                                                w.active.fg_stroke =
+                                                                    egui::Stroke::new(2.0, pal.text_on_accent);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.studio_access_to_apis,
+                                                                    RichText::new("Enable Studio Access to API Services")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
+                                                                ui.add_space(4.0);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.allow_third_party_sales,
+                                                                    RichText::new("Allow Third Party Sales")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
+                                                                ui.add_space(4.0);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.allow_third_party_teleports,
+                                                                    RichText::new("Allow Third Party Teleports")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
+                                                            });
+                                                        });
                                                 });
+                                                ui.add_space(4.0);
                                                 ui.label(
-                                                    RichText::new("Controls studioAccessToApisAllowed on Roblox for DataStore and API access in Studio.")
+                                                    RichText::new("Controls studioAccessToApisAllowed and permissions (IsThirdPartyPurchaseAllowed / IsThirdPartyTeleportAllowed) on Roblox.")
                                                         .small()
                                                         .color(theme::current().text_muted),
                                                 );
@@ -6070,7 +6249,7 @@ impl Editor {
                 ui.separator();
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if origin.is_some()
+                    if effective_universe_id.is_some()
                         && ui
                             .add_enabled(!busy_cfg, egui::Button::new("Reload").min_size(egui::vec2(64.0, 28.0)))
                             .clicked()
@@ -6105,7 +6284,7 @@ impl Editor {
                                     && !self.cloud.exp_settings.name.trim().is_empty()
                             }
                             SettingsTab::Security => {
-                                if origin.is_some() {
+                                if effective_universe_id.is_some() {
                                     self.cloud.exp_settings.loaded_ok && !busy_cfg
                                 } else {
                                     !is_playing
@@ -6124,7 +6303,7 @@ impl Editor {
                             match self.cloud.exp_settings.tab {
                                 SettingsTab::BasicInfo => save_basic_info = true,
                                 SettingsTab::Security => {
-                                    if origin.is_some() {
+                                    if effective_universe_id.is_some() {
                                         save_security_api = true;
                                     } else {
                                         close_requested = true;
@@ -6150,10 +6329,17 @@ impl Editor {
                     });
                 });
             });
+        if modal.should_close() {
+            open = false;
+        }
 
         if reload_cfg {
-            if let Some(o) = &origin {
-                self.fetch_universe_config(o.universe_id, &o.experience);
+            if let Some(u) = effective_universe_id {
+                let fallback_name = origin
+                    .as_ref()
+                    .map(|o| o.experience.clone())
+                    .unwrap_or_else(|| self.cloud.exp_settings.name.clone());
+                self.fetch_universe_config(u, &fallback_name);
             }
         }
         if save_basic_info && self.cloud.exp_settings.loaded_ok {
@@ -6209,12 +6395,17 @@ impl Editor {
                 }
             }
         }
-        if save_security_api && self.cloud.exp_settings.loaded_ok {
-            if let Some(o) = &origin {
-                let u = o.universe_id;
+        if save_security_api {
+            if let Some(u) = effective_universe_id {
                 let allow = self.cloud.exp_settings.studio_access_to_apis;
+                let allow_sales = self.cloud.exp_settings.allow_third_party_sales;
+                let allow_tp = self.cloud.exp_settings.allow_third_party_teleports;
                 let patch = serde_json::json!({
                     "studioAccessToApisAllowed": allow,
+                    "permissions": {
+                        "IsThirdPartyPurchaseAllowed": allow_sales,
+                        "IsThirdPartyTeleportAllowed": allow_tp,
+                    },
                 });
                 self.cloud.exp_settings.saving = true;
                 self.cloud.exp_settings.error = None;
@@ -6904,6 +7095,64 @@ fn apply_live_terrain(
     applied
 }
 
+/// Encodes all dirty 16x16x16 terrain chunks between `old` and `new` into
+/// Team Create `0x8d` `TerrainChunk` records (`size_log2 = 4, lod = 0`).
+fn build_live_terrain_chunks(
+    old: Option<&rustudio_core::terrain::Voxels>,
+    new: &rustudio_core::terrain::Voxels,
+) -> Vec<rustudio_net::replicator::TerrainChunk> {
+    use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+    let dirty = rustudio_core::terrain::dirty_chunks(old, new);
+    let mut out = Vec::with_capacity(dirty.len());
+    for key in dirty {
+        let origin = [key[0] * 16, key[1] * 16, key[2] * 16];
+        let mut runs: Vec<TerrainRun> = Vec::new();
+        let mut any_non_air = false;
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let (mat, occ, water) = new.get_raw([origin[0] + x, origin[1] + y, origin[2] + z]);
+                    if mat != 0 && occ != 0 {
+                        any_non_air = true;
+                    }
+                    let cell_mat = if occ == 0 { 0 } else { mat };
+                    let cell_occ = if cell_mat == 0 { 0 } else { occ };
+                    let cell_water = if cell_mat > rustudio_core::terrain::WATER && cell_occ != 255 { water } else { 0 };
+                    if let Some(last) = runs.last_mut() {
+                        if last.material == cell_mat
+                            && last.occupancy == cell_occ
+                            && last.water == cell_water
+                            && cell_water == 0
+                            && last.length < 256
+                        {
+                            last.length += 1;
+                            continue;
+                        }
+                    }
+                    runs.push(TerrainRun {
+                        length: 1,
+                        material: cell_mat,
+                        occupancy: cell_occ,
+                        water: cell_water,
+                    });
+                }
+            }
+        }
+        if !any_non_air {
+            runs.clear();
+        }
+        out.push(TerrainChunk {
+            mode: Some(0),
+            origin,
+            size_log2: 4,
+            lod: 0,
+            runs,
+            boxes: vec![([0, 0, 0], [16, 16, 16])],
+        });
+    }
+    out
+}
+
 fn apply_cloud_ids(
     doc: &mut Document,
     origin: Option<&CloudOrigin>,
@@ -7073,6 +7322,177 @@ pub(crate) fn smooth_grid_of_place(bytes: &[u8]) -> Option<Vec<u8>> {
     saved_place_terrain_of_place(bytes)?.smooth_grid
 }
 
+fn parse_atomic_update_response(args: &[rustudio_net::replicator::PropValue]) -> Option<(i64, u32)> {
+    use rustudio_net::replicator::PropValue as P;
+    match args {
+        [P::Int(request) | P::Int64(request), P::Enum(status)] => Some((*request, *status)),
+        _ => None,
+    }
+}
+
+fn parse_upload_version_number(args: &[rustudio_net::replicator::PropValue]) -> Option<u64> {
+    use rustudio_net::replicator::PropValue as P;
+    match args.get(1) {
+        Some(P::Dictionary(metadata)) => metadata.iter().find_map(|(key, value)| match (key.as_str(), value) {
+            ("version_number", P::Int(v) | P::Int64(v)) if *v > 0 => Some(*v as u64),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn variant_user_id(value: &rbx_types::Variant) -> Option<u64> {
+    match value {
+        rbx_types::Variant::Int64(uid) => Some(*uid as u64),
+        rbx_types::Variant::Int32(uid) => Some(*uid as u64),
+        _ => None,
+    }
+}
+
+fn track_player_user_id_op(
+    op: &rustudio_net::replicator::RepOp,
+    players: &mut std::collections::HashMap<u64, u64>,
+    own_player: &mut Option<u64>,
+    owner_user: Option<u64>,
+    is_player_in_model: impl FnOnce(u64) -> bool,
+) {
+    use rustudio_net::replicator::{PropValue as P, RepOp};
+    match op {
+        RepOp::NewInstance { id, class, props, .. } if class == "Player" => {
+            if let Some(user) = props.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                ("UserId", P::Int(user) | P::Int64(user)) => Some(*user as u64),
+                _ => None,
+            }) {
+                players.insert(*id, user);
+                if Some(user) == owner_user {
+                    *own_player = Some(*id);
+                }
+            }
+        }
+        RepOp::ChangeProperty { id, name, value } if name == "UserId" => {
+            let is_player = players.contains_key(id) || is_player_in_model(*id);
+            if is_player {
+                if let P::Int(user) | P::Int64(user) = value {
+                    let user = *user as u64;
+                    players.insert(*id, user);
+                    if Some(user) == owner_user {
+                        *own_player = Some(*id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod live_protocol_tests {
+    use super::*;
+    use rustudio_net::replicator::{PropValue as P, RepOp};
+    use std::collections::HashMap;
+
+    #[test]
+    fn send_atomic_update_response_parses_int_and_int64_request_ids() {
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int(7), P::Enum(0)]),
+            Some((7, 0))
+        );
+        let large_req = (i32::MAX as i64) + 55;
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int64(large_req), P::Enum(2)]),
+            Some((large_req, 2))
+        );
+        assert_eq!(
+            parse_atomic_update_response(&[P::Int64(99), P::Enum(5)]),
+            Some((99, 5))
+        );
+        assert_eq!(parse_atomic_update_response(&[P::String("7".into()), P::Enum(0)]), None);
+        assert_eq!(parse_atomic_update_response(&[P::Int64(7)]), None);
+
+        // Verify pending script_commits entries clear cleanly across status 0, 2, and error codes.
+        let mut commits: HashMap<i64, (u64, &'static str)> = HashMap::from([
+            (1, (0x10, "ok")),
+            (large_req, (0x20, "conflict")),
+            (99, (0x30, "err")),
+        ]);
+        for (args, expected_status) in [
+            (vec![P::Int(1), P::Enum(0)], 0u32),
+            (vec![P::Int64(large_req), P::Enum(2)], 2u32),
+            (vec![P::Int64(99), P::Enum(5)], 5u32),
+        ] {
+            let (req, status) = parse_atomic_update_response(&args).unwrap();
+            assert_eq!(status, expected_status);
+            assert!(commits.remove(&req).is_some());
+        }
+        assert!(commits.is_empty());
+    }
+
+    #[test]
+    fn upload_version_number_parses_int_and_int64() {
+        let with_int = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int(42))]),
+        ];
+        assert_eq!(parse_upload_version_number(&with_int), Some(42));
+
+        let with_int64 = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int64(5_000_000_001))]),
+        ];
+        assert_eq!(parse_upload_version_number(&with_int64), Some(5_000_000_001));
+
+        let non_positive = vec![
+            P::Bool(true),
+            P::Dictionary(vec![("version_number".into(), P::Int64(0))]),
+        ];
+        assert_eq!(parse_upload_version_number(&non_positive), None);
+    }
+
+    #[test]
+    fn player_user_id_matches_int_and_int64_in_ops_and_dom_fallback() {
+        let owner_uid = 5_123_456_789u64;
+        let mut players = HashMap::new();
+        let mut own_player = None;
+
+        // NewInstance with Int64 UserId matching owner_user
+        let new_op = RepOp::NewInstance {
+            id: 0x101,
+            class: "Player".into(),
+            parent: Some(0x10),
+            props: vec![("UserId".into(), P::Int64(owner_uid as i64))],
+        };
+        track_player_user_id_op(&new_op, &mut players, &mut own_player, Some(owner_uid), |_| false);
+        assert_eq!(players.get(&0x101), Some(&owner_uid));
+        assert_eq!(own_player, Some(0x101));
+
+        // ChangeProperty with Int64 UserId on a Player discovered via model lookup
+        let mut players2 = HashMap::new();
+        let mut own_player2 = None;
+        let change_op = RepOp::ChangeProperty {
+            id: 0x202,
+            name: "UserId".into(),
+            value: P::Int64(owner_uid as i64),
+        };
+        track_player_user_id_op(&change_op, &mut players2, &mut own_player2, Some(owner_uid), |id| id == 0x202);
+        assert_eq!(players2.get(&0x202), Some(&owner_uid));
+        assert_eq!(own_player2, Some(0x202));
+
+        // ChangeProperty with Int UserId on a non-Player instance is ignored
+        let non_player_op = RepOp::ChangeProperty {
+            id: 0x303,
+            name: "UserId".into(),
+            value: P::Int(12345),
+        };
+        track_player_user_id_op(&non_player_op, &mut players2, &mut own_player2, Some(12345), |_| false);
+        assert!(!players2.contains_key(&0x303));
+
+        // DOM fallback variant helper handles both Int64 and Int32
+        assert_eq!(variant_user_id(&rbx_types::Variant::Int64(owner_uid as i64)), Some(owner_uid));
+        assert_eq!(variant_user_id(&rbx_types::Variant::Int32(4242)), Some(4242));
+        assert_eq!(variant_user_id(&rbx_types::Variant::String("4242".into())), None);
+    }
+}
+
 #[cfg(test)]
 mod saved_terrain_tests {
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
@@ -7188,4 +7608,127 @@ mod saved_terrain_tests {
         assert_eq!(saved.decoration, Some(true));
         assert_eq!(saved.use_2022_materials, Some(true));
     }
+}
+
+/// Uploads any local `rbxtemp://rustudio/import/...` meshes, textures, and audio
+/// referenced in `dom` to Roblox and rewrites their `Content`/`ContentId` properties
+/// to real `rbxassetid://<id>` URIs so imported MeshParts render visibly in live games.
+pub(crate) fn materialize_local_assets_for_publish(
+    api: &rustudio_account::cloud::CloudApi,
+    group_id: Option<u64>,
+    dom: &mut rbx_dom_weak::WeakDom,
+) -> usize {
+    use rbx_dom_weak::types::{Content, ContentId, Variant};
+    use std::collections::HashMap;
+
+    const LOCAL_PREFIX: &str = "rbxtemp://rustudio/import/";
+    const PROP_KINDS: &[(&str, &str)] = &[
+        ("MeshId", "Mesh"),
+        ("MeshContent", "Mesh"),
+        ("TextureID", "Image"),
+        ("TextureId", "Image"),
+        ("TextureContent", "Image"),
+        ("Texture", "Image"),
+        ("ColorMap", "Image"),
+        ("ColorMapContent", "Image"),
+        ("NormalMap", "Image"),
+        ("NormalMapContent", "Image"),
+        ("RoughnessMap", "Image"),
+        ("RoughnessMapContent", "Image"),
+        ("MetalnessMap", "Image"),
+        ("MetalnessMapContent", "Image"),
+        ("EmissiveMaskContent", "Image"),
+        ("Image", "Image"),
+        ("ImageContent", "Image"),
+        ("SoundId", "Audio"),
+        ("AudioContent", "Audio"),
+    ];
+
+    let mut targets: Vec<(rbx_dom_weak::types::Ref, &'static str, &'static str, String)> = Vec::new();
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(inst) = dom.get_by_ref(r) else { continue };
+        for &(prop, kind) in PROP_KINDS {
+            let Some(val) = inst.properties.get(&rbx_dom_weak::ustr(prop)) else { continue };
+            let uri_opt = match val {
+                Variant::ContentId(c) => Some(c.as_str()),
+                Variant::Content(c) => c.as_uri(),
+                Variant::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(uri) = uri_opt {
+                if uri.starts_with(LOCAL_PREFIX) {
+                    targets.push((r, prop, kind, uri.to_string()));
+                }
+            }
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let mut uploaded: HashMap<String, String> = HashMap::new();
+    let mut count = 0usize;
+    for (_, _, kind, uri) in &targets {
+        if uploaded.contains_key(uri) {
+            continue;
+        }
+        let Some(bytes) = rustudio_core::assets::generated(uri) else {
+            continue;
+        };
+        let (filename, mime) = match *kind {
+            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data"),
+            "Image" => {
+                if bytes.starts_with(b"\xFF\xD8") {
+                    ("texture.jpg", "image/jpeg")
+                } else {
+                    ("texture.png", "image/png")
+                }
+            }
+            "Audio" => {
+                if bytes.starts_with(b"OggS") {
+                    ("audio.ogg", "audio/ogg")
+                } else if bytes.starts_with(b"RIFF") {
+                    ("audio.wav", "audio/wav")
+                } else {
+                    ("audio.mp3", "audio/mpeg")
+                }
+            }
+            _ => continue,
+        };
+        let display_name = uri
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ImportedAsset");
+        match api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &bytes) {
+            Ok(asset_id) => {
+                uploaded.insert(uri.clone(), format!("rbxassetid://{asset_id}"));
+                count += 1;
+            }
+            Err(err) => {
+                log::warn!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+            }
+        }
+    }
+
+    if uploaded.is_empty() {
+        return 0;
+    }
+    for (r, prop, _, uri) in targets {
+        let Some(new_uri) = uploaded.get(&uri) else { continue };
+        let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        let key = rbx_dom_weak::ustr(prop);
+        let new_val = match inst.properties.get(&key) {
+            Some(Variant::ContentId(_)) => Some(Variant::ContentId(ContentId::from(new_uri.clone()))),
+            Some(Variant::Content(_)) => Some(Variant::Content(Content::from_uri(new_uri.clone()))),
+            Some(Variant::String(_)) => Some(Variant::String(new_uri.clone())),
+            _ => None,
+        };
+        if let Some(v) = new_val {
+            inst.properties.insert(key, v);
+        }
+    }
+    count
 }

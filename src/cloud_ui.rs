@@ -440,6 +440,7 @@ struct LiveView {
     /// brought a Terrain without any (`saved_terrain`).
     saved_terrain: Option<std::sync::mpsc::Receiver<SavedPlaceTerrain>>,
     terrain_lods: HashMap<[i32; 3], u8>,
+    last_terrain: Option<rustudio_core::terrain::Voxels>,
 }
 
 impl LiveView {
@@ -2452,7 +2453,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
-                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
+                    last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
             }
@@ -2612,7 +2613,36 @@ impl Editor {
                     (format!("moved {}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_reparent(id, parent))
                 }
                 LiveOp::Property { reference, id, class, name, value } => {
-                    (format!("set {}.{name}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_property(id, class, name, value))
+                    if class == "Terrain" && name == "SmoothGrid" {
+                        let bytes = match &value {
+                            rustudio_net::replicator::PropValue::BinaryString(b) => Some(b.as_slice()),
+                            _ => None,
+                        };
+                        if let Some(b) = bytes {
+                            if let Ok(new_voxels) = rustudio_core::terrain::Voxels::decode(b) {
+                                let chunks = build_live_terrain_chunks(live.last_terrain.as_ref(), &new_voxels);
+                                live.last_terrain = Some(new_voxels);
+                                if chunks.is_empty() {
+                                    continue;
+                                }
+                                let mut send_res = Ok(());
+                                let count = chunks.len();
+                                for batch in chunks.chunks(32) {
+                                    if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                                        send_res = Err(e);
+                                        break;
+                                    }
+                                }
+                                (format!("terrain ({count} chunk(s))"), send_res)
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (format!("set {}.{name}", crate::live_sync::path(&self.game.doc, reference)), live.session.send_property(id, class, name, value))
+                    }
                 }
                 LiveOp::Source { id, text } => {
                     if let Err(error) = live.drafts.edit(id, text) { self.warn(error); }
@@ -3263,6 +3293,11 @@ impl Editor {
                         }
                         log::debug!("Team Create applied {applied} terrain chunks (place={})", live.place);
                         live.saved_terrain = None;
+                        if let Some(rbx_types::Variant::BinaryString(b)) = inst.properties.get(&rbx_dom_weak::ustr("SmoothGrid")) {
+                            if let Ok(v) = rustudio_core::terrain::Voxels::decode(b.as_ref()) {
+                                live.last_terrain = Some(v);
+                            }
+                        }
                         if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
                             live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
                             changed = true;
@@ -7036,6 +7071,64 @@ fn apply_live_terrain(
     });
     grid.set_raw_many(cells);
     applied
+}
+
+/// Encodes all dirty 16x16x16 terrain chunks between `old` and `new` into
+/// Team Create `0x8d` `TerrainChunk` records (`size_log2 = 4, lod = 0`).
+fn build_live_terrain_chunks(
+    old: Option<&rustudio_core::terrain::Voxels>,
+    new: &rustudio_core::terrain::Voxels,
+) -> Vec<rustudio_net::replicator::TerrainChunk> {
+    use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+    let dirty = rustudio_core::terrain::dirty_chunks(old, new);
+    let mut out = Vec::with_capacity(dirty.len());
+    for key in dirty {
+        let origin = [key[0] * 16, key[1] * 16, key[2] * 16];
+        let mut runs: Vec<TerrainRun> = Vec::new();
+        let mut any_non_air = false;
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let (mat, occ, water) = new.get_raw([origin[0] + x, origin[1] + y, origin[2] + z]);
+                    if mat != 0 && occ != 0 {
+                        any_non_air = true;
+                    }
+                    let cell_mat = if occ == 0 { 0 } else { mat };
+                    let cell_occ = if cell_mat == 0 { 0 } else { occ };
+                    let cell_water = if cell_mat > rustudio_core::terrain::WATER && cell_occ != 255 { water } else { 0 };
+                    if let Some(last) = runs.last_mut() {
+                        if last.material == cell_mat
+                            && last.occupancy == cell_occ
+                            && last.water == cell_water
+                            && cell_water == 0
+                            && last.length < 256
+                        {
+                            last.length += 1;
+                            continue;
+                        }
+                    }
+                    runs.push(TerrainRun {
+                        length: 1,
+                        material: cell_mat,
+                        occupancy: cell_occ,
+                        water: cell_water,
+                    });
+                }
+            }
+        }
+        if !any_non_air {
+            runs.clear();
+        }
+        out.push(TerrainChunk {
+            mode: Some(0),
+            origin,
+            size_log2: 4,
+            lod: 0,
+            runs,
+            boxes: vec![([0, 0, 0], [16, 16, 16])],
+        });
+    }
+    out
 }
 
 fn apply_cloud_ids(

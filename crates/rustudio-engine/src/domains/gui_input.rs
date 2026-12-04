@@ -1805,6 +1805,9 @@ mod gui_input_luau_compile_tests {
     fn gui_input_luau_compiles_within_register_limit() {
         let lua = mlua::Lua::new();
         let src = include_str!("gui_input.luau");
+        let decl = src.find("local ADORN_H = {}").expect("ADORN_H declaration");
+        let first_use = src.find("ADORN_H.").expect("ADORN_H usage");
+        assert!(decl < first_use, "ADORN_H must be declared before first use");
         lua.load(src)
             .set_name("rustudio.gui_input")
             .into_function()

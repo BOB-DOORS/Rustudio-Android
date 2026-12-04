@@ -1437,6 +1437,7 @@ local function ray_sphere(o, d, c, r)
     if t < 0 then t = -b + math.sqrt(h) end
     return t >= 0 and t or nil
 end
+local ADORN_H = {}
 function ADORN_H.ray_box(o, d, cf, size)
     local lo = cf:PointToObjectSpace(o)
     local ld = cf:VectorToObjectSpace(d)
@@ -1459,7 +1460,6 @@ end
 ADORN_H.FACES = { Right = Vector3.xAxis, Left = -Vector3.xAxis, Top = Vector3.yAxis, Bottom = -Vector3.yAxis, Back = Vector3.zAxis, Front = -Vector3.zAxis }
 ADORN_H.ARC_SPOTS = { X = { Vector3.zAxis, -Vector3.zAxis }, Y = { Vector3.xAxis, -Vector3.xAxis }, Z = { Vector3.yAxis, -Vector3.yAxis } }
 ADORN_H.AXIS_VEC = { X = Vector3.xAxis, Y = Vector3.yAxis, Z = Vector3.zAxis }
-local ADORN_H = {}
 function ADORN_H.ring_point(o, d, c, n)
     local dn = d:Dot(n)
     if math.abs(dn) < 1e-6 then return nil end

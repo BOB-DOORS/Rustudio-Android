@@ -159,6 +159,10 @@ enum LiveEdit {
         id: u64,
         parent: u64,
     },
+    Terrain {
+        id: u64,
+        chunks: Vec<crate::replicator::TerrainChunk>,
+    },
     ResetFailed {
         ids: Vec<u64>,
         clear_rejected: bool,
@@ -177,6 +181,7 @@ impl LiveEdit {
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
+            LiveEdit::Terrain { id, chunks } => format!("terrain {} chunk(s) on {id:#x}", chunks.len()),
             LiveEdit::ResetFailed { ids, clear_rejected } => {
                 format!("reset failed ({} id(s), clear_rejected={clear_rejected})", ids.len())
             }
@@ -563,6 +568,9 @@ impl LiveSession {
     }
     pub fn send_event(&self, id: u64, class: String, name: String, args: Vec<PropValue>) -> Result<()> {
         self.send_edit(LiveEdit::Event {id,class,name,args})
+    }
+    pub fn send_terrain(&self, id: u64, chunks: Vec<crate::replicator::TerrainChunk>) -> Result<()> {
+        self.send_edit(LiveEdit::Terrain { id, chunks })
     }
     pub fn allocate_id(&self) -> Result<u64> {
         self.next_id
@@ -1710,6 +1718,33 @@ async fn run(
                         }
                         continue;
                     }
+                    if let LiveEdit::Terrain { id, chunks } = edit {
+                        let what = format!("terrain {} chunk(s) on {id:#x}", chunks.len());
+                        match crate::writer::terrain(id, true, &chunks) {
+                            Ok(frame) => {
+                                written += frame.len();
+                                if recent.len() == RECENT_EDITS { recent.pop_front(); }
+                                recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
+                                log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
+                                match tokio::time::timeout(Duration::from_secs(10), rtcio::send(&mut replication, &frame)).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        send_err = Some(format!("The Team Create connection ended while sending terrain: {e}"));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        send_err = Some("Team Create terrain send timed out".into());
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                rejected_document_edit = true;
+                                emit(&tx, &cancel, LiveEvent::EditFailed { id, error }).await;
+                            }
+                        }
+                        continue;
+                    }
                     if rejected_document_edit && matches!(&edit,LiveEdit::Event {class,name,..} if class=="TeamCreatePublishService" && name=="TeamCreatePlaceUploadRequest") {
                         emit(&tx,&cancel,LiveEvent::EditRejected("Save blocked because a local edit could not be synchronized; retain a local copy and reopen the live place".into())).await;
                         continue;
@@ -1922,7 +1957,7 @@ impl EditGate {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
-                LiveEdit::ResetFailed { .. } => unreachable!(),
+                LiveEdit::Terrain { .. } | LiveEdit::ResetFailed { .. } => unreachable!(),
             }];
         };
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
@@ -1999,7 +2034,7 @@ impl EditGate {
                     Err(error) => Outcome::Failed { id, error },
                 }]
             }
-            LiveEdit::ResetFailed { .. } => unreachable!(),
+            LiveEdit::Terrain { .. } | LiveEdit::ResetFailed { .. } => unreachable!(),
         }
     }
 }

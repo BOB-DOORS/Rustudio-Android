@@ -318,11 +318,30 @@ fn call_provider(cfg: &RuAiConfig, history: &[ChatMessage]) -> Result<AiReply, S
                 "contents": contents,
             });
             let url = format!("{base}/models/{}:generateContent?key={}", cfg.model.trim(), cfg.api_key.trim());
-            let mut resp = agent
-                .post(&url)
-                .header("content-type", "application/json")
-                .send_json(&payload)
-                .map_err(|e| format!("Gemini request failed: {e}"))?;
+            let mut last_err = String::new();
+            let mut resp_opt = None;
+            for attempt in 0..3u32 {
+                match agent
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .send_json(&payload)
+                {
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        let es = e.to_string();
+                        last_err = format!("Gemini request failed: {es}");
+                        if (es.contains("503") || es.contains("429") || es.contains("500")) && attempt < 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(900 * (attempt as u64 + 1)));
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            let mut resp = resp_opt.ok_or(last_err)?;
             let body: Value = resp.body_mut().read_json().map_err(|e| format!("Invalid JSON: {e}"))?;
             body.pointer("/candidates/0/content/parts/0/text")
                 .and_then(|v| v.as_str())
@@ -449,7 +468,15 @@ impl Editor {
                     if self.ruai.cfg.auto_execute_tools && !reply.tool_calls.is_empty() {
                         for (tname, targs) in reply.tool_calls {
                             let out = match exec::execute_tool(self, &tname, &targs) {
-                                Ok(v) => format!("Tool `{tname}` OK: {}", serde_json::to_string(&v).unwrap_or_default()),
+                                Ok(v) => {
+                                    let raw = serde_json::to_string(&v).unwrap_or_default();
+                                    if raw.len() > 420 {
+                                        let preview: String = raw.chars().take(420).collect();
+                                        format!("Tool `{tname}` OK ({} bytes): {preview}…", raw.len())
+                                    } else {
+                                        format!("Tool `{tname}` OK: {raw}")
+                                    }
+                                }
                                 Err(e) => format!("Tool `{tname}` Error: {e}"),
                             };
                             self.ruai.messages.push(ChatMessage {
@@ -699,7 +726,15 @@ impl Editor {
 
         if let Some(tname) = quick_tool {
             let out = match exec::execute_tool(self, &tname, &json!({})) {
-                Ok(v) => format!("Tool `{tname}` OK: {}", serde_json::to_string(&v).unwrap_or_default()),
+                Ok(v) => {
+                    let raw = serde_json::to_string(&v).unwrap_or_default();
+                    if raw.len() > 420 {
+                        let preview: String = raw.chars().take(420).collect();
+                        format!("Tool `{tname}` OK ({} bytes): {preview}…", raw.len())
+                    } else {
+                        format!("Tool `{tname}` OK: {raw}")
+                    }
+                }
                 Err(e) => format!("Tool `{tname}` Error: {e}"),
             };
             self.ruai.messages.push(ChatMessage { role: "tool".into(), text: out });

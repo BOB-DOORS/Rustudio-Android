@@ -2371,8 +2371,7 @@ impl Game {
         self.sync_terrain_grass();
         // Decoration sways in Edit mode too, even when input is idle.
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
-            let ms = if cfg!(target_os = "android") { 8 } else { 16 };
-            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 

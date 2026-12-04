@@ -1789,7 +1789,10 @@ impl Document {
     }
 
     pub fn can_edit_structure(&self, r: Ref) -> bool {
-        r != self.dom.root_ref() && self.class_of(r).is_some_and(|c| !is_service(&c))
+        r != self.dom.root_ref()
+            && self
+                .class_of(r)
+                .is_some_and(|c| c.as_str() != "Terrain" && !is_service(&c))
     }
 
     // ----------------------------------------------------------- undo / redo

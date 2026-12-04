@@ -2057,7 +2057,7 @@ impl Editor {
         // ── 1. Top-Left `[Icon] <ActiveTab> ▾` Mode-Switcher Pill ─────────────
         let top_bar_pos = egui::pos2(rect.min.x + 8.0, rect.min.y + 8.0);
         let top_bar_resp = egui::Area::new(egui::Id::new("collapsed_vp_top_bar"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Background)
             .fixed_pos(top_bar_pos)
             .show(ctx, |ui| {
                 pill_frame
@@ -2174,7 +2174,7 @@ impl Editor {
             let left_needs_scroll =
                 Self::rail_content_height(left_icons, left_dividers) > left_avail_inner + 0.5;
             let left_resp = egui::Area::new(egui::Id::new("collapsed_vp_left_rail"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Background)
                 .fixed_pos(egui::pos2(rect.min.x + 8.0, left_top))
                 .show(ctx, |ui| {
                     pill_frame.show(ui, |ui| {
@@ -2265,7 +2265,7 @@ impl Editor {
             let right_needs_scroll =
                 Self::rail_content_height(right_icons, right_dividers) > right_avail_inner + 0.5;
             let right_resp = egui::Area::new(egui::Id::new("collapsed_vp_right_rail"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Background)
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(egui::pos2(rect.max.x - 8.0, right_top))
                 .show(ctx, |ui| {

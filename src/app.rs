@@ -3381,8 +3381,30 @@ impl Editor {
 
     pub fn delete(&mut self) {
         let sel = self.game.doc.selection.clone();
+        let mut cleared_terrain = false;
+        for &r in &sel {
+            if self.game.doc.class_of(r).as_deref() == Some("Terrain") {
+                let before = self.game.doc.prop(r, "SmoothGrid");
+                let empty = rbx_types::Variant::BinaryString(
+                    rbx_types::BinaryString::from(rustudio_core::terrain::Voxels::empty().encode()),
+                );
+                if let Some(inst) = self.game.doc.dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("SmoothGrid"), empty.clone());
+                }
+                self.game.doc.record_props(
+                    "Clear Terrain",
+                    vec![(r, rbx_dom_weak::ustr("SmoothGrid"), before, empty)],
+                );
+                self.game.terrain_brushed = None;
+                self.game.terrain_drawn = None;
+                self.game.scene.terrain_dirty = true;
+                cleared_terrain = true;
+            }
+        }
         let n = self.game.doc.remove(&sel);
-        if n == 0 && !sel.is_empty() {
+        if cleared_terrain {
+            self.info("Cleared Terrain voxels (Terrain itself is a locked Workspace singleton)");
+        } else if n == 0 && !sel.is_empty() {
             self.warn("Services and the root cannot be deleted");
         }
     }

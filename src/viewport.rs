@@ -1650,10 +1650,8 @@ impl Editor {
             for &(_, vf) in &vf_snaps {
                 roots.insert(vf);
             }
-            if !roots.is_empty() || !self.game.vf_scene.parts.is_empty() {
-                self.game.vf_scene.set_viewport_frames(&self.game.doc, &roots);
-                self.game.vf_scene.sync(&mut self.game.doc);
-            }
+            self.game.vf_scene.set_viewport_frames(&self.game.doc, &roots);
+            self.game.vf_scene.sync(&mut self.game.doc);
         }
         let vp_pick = rustudio_core::bench::scope("vp_pick");
         let pointer = resp.hover_pos().or_else(|| {
@@ -2105,10 +2103,7 @@ impl Editor {
         }
 
         // ------------------------------------------------------- overlays
-        if self.game.doc.revision != pre_interaction_rev {
-            self.game.scene.sync(&mut self.game.doc);
-            self.game.scene_synced_frame = self.game.frame_no;
-        }
+        self.game.scene.sync(&mut self.game.doc);
         let _overlays = rustudio_core::bench::scope("viewport_overlays");
         // Comparison captures show the scene alone (clean_view).
         if !self.clean_view {

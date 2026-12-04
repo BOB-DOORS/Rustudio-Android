@@ -212,35 +212,7 @@ pub struct PlaceTabEntry {
     pub is_team_create: bool,
 }
 
-/// Rolling 1.0-second frame counter for true per-second FPS display.
-#[derive(Default)]
-struct FpsCounter {
-    frames: std::collections::VecDeque<Instant>,
-}
 
-impl FpsCounter {
-    const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
-
-    fn prune(&mut self, now: Instant) {
-        while let Some(&front) = self.frames.front() {
-            if now.saturating_duration_since(front) > Self::WINDOW {
-                self.frames.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn record(&mut self, now: Instant) -> f32 {
-        self.frames.push_back(now);
-        self.prune(now);
-        self.frames.len() as f32
-    }
-
-    fn in_window_len(&self) -> usize {
-        self.frames.len()
-    }
-}
 
 pub struct Editor {
     pub game: Game,
@@ -366,7 +338,6 @@ pub struct Editor {
     pub harness: Harness,
     pub last_frame: Instant,
     pub fps: f32,
-    fps_counter: FpsCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Visible error modal for failed place/model/3D imports (title, message).
     pub import_error: Option<(String, String)>,
@@ -669,7 +640,6 @@ impl RustudioApp {
             harness,
             last_frame: Instant::now(),
             fps: 0.0,
-            fps_counter: FpsCounter::default(),
             confirm_discard: None,
             import_error: None,
             last_selection: Vec::new(),
@@ -5861,9 +5831,7 @@ impl RustudioApp {
         // a phone.)
         #[cfg(target_os = "android")]
         if let Some(cpu) = self.cpu_usage {
-            let uncapped = rustudio_core::rustudio_settings::performance_value("present") != "fifo";
-            let base_hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
-            let hz = if uncapped { base_hz.max(100.0) } else { base_hz };
+            let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
             crate::android::perf_hint::frame(
                 std::time::Duration::from_secs_f32(cpu.max(0.0)),
                 std::time::Duration::from_secs_f32(1.0 / hz),

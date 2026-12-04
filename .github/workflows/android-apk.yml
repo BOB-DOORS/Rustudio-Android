@@ -168,58 +168,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build-32bit:
-    name: Build Native Lib (${{ matrix.abi }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        abi: [armeabi-v7a, x86]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Rust (32-bit Android targets)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-linux-androideabi,i686-linux-android
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld llvm pkg-config libasound2-dev zstd
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: android-release-${{ matrix.abi }}
-
-      - name: Build librustudio_android.so for ${{ matrix.abi }}
-        env:
-          CARGO_PROFILE_RELEASE_LTO: thin
-        run: |
-          set -euo pipefail
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            echo "::error::Android NDK not found"
-            exit 1
-          fi
-
-          chmod +x tools/android/build-32bit.sh
-          bash tools/android/build-32bit.sh "${{ matrix.abi }}"
-          test -s "target/android-32bit/${{ matrix.abi }}/librustudio_android.so"
-
-      - name: Upload native library
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-${{ matrix.abi }}
-          path: target/android-32bit/${{ matrix.abi }}/librustudio_android.so
-          if-no-files-found: error
-          retention-days: 1
-
   universal-apk:
     name: Package & Sign Release APKs (Universal + Per-ABI)
-    needs: [android-checks, build-arch, build-32bit]
+    needs: [android-checks, build-arch]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -248,11 +199,6 @@ jobs:
           name: raw-apk-x64
           path: dist
 
-      - name: Download 32-bit native libraries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: native-*
-          path: dist/native
 
       - name: Fetch optional Discord Social SDK (private repo)
         env:
@@ -317,7 +263,7 @@ jobs:
           cp /tmp/dex-out/classes*.dex dist/dex/
           ls -lh dist/dex/
 
-      - name: Merge, split per-ABI, 16KB align & sign all 5 APKs
+      - name: Merge, split per-ABI, 16KB align & sign all 3 APKs
         id: pack
         env:
           SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
@@ -434,15 +380,6 @@ jobs:
                   zout.writestr(zi, zx64.read(n))
                   written.add(n)
 
-              for abi in ("armeabi-v7a", "x86"):
-                  so_src = pathlib.Path(f"dist/native/native-{abi}/librustudio_android.so")
-                  assert so_src.is_file(), f"missing 32-bit library for {abi}: {so_src}"
-                  dst_name = f"lib/{abi}/librustudio_android.so"
-                  zi = zipfile.ZipInfo(dst_name)
-                  zi.compress_type = zipfile.ZIP_STORED
-                  zout.writestr(zi, so_src.read_bytes())
-                  written.add(dst_name)
-
               # Bundle Discord Social SDK native libraries (uncompressed for 4KB alignment)
               import pathlib
               for abi in ("arm64-v8a", "x86_64"):
@@ -470,7 +407,7 @@ jobs:
           merged_apk, out_dir, ver = sys.argv[1:4]
           out_dir = pathlib.Path(out_dir)
           stored = (".so", ".arsc", ".dex")
-          abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+          abis = ("arm64-v8a", "x86_64")
           with zipfile.ZipFile(merged_apk, "r") as zin:
               entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
           for abi in abis:
@@ -488,7 +425,7 @@ jobs:
               print(f"Packed per-ABI unsigned APK: {dst}")
           PY
 
-          # Prepare signing keystore once for all 5 APKs (universal + 4 per-ABI)
+          # Prepare signing keystore once for all 3 APKs (universal + 2 per-ABI)
           KS_ARGS=()
           if [ -n "${SIGNING_PEM:-}" ]; then
             printf '%s\n' "$SIGNING_PEM" > /tmp/signing.pem
@@ -529,28 +466,28 @@ jobs:
           }
 
           align_and_sign "$MERGED" "dist/out/rustudio-v${VER}-universal-release.apk"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+          for abi in arm64-v8a x86_64; do
             align_and_sign "dist/out/rustudio-v${VER}-${abi}-unsigned.apk" "dist/out/rustudio-v${VER}-${abi}-release.apk"
           done
 
           rm -f /tmp/signing.pem /tmp/signing.p12 /tmp/ci-test.jks
 
-          # Verify all 5 APKs (universal + 4 per-ABI) are signed with the exact same key
+          # Verify all 3 APKs (universal + 2 per-ABI) are signed with the exact same key
           UNI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-universal-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
           echo "Universal cert: $UNI_CERT"
-          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+          for abi in arm64-v8a x86_64; do
             ABI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-${abi}-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
             if [ "$ABI_CERT" != "$UNI_CERT" ]; then
               echo "::error::Signing key mismatch on ${abi} APK ($ABI_CERT != $UNI_CERT)"
               exit 1
             fi
           done
-          echo "VERIFIED: All 5 APKs share the identical release signing certificate"
+          echo "VERIFIED: All 3 APKs share the identical release signing certificate"
 
           (cd dist/out && sha256sum rustudio-v${VER}-*-release.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
           rm -rf "$ARM64" "$X64" "dist/dex"
 
-      - name: Verify All 5 Signed APKs (universal + 4 per-ABI)
+      - name: Verify All 3 Signed APKs (universal + 2 per-ABI)
         run: |
           VER="${{ steps.pack.outputs.version }}"
           python3 - "dist/out" "$VER" << 'PY'
@@ -558,11 +495,9 @@ jobs:
           out_dir = pathlib.Path(sys.argv[1])
           ver = sys.argv[2]
           expected = {
-              f"rustudio-v{ver}-universal-release.apk": ("arm64-v8a", "armeabi-v7a", "x86_64", "x86"),
+              f"rustudio-v{ver}-universal-release.apk": ("arm64-v8a", "x86_64"),
               f"rustudio-v{ver}-arm64-v8a-release.apk": ("arm64-v8a",),
-              f"rustudio-v{ver}-armeabi-v7a-release.apk": ("armeabi-v7a",),
               f"rustudio-v{ver}-x86_64-release.apk": ("x86_64",),
-              f"rustudio-v{ver}-x86-release.apk": ("x86",),
           }
           for fname, req_abis in expected.items():
               apk = out_dir / fname
@@ -612,13 +547,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Signed APK (armeabi-v7a)
-        uses: actions/upload-artifact@v4
-        with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload Signed APK (x86_64)
         uses: actions/upload-artifact@v4
@@ -628,13 +556,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Signed APK (x86)
-        uses: actions/upload-artifact@v4
-        with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-x86-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86-release.apk
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload Signed APK (universal)
         uses: actions/upload-artifact@v4
@@ -680,7 +601,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           shopt -s nullglob
           FILES=(dist/rustudio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
-          test "${#FILES[@]}" -eq 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; ls -la dist; exit 1; }
+          test "${#FILES[@]}" -eq 4 || { echo "ERROR: expected 3 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; ls -la dist; exit 1; }
           (cd dist && sha256sum -c SHA256SUMS-android.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber

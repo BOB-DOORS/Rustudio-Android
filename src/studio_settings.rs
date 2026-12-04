@@ -473,7 +473,7 @@ fn apply(i: usize, user_edit: bool) {
         ("Studio", "Main Volume") => {
             rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
         }
-        ("RenderSettings", "EditQualityLevel") if user_edit => {
+        ("RenderSettings", "EditQualityLevel") => {
             if let Some(Val::Enum(v)) = get("RenderSettings", "EditQualityLevel") {
                 rustudio_core::rustudio_settings::set_edit_quality_level(Some((v.min(21)) as u8));
             }
@@ -2123,9 +2123,6 @@ impl Dialog {
                                 });
                             if let Some(n) = picked {
                                 rs::set_choice(o.key, items[n].0, items[0].0);
-                                if o.key == "quality" {
-                                    rustudio_core::rustudio_settings::set_edit_quality_level(None);
-                                }
                             }
                         }
                         (OptKind::Path, Shown::Path(path)) => {

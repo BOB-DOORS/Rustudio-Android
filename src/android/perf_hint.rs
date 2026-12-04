@@ -54,8 +54,7 @@ impl NdkApi {
             return None;
         }
         unsafe {
-            let lib = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-            let handle = if lib.is_null() { libc::RTLD_DEFAULT } else { lib };
+            let handle = libc::RTLD_DEFAULT;
             let gm = libc::dlsym(handle, c"APerformanceHint_getManager".as_ptr());
             let cs = libc::dlsym(handle, c"APerformanceHint_createSession".as_ptr());
             let ut = libc::dlsym(handle, c"APerformanceHint_updateTargetWorkDuration".as_ptr());

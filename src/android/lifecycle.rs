@@ -128,7 +128,11 @@ fn apply_native_window_frame_rate(window: *mut ndk_sys::ANativeWindow) {
     type SetFrameRateWithStrategyFn =
         unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8, i8) -> i32;
     type SetFrameRateFn = unsafe extern "C" fn(*mut ndk_sys::ANativeWindow, f32, i8) -> i32;
-    let rate = super::display_refresh_hz().unwrap_or(120.0).clamp(60.0, 240.0);
+    let rate = super::jni::display_refresh_rate()
+        .ok()
+        .filter(|r| r.is_finite() && *r > 60.0)
+        .unwrap_or(120.0)
+        .clamp(60.0, 240.0);
     unsafe {
         let sym = libc::dlsym(
             libc::RTLD_DEFAULT,

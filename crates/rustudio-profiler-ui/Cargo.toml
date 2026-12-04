@@ -1,13 +1,16 @@
 [package]
-name = "rustudio-profiler-ui"
-description = "The profiler window for rustudio (editor and player): frame strip, timeline, tree, counters, GPU and Scripts tabs"
+name = "studio-profiler-ui"
+description = "The profiler window for Studio (editor and player): frame strip, timeline, tree, counters, GPU and Scripts tabs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "rustudio_profiler_ui"
+
 [dependencies]
-rustudio-core = { path = "../rustudio-core" }
-rustudio-engine = { path = "../rustudio-engine" }
+rustudio-core = { package = "studio-core", path = "../rustudio-core" }
+rustudio-engine = { package = "studio-engine", path = "../rustudio-engine" }
 egui = "0.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

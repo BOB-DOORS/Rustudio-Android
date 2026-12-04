@@ -1,6 +1,6 @@
 [package]
-name = "rustudio-physics"
-description = "Solver, rigid bodies, collision, queries and humanoid physics for rustudio"
+name = "studio-physics"
+description = "Solver, rigid bodies, collision, queries and humanoid physics for Studio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,11 @@ license.workspace = true
 [features]
 test-support = []
 
+[lib]
+name = "rustudio_physics"
+
 [dependencies]
-rustudio-core = { path = "../rustudio-core" }
+rustudio-core = { package = "studio-core", path = "../rustudio-core" }
 glam = { version = "0.30", features = ["bytemuck"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"

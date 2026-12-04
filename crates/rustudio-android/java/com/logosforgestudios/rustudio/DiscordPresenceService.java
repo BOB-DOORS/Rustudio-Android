@@ -1,4 +1,4 @@
-package com.logosforgestudios.rustudio;
+package com.logosforgestudios.studio;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -18,7 +18,7 @@ import android.util.Log;
 
 /**
  * Lightweight Foreground Service that keeps the Rust Discord Rich Presence
- * background worker alive while Rustudio is backgrounded or the screen is locked.
+ * background worker alive while Studio is backgrounded or the screen is locked.
  *
  * All Android 12+/13+/14+ foreground-service, notification, and network-callback
  * calls are guarded in try/catch blocks so missing notification permissions or
@@ -26,13 +26,13 @@ import android.util.Log;
  */
 public class DiscordPresenceService extends Service {
     public static final String ACTION_START =
-            "com.logosforgestudios.rustudio.action.DISCORD_PRESENCE_START";
+            "com.logosforgestudios.studio.action.DISCORD_PRESENCE_START";
     public static final String ACTION_STOP =
-            "com.logosforgestudios.rustudio.action.DISCORD_PRESENCE_STOP";
+            "com.logosforgestudios.studio.action.DISCORD_PRESENCE_STOP";
 
-    private static final String TAG = "RustudioDiscord";
-    private static final String CHANNEL_ID = "rustudio_discord_presence";
-    private static final String CHANNEL_NAME = "Rustudio Discord Presence";
+    private static final String TAG = "StudioDiscord";
+    private static final String CHANNEL_ID = "Studio_discord_presence";
+    private static final String CHANNEL_NAME = "Studio Discord Presence";
     private static final String CHANNEL_DESC = "Discord Rich Presence active in background";
     private static final int NOTIFICATION_ID = 0x52534450;
     private static final long NETWORK_NOTIFY_DEBOUNCE_MS = 350L;
@@ -116,7 +116,7 @@ public class DiscordPresenceService extends Service {
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);
         try {
-            Intent launch = new Intent(this, RustudioActivity.class);
+            Intent launch = new Intent(this, StudioActivity.class);
             launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
             PendingIntent pi = PendingIntent.getActivity(this, 0, launch, piFlags);
@@ -177,7 +177,7 @@ public class DiscordPresenceService extends Service {
         }
         lastNetworkNotifyMs = now;
         try {
-            RustudioActivity.nativeOnNetworkChanged();
+            StudioActivity.nativeOnNetworkChanged();
         } catch (Throwable ignored) {
         }
     }

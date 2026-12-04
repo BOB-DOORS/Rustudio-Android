@@ -1,4 +1,4 @@
-//! rustudio's entry point. The program itself is the library (`src/lib.rs`),
+//! Studio's entry point. The program itself is the library (`src/lib.rs`),
 //! so `tests/` and `examples/` can use `rustudio::…` instead of including
 //! source files by path, and the Android `cdylib` (crates/rustudio-android)
 //! shares it.
@@ -20,8 +20,8 @@ fn main() -> eframe::Result<()> {
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
     let result = rustudio::run();
     match &result {
-        Ok(()) => log::info!("RusTudio exited"),
-        Err(error) => log::error!("RusTudio startup or event loop failed: {error}"),
+        Ok(()) => log::info!("Studio exited"),
+        Err(error) => log::error!("Studio startup or event loop failed: {error}"),
     }
     result
 }

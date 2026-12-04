@@ -1,19 +1,22 @@
 [package]
-name = "rustudio-player"
+name = "studio-player"
 description = "Play Roblox places with the rustudio engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "rustudio_player"
+
 [dependencies]
-rustudio-account = { path = "../rustudio-account" }
-rustudio-core = { path = "../rustudio-core" }
-rustudio-physics = { path = "../rustudio-physics" }
-rustudio-render = { path = "../rustudio-render" }
-rustudio-engine = { path = "../rustudio-engine" }
+rustudio-account = { package = "studio-account", path = "../rustudio-account" }
+rustudio-core = { package = "studio-core", path = "../rustudio-core" }
+rustudio-physics = { package = "studio-physics", path = "../rustudio-physics" }
+rustudio-render = { package = "studio-render", path = "../rustudio-render" }
+rustudio-engine = { package = "studio-engine", path = "../rustudio-engine" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 egui = "0.36"
-rustudio-profiler-ui = { path = "../rustudio-profiler-ui" }
+rustudio-profiler-ui = { package = "studio-profiler-ui", path = "../rustudio-profiler-ui" }
 egui-wgpu = "0.36"
 rbx_dom_weak = "4"
 gilrs = "0.11"

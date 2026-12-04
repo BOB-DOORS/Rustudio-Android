@@ -1,4 +1,4 @@
-//! rustudio: a native editor for Roblox place and model files.
+//! Studio: a native editor for Roblox place and model files.
 //!
 //! This crate is the studio: the editor (`app::Editor`), its panels and
 //! viewport, the plugin host and plugin API, the toolbox, the self-test and
@@ -109,9 +109,9 @@ pub mod virtual_mouse;
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
+studio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 
-usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT.json]
+usage: studio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT.json]
                 [--bench OUT.json [--seconds N]]
 
   FILE                 open a place or model on start
@@ -123,7 +123,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        or File > Experience Settings (settings)
   --play               start Play (F5) right after loading
   --team-create U P    join the live Team Create server for universe U, place P
-  --no-ui              no rustudio UI: the window (exactly --window WxH) shows the
+  --no-ui              no Studio UI: the window (exactly --window WxH) shows the
                        3D view alone, no menus, ribbon, Explorer, Properties,
                        Output or status bar (none of them is built). Without
                        --play: the place in Edit state through the edit camera
@@ -241,9 +241,9 @@ tools (no window; each exits when done):
   --script PLACE PATTERN  print the scripts whose full name contains PATTERN
   --fetch-assets DIR ID…  download public assets by id into DIR
   --install-studio-content  download Studio's built-in content from Roblox's CDN
-  --list-plugins [--json]   the local and installed plugins rustudio would load
+  --list-plugins [--json]   the local and installed plugins Studio would load
   --install-plugin ID       Get (free) + download a Creator Store plugin; --update-plugin ID
-  --uninstall-plugin ID     remove an installed plugin from rustudio
+  --uninstall-plugin ID     remove an installed plugin from Studio
   --enable-plugin ID / --disable-plugin ID   (cloud_<n>, user_<file>, asset id or file name)
   --sync-plugins            read your installed plugins from Roblox
   --import-studio-plugins [N]  list Studio installs / copy install N's plugins in
@@ -261,7 +261,7 @@ physics (environment):
   RUSTUDIO_SOLVER=studio   Studio's own (legacy) solver: the default when unset
   RUSTUDIO_SOLVER=rapier   the old physics (rapier), as before the switch; use it
                        for a place that uses what the Studio solver does not
-                       cover yet (rustudio names the class once when it sees one)
+                       cover yet (Studio names the class once when it sees one)
 ";
 
 /// Test runs (--screenshot / --self-test) re-launch themselves inside a headless
@@ -394,19 +394,19 @@ fn rerun_headless() -> Option<i32> {
     let code = match (inner, status.code()) {
         (Some(0), _) => 0,
         (Some(c), _) if c > 128 => {
-            eprintln!("rustudio: the test run was killed by signal {} (inside the headless gamescope)", c - 128);
+            eprintln!("Studio: the test run was killed by signal {} (inside the headless gamescope)", c - 128);
             c
         }
         (Some(c), _) => c,
         (None, Some(_)) => {
             eprintln!(
-                "rustudio: the test run inside the headless gamescope ended without an exit status \
+                "Studio: the test run inside the headless gamescope ended without an exit status \
                  (killed from outside, e.g. a pkill of gamescope / gamescopereaper)"
             );
             1
         }
         (None, None) => {
-            eprintln!("rustudio: the headless gamescope was killed by a signal before the test run finished");
+            eprintln!("Studio: the headless gamescope was killed by a signal before the test run finished");
             1
         }
     };
@@ -572,7 +572,7 @@ mod android_gpu_guard {
         // Layer 1: Known-broken PowerVR / legacy MediaTek Vulkan HALs (zero-crash first boot).
         if let Some(reason) = known_broken_vulkan_reason() {
             log::warn!(
-                "rustudio: known-unstable Android Vulkan driver ({reason}); booting on native OpenGL ES 3"
+                "Studio: known-unstable Android Vulkan driver ({reason}); booting on native OpenGL ES 3"
             );
             return true;
         }
@@ -590,7 +590,7 @@ mod android_gpu_guard {
         if let Ok(saved) = std::fs::read_to_string(&failed) {
             if saved.trim() == marker {
                 log::warn!(
-                    "rustudio: repeated Vulkan startup crashes recorded for {marker}; booting on native OpenGL ES 3"
+                    "Studio: repeated Vulkan startup crashes recorded for {marker}; booting on native OpenGL ES 3"
                 );
                 return true;
             }
@@ -610,14 +610,14 @@ mod android_gpu_guard {
             let _ = std::fs::remove_file(&render3d_probe);
             if next_fails >= 2 {
                 log::warn!(
-                    "rustudio: Vulkan failed {next_fails} consecutive launches; switching to native OpenGL ES 3"
+                    "Studio: Vulkan failed {next_fails} consecutive launches; switching to native OpenGL ES 3"
                 );
                 let _ = std::fs::write(&failed, &marker);
                 let _ = std::fs::remove_file(&fails_path);
                 return true;
             }
             log::warn!(
-                "rustudio: previous Vulkan launch ended before probe finished (strike {next_fails}/2); retrying Vulkan once"
+                "Studio: previous Vulkan launch ended before probe finished (strike {next_fails}/2); retrying Vulkan once"
             );
             let _ = std::fs::write(&fails_path, next_fails.to_string());
         }
@@ -655,7 +655,7 @@ mod android_gpu_guard {
             if p.exists() {
                 let _ = std::fs::remove_file(&p);
                 let _ = std::fs::remove_file(crate::crash::dir().join(".vulkan_probe_fails"));
-                log::info!("rustudio: 3D viewport verified (4 frames); cleared Vulkan 3D probe");
+                log::info!("Studio: 3D viewport verified (4 frames); cleared Vulkan 3D probe");
             }
         }
     }
@@ -668,7 +668,7 @@ mod android_gpu_guard {
         let probe = probe_path();
         if probe.exists() {
             let _ = std::fs::remove_file(&probe);
-            log::info!("rustudio: graphics startup verified; cleared Vulkan boot probe");
+            log::info!("Studio: graphics startup verified; cleared Vulkan boot probe");
         }
     }
 }
@@ -697,11 +697,11 @@ pub(crate) fn wgpu_setup(mut setup: egui_wgpu::WgpuSetupCreateNew) -> egui_wgpu:
     {
         match rustudio_core::rustudio_settings::graphics_api_choice() {
             "gl" => {
-                log::info!("rustudio: user selected OpenGL ES 3 in Studio Settings");
+                log::info!("Studio: user selected OpenGL ES 3 in Studio Settings");
                 setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
             }
             "vulkan" => {
-                log::info!("rustudio: user selected Vulkan in Studio Settings");
+                log::info!("Studio: user selected Vulkan in Studio Settings");
                 android_gpu_guard::clear_failed_state();
                 setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::VULKAN;
             }
@@ -749,7 +749,7 @@ pub fn run() -> eframe::Result<()> {
     restore_parent_fds();
     rustudio_core::diagnostics::init();
     log::info!(
-        "RusTudio {} ({}) on {}/{}",
+        "Studio {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT").unwrap_or("unknown commit"),
         std::env::consts::OS,
@@ -852,7 +852,7 @@ pub fn run() -> eframe::Result<()> {
     // place written out as a Rojo / Argon project folder (src/project_export.rs).
     if let Some(i) = argv.iter().position(|a| a == "--export-project") {
         let (Some(out), Some(src)) = (argv.get(i + 1), argv.get(i + 2)) else {
-            eprintln!("usage: rustudio --export-project OUT_DIR PLACE.rbxl [--lua] [--no-sourcemap] [--containers ReplicatedStorage,StarterPlayer/StarterPlayerScripts,...]");
+            eprintln!("usage: studio --export-project OUT_DIR PLACE.rbxl [--lua] [--no-sourcemap] [--containers ReplicatedStorage,StarterPlayer/StarterPlayerScripts,...]");
             std::process::exit(2);
         };
         let out = PathBuf::from(out);
@@ -886,7 +886,7 @@ pub fn run() -> eframe::Result<()> {
     // `--sourcemap FOLDER [OUT] [--include-non-scripts]`: Rojo's sourcemap.json.
     if let Some(i) = argv.iter().position(|a| a == "--sourcemap") {
         let Some(src) = argv.get(i + 1) else {
-            eprintln!("usage: rustudio --sourcemap FOLDER|FILE.project.json [OUT.json] [--include-non-scripts]");
+            eprintln!("usage: studio --sourcemap FOLDER|FILE.project.json [OUT.json] [--include-non-scripts]");
             std::process::exit(2);
         };
         let src = PathBuf::from(src);
@@ -922,7 +922,7 @@ pub fn run() -> eframe::Result<()> {
     // over the place file it names) saved as one place file, then exit.
     if let Some(i) = argv.iter().position(|a| a == "--build") {
         let (Some(out), Some(src)) = (argv.get(i + 1), argv.get(i + 2)) else {
-            eprintln!("usage: rustudio --build OUT.rbxl FOLDER|FILE.project.json");
+            eprintln!("usage: studio --build OUT.rbxl FOLDER|FILE.project.json");
             std::process::exit(2);
         };
         let src = PathBuf::from(src);
@@ -1471,8 +1471,8 @@ pub fn run() -> eframe::Result<()> {
         height: 64,
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("rustudio")
-        .with_app_id("rustudio")
+        .with_title("Studio")
+        .with_app_id("studio")
         .with_inner_size(size)
         .with_icon(icon);
     // (--no-ui: any size, the view is the whole window)
@@ -1542,7 +1542,7 @@ pub fn run() -> eframe::Result<()> {
     // is hidden (src/native_loop.rs); the Android entry point runs eframe
     // with its AndroidApp (src/android/mod.rs), never this function.
     #[cfg(not(target_os = "android"))]
-    let r = native_loop::run("rustudio", options, create);
+    let r = native_loop::run("Studio", options, create);
     #[cfg(target_os = "android")]
     let r = eframe::run_native(
         "rustudio",

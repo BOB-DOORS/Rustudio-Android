@@ -159,10 +159,10 @@ fn list(name: &str, doc: &str, set: &BTreeSet<String>) -> String {
 const TREES: &[&str] = &[
     "src",
     "crates/rustudio-engine/src",
-    "crates/rustudio-player/src",
-    "crates/rustudio-core/src",
-    "crates/rustudio-physics/src",
-    "crates/rustudio-render/src",
+    "crates/studio-player/src",
+    "crates/studio-core/src",
+    "crates/studio-physics/src",
+    "crates/studio-render/src",
 ];
 
 /// Writes engine_reads.rs: the property names the engine reads and the event

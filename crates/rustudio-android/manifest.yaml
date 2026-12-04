@@ -1,14 +1,14 @@
 # xbuild's manifest (https://github.com/rust-mobile/xbuild, xbuild/src/config.rs):
 # what becomes the APK's AndroidManifest.xml. xbuild fills in what isn't
 # here from Cargo.toml (versionName / versionCode from the package version,
-# the NativeActivity with android.app.lib_name = rustudio_android, the
+# the NativeActivity with android.app.lib_name = studio_android, the
 # config_changes list that keeps the activity alive across rotation, locale
 # and density changes, minSdkVersion 21 / targetSdkVersion 33).
 icon: ../../assets/icons/rustudio-512.png
 
 android:
   manifest:
-    package: com.logosforgestudios.rustudio
+    package: com.logosforgestudios.studio
     version_name: "1.1.1"
     version_code: 16842772
     sdk:
@@ -72,11 +72,11 @@ android:
       - name: android.hardware.sensor.gyroscope
         required: false
     application:
-      label: rustudio
+      label: Studio
       has_code: true
       theme: "@android:style/Theme.Black.NoTitleBar.Fullscreen"
       activities:
-        - name: com.logosforgestudios.rustudio.RustudioActivity
+        - name: com.logosforgestudios.studio.StudioActivity
           # The editor is a landscape tool; a place's
           # StarterGui.ScreenOrientation re-requests the orientation while
           # it plays (Activity.setRequestedOrientation, src/android/jni.rs).
@@ -107,7 +107,7 @@ android:
             # activity's onDestroy (src/android/lifecycle.rs). xbuild adds
             # android.app.lib_name itself.
             - name: android.app.func_name
-              value: rustudio_on_create
+              value: studio_on_create
           intent_filters:
             # Open a place or model from a file manager / share sheet: the
             # Intent's content: URI is read through ContentResolver at
@@ -167,9 +167,9 @@ android:
         # .github/workflows/android-apk.yml patches `<queries>`
         # (CustomTabsService, IDiscordRpcService, com.discord),
         # `android:theme="@android:style/Theme.Translucent.NoTitleBar"`, and
-        # `<provider android:name="com.logosforgestudios.rustudio.RustudioDocumentsProvider">`
-        # (authority `com.logosforgestudios.rustudio.documents`, SAF storage roots),
-        # and `<service android:name="com.logosforgestudios.rustudio.DiscordPresenceService"
+        # `<provider android:name="com.logosforgestudios.studio.StudioDocumentsProvider">`
+        # (authority `com.logosforgestudios.studio.documents`, SAF storage roots),
+        # and `<service android:name="com.logosforgestudios.studio.DiscordPresenceService"
         # android:exported="false" android:foregroundServiceType="dataSync" />`
         # into the compiled AndroidManifest.xml during the universal-apk job.
         - name: com.discord.socialsdk.AuthenticationActivity

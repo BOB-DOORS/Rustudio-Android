@@ -868,7 +868,7 @@ impl Editor {
         ui.horizontal_centered(|ui| {
             crate::icons::logo(ui, 26.0);
             ui.add_space(6.0);
-            ui.label(RichText::new("rustudio").size(17.0).strong().color(theme::current().text));
+            ui.label(RichText::new("Studio").size(17.0).strong().color(theme::current().text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.game.account.signed_in() {
                     self.game
@@ -1045,7 +1045,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
+                    RichText::new(format!("Studio {}", env!("CARGO_PKG_VERSION")))
                         .size(11.5)
                         .color(theme::current().text_dim),
                 );
@@ -1348,7 +1348,7 @@ impl Editor {
     /// "Open a Template", as Studio's Home page has it: Roblox's templates
     /// in its order with their icons and names, the first HOME_MAX with
     /// "See All" for the rest, and the Templates page's tabs (All, Blank,
-    /// Gameplay, Themed). Plus rustudio's Edit mode: hide templates, drag
+    /// Gameplay, Themed). Plus Studio's Edit mode: hide templates, drag
     /// them into another order, and add the person's own from place files
     /// ("My Templates"; template_prefs.rs).
     fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, todo: &mut Vec<Do>) {

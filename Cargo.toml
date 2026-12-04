@@ -10,12 +10,12 @@ license = "GPL-3.0-or-later"
 version = "1.1.1"
 
 [package]
-name = "rustudio"
-description = "A native game editor for Roblox place and model files"
+name = "studio"
+description = "Studio: a native game editor for Roblox place and model files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-default-run = "rustudio"
+default-run = "studio"
 
 # The app is a library (src/lib.rs) with two front ends: the desktop binary
 # (src/main.rs) and the Android cdylib (crates/rustudio-android), which is
@@ -27,19 +27,19 @@ path = "src/lib.rs"
 doctest = false
 
 [[bin]]
-name = "rustudio"
+name = "studio"
 path = "src/main.rs"
 
 [dependencies]
 log = "0.4"
-rustudio-account = { path = "crates/rustudio-account" }
-rustudio-core = { path = "crates/rustudio-core" }
-rustudio-physics = { path = "crates/rustudio-physics" }
-rustudio-render = { path = "crates/rustudio-render" }
-rustudio-engine = { path = "crates/rustudio-engine" }
-rustudio-player = { path = "crates/rustudio-player" }
-rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
-rustudio-net = { path = "crates/rustudio-net" }
+rustudio-account = { package = "studio-account", path = "crates/rustudio-account" }
+rustudio-core = { package = "studio-core", path = "crates/rustudio-core" }
+rustudio-physics = { package = "studio-physics", path = "crates/rustudio-physics" }
+rustudio-render = { package = "studio-render", path = "crates/rustudio-render" }
+rustudio-engine = { package = "studio-engine", path = "crates/rustudio-engine" }
+rustudio-player = { package = "studio-player", path = "crates/rustudio-player" }
+rustudio-profiler-ui = { package = "studio-profiler-ui", path = "crates/rustudio-profiler-ui" }
+rustudio-net = { package = "studio-net", path = "crates/rustudio-net" }
 libc = "0.2"
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 winit = { version = "0.30", default-features = false }
@@ -203,7 +203,7 @@ winit = { path = "vendor/winit" }
 # Fast rebuilds for test runs by agents and for local iteration: release
 # optimisation, but compiled in many small units that are reused between
 # builds, so a one-file change recompiles only what it touched.
-# Use: cargo build --profile agent   (binary: target/agent/rustudio)
+# Use: cargo build --profile agent   (binary: target/agent/studio)
 # Slightly slower at run time than --release; measure performance and build
 # what gets installed with --release.
 [profile.agent]

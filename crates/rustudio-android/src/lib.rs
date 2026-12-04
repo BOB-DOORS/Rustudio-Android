@@ -1,8 +1,8 @@
 //! The Android app around the rustudio library.
 //!
 //! `NativeActivity` (declared in manifest.yaml, `android.app.lib_name` =
-//! `rustudio_android`) dlopens this library and calls the entry point its
-//! `android.app.func_name` meta-data names: [`rustudio_on_create`] here. It
+//! `studio_android`) dlopens this library and calls the entry point its
+//! `android.app.func_name` meta-data names: [`studio_on_create`] here. It
 //! hands the activity to android-activity's own `ANativeActivity_onCreate`
 //! (the glue, which runs [`android_main`] on its own thread with the
 //! `AndroidApp` handle) and then wraps the activity's `onDestroy`
@@ -33,7 +33,7 @@ unsafe extern "C" {
 /// main thread with the live `ANativeActivity` and its saved state.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustudio_on_create(activity: *mut c_void, saved_state: *const c_void, saved_state_size: usize) {
+pub unsafe extern "C" fn studio_on_create(activity: *mut c_void, saved_state: *const c_void, saved_state_size: usize) {
     // SAFETY: the framework's arguments, passed on unchanged; the glue has
     // filled `activity->callbacks` when it returns, and no callback can
     // run before this returns (they share the main thread).
@@ -54,7 +54,7 @@ fn android_main(app: rustudio::android::AndroidApp) {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeCommitText(
+pub unsafe extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeImeCommitText(
     env: *mut c_void,
     _class: *mut c_void,
     text: *mut c_void,
@@ -64,7 +64,7 @@ pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_na
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeDelete(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeImeDelete(
     _env: *mut c_void,
     _class: *mut c_void,
     before: i32,
@@ -75,7 +75,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeIme
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeKey(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeImeKey(
     _env: *mut c_void,
     _class: *mut c_void,
     key_code: i32,
@@ -86,7 +86,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeIme
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeAction(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeImeAction(
     _env: *mut c_void,
     _class: *mut c_void,
     action: i32,
@@ -96,7 +96,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeIme
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHardwareKey(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeHardwareKey(
     _env: *mut c_void,
     _class: *mut c_void,
     key_code: i32,
@@ -109,7 +109,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHar
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeMouseCapture(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeMouseCapture(
     _env: *mut c_void,
     _class: *mut c_void,
     action: i32,
@@ -139,7 +139,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeMou
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHardwareMouseDetected(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeHardwareMouseDetected(
     _env: *mut c_void,
     _class: *mut c_void,
     active: u8,
@@ -149,7 +149,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeHar
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativePointerCaptureChanged(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativePointerCaptureChanged(
     _env: *mut c_void,
     _class: *mut c_void,
     has_capture: u8,
@@ -159,7 +159,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativePoi
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeImeVisibility(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeImeVisibility(
     _env: *mut c_void,
     _class: *mut c_void,
     visible: u8,
@@ -170,7 +170,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeIme
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeDisplayCutoutInsets(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeDisplayCutoutInsets(
     _env: *mut c_void,
     _class: *mut c_void,
     left: i32,
@@ -183,7 +183,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeDis
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnLifecycle(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeOnLifecycle(
     _env: *mut c_void,
     _class: *mut c_void,
     state: i32,
@@ -198,7 +198,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnL
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnNetworkChanged(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeOnNetworkChanged(
     _env: *mut c_void,
     _class: *mut c_void,
 ) {
@@ -207,7 +207,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnN
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnTrimMemory(
+pub extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeOnTrimMemory(
     _env: *mut c_void,
     _class: *mut c_void,
     level: i32,
@@ -217,7 +217,7 @@ pub extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnT
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnSafDocumentCreated(
+pub unsafe extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeOnSafDocumentCreated(
     env: *mut c_void,
     _class: *mut c_void,
     uri: *mut c_void,
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_na
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_com_logosforgestudios_rustudio_RustudioActivity_nativeOnSafDocumentOpened(
+pub unsafe extern "C" fn Java_com_logosforgestudios_studio_StudioActivity_nativeOnSafDocumentOpened(
     env: *mut c_void,
     _class: *mut c_void,
     uri: *mut c_void,

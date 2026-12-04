@@ -1,9 +1,12 @@
 [package]
-name = "rustudio-account"
-description = "Roblox account layer for rustudio: OAuth 2.0 (PKCE) or Open Cloud API key, place listing, download and publishing"
+name = "studio-account"
+description = "Roblox account layer for Studio: OAuth 2.0 (PKCE) or Open Cloud API key, place listing, download and publishing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[lib]
+name = "rustudio_account"
 
 [dependencies]
 ureq = { version = "3", features = ["json"] }

@@ -33,11 +33,11 @@ for abi in "$@"; do
         "CXX_$lower=$bin/${clang}${api}-clang++" \
         "AR_$lower=$bin/llvm-ar" \
         "CARGO_TARGET_${upper}_LINKER=$bin/${clang}${api}-clang" \
-        cargo build -p rustudio-android --target "$triple" --locked $flag
+        cargo build -p studio-android --target "$triple" --locked $flag
     mkdir -p "$out/$abi"
-    cp "target/$triple/$profile/librustudio_android.so" "$out/$abi/librustudio_android.so"
-    libs="$libs $abi=$out/$abi/librustudio_android.so"
-    echo "built $out/$abi/librustudio_android.so"
+    cp "target/$triple/$profile/libstudio_android.so" "$out/$abi/libstudio_android.so"
+    libs="$libs $abi=$out/$abi/libstudio_android.so"
+    echo "built $out/$abi/libstudio_android.so"
 done
 if [ -n "${APK:-}" ]; then
     merged="${APK%.apk}-multiabi-unsigned.apk"

@@ -59,9 +59,9 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-check /tmp/dex-check
           javac --release 11 -Xlint:deprecation -classpath "$ANDROID_JAR" -d /tmp/java-check \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-check \
-            /tmp/java-check/com/logosforgestudios/rustudio/*.class
+            /tmp/java-check/com/logosforgestudios/studio/*.class
           ls -lh /tmp/dex-check/classes.dex
 
       - name: Set up Rust
@@ -80,9 +80,9 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: 0
           CARGO_INCREMENTAL: 0
         run: |
-          cargo test --locked -p rustudio-core --lib api
-          cargo test --locked -p rustudio-core --lib rustudio_settings
-          cargo test --locked -p rustudio-render --lib gpu_caps
+          cargo test --locked -p studio-core --lib api
+          cargo test --locked -p studio-core --lib rustudio_settings
+          cargo test --locked -p studio-render --lib gpu_caps
           cargo test --locked --lib luau_intellisense
           cargo test --locked --lib import_studio
 
@@ -144,9 +144,9 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/rustudio/*.class
+            /tmp/java-classes/com/logosforgestudios/studio/*.class
           cp /tmp/dex-out/classes.dex crates/rustudio-android/classes.dex
 
       - name: Build release APK for ${{ matrix.arch }}
@@ -154,8 +154,8 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: thin
         run: |
           set -euo pipefail
-          x build -p rustudio-android --platform android --arch "${{ matrix.arch }}" --format apk --release
-          apk="target/x/release/android/rustudio-android.apk"
+          x build -p studio-android --platform android --arch "${{ matrix.arch }}" --format apk --release
+          apk="target/x/release/android/studio-android.apk"
           test -f "$apk"
           mkdir -p dist
           cp "$apk" "dist/raw-${{ matrix.arch }}.apk"
@@ -194,7 +194,7 @@ jobs:
         with:
           key: android-release-${{ matrix.abi }}
 
-      - name: Build librustudio_android.so for ${{ matrix.abi }}
+      - name: Build libstudio_android.so for ${{ matrix.abi }}
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
         run: |
@@ -207,13 +207,13 @@ jobs:
 
           chmod +x tools/android/build-32bit.sh
           bash tools/android/build-32bit.sh "${{ matrix.abi }}"
-          test -s "target/android-32bit/${{ matrix.abi }}/librustudio_android.so"
+          test -s "target/android-32bit/${{ matrix.abi }}/libstudio_android.so"
 
       - name: Upload native library
         uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.abi }}
-          path: target/android-32bit/${{ matrix.abi }}/librustudio_android.so
+          path: target/android-32bit/${{ matrix.abi }}/libstudio_android.so
           if-no-files-found: error
           retention-days: 1
 
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${DISCORD_SDK_TOKEN:-}" ]; then
-            git -c http.userAgent="rustudio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/GoyDevv/rustudio-discord-sdk.git" /tmp/discord-sdk
+            git -c http.userAgent="studio-ci" clone --depth 1 "https://x-access-token:${DISCORD_SDK_TOKEN}@github.com/GoyDevv/rustudio-discord-sdk.git" /tmp/discord-sdk
             mkdir -p crates/rustudio-android/discord_sdk
             cp -r /tmp/discord-sdk/arm64-v8a /tmp/discord-sdk/x86_64 /tmp/discord-sdk/*.jar crates/rustudio-android/discord_sdk/
             rm -rf /tmp/discord-sdk
@@ -276,7 +276,7 @@ jobs:
           D8="$ANDROID_HOME/build-tools/35.0.0/d8"
           mkdir -p /tmp/java-classes /tmp/dex-out /tmp/androidx-deps dist/dex
           javac --release 11 -classpath "$ANDROID_JAR" -d /tmp/java-classes \
-            crates/rustudio-android/java/com/logosforgestudios/rustudio/*.java
+            crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioActivity.java crates/rustudio-android/java/com/logosforgestudios/rustudio/StudioDocumentsProvider.java crates/rustudio-android/java/com/logosforgestudios/rustudio/DiscordPresenceService.java
           DISCORD_JARS=()
           if [ -f crates/rustudio-android/discord_sdk/discord_partner_sdk.jar ]; then
             DISCORD_JARS+=(crates/rustudio-android/discord_sdk/discord_partner_sdk.jar)
@@ -313,7 +313,7 @@ jobs:
             fetch_jar kotlin-stdlib-1.8.22 "$MC/org/jetbrains/kotlin/kotlin-stdlib/1.8.22/kotlin-stdlib-1.8.22.jar"
           fi
           "$D8" --min-api 26 --lib "$ANDROID_JAR" --output /tmp/dex-out \
-            /tmp/java-classes/com/logosforgestudios/rustudio/*.class "${DISCORD_JARS[@]}"
+            /tmp/java-classes/com/logosforgestudios/studio/*.class "${DISCORD_JARS[@]}"
           cp /tmp/dex-out/classes*.dex dist/dex/
           ls -lh dist/dex/
 
@@ -367,15 +367,15 @@ jobs:
               ET.SubElement(intent_el, "action", {a_name: action_name})
           ET.SubElement(queries, "package", {a_name: "com.discord"})
 
-          # 3. Register RustudioDocumentsProvider (Android SAF storage roots)
+          # 3. Register StudioDocumentsProvider (Android SAF storage roots)
           app_el = root.find("application")
           if app_el is not None:
-              provider_cls = "com.logosforgestudios.rustudio.RustudioDocumentsProvider"
+              provider_cls = "com.logosforgestudios.studio.StudioDocumentsProvider"
               existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
               if not existing:
                   provider_el = ET.SubElement(app_el, "provider", {
                       a_name: provider_cls,
-                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.rustudio.documents",
+                      f"{{{ANDROID_NS}}}authorities": "com.logosforgestudios.studio.documents",
                       f"{{{ANDROID_NS}}}exported": "true",
                       f"{{{ANDROID_NS}}}grantUriPermissions": "true",
                       f"{{{ANDROID_NS}}}permission": "android.permission.MANAGE_DOCUMENTS",
@@ -384,7 +384,7 @@ jobs:
                   ET.SubElement(if_el, "action", {a_name: "android.content.action.DOCUMENTS_PROVIDER"})
 
               # 4. Register DiscordPresenceService (24/7 background Discord Rich Presence keepalive)
-              service_cls = "com.logosforgestudios.rustudio.DiscordPresenceService"
+              service_cls = "com.logosforgestudios.studio.DiscordPresenceService"
               existing_svc = [s for s in app_el.findall("service") if s.attrib.get(a_name) == service_cls]
               if not existing_svc:
                   ET.SubElement(app_el, "service", {
@@ -435,9 +435,9 @@ jobs:
                   written.add(n)
 
               for abi in ("armeabi-v7a", "x86"):
-                  so_src = pathlib.Path(f"dist/native/native-{abi}/librustudio_android.so")
+                  so_src = pathlib.Path(f"dist/native/native-{abi}/libstudio_android.so")
                   assert so_src.is_file(), f"missing 32-bit library for {abi}: {so_src}"
-                  dst_name = f"lib/{abi}/librustudio_android.so"
+                  dst_name = f"lib/{abi}/libstudio_android.so"
                   zi = zipfile.ZipInfo(dst_name)
                   zi.compress_type = zipfile.ZIP_STORED
                   zout.writestr(zi, so_src.read_bytes())
@@ -474,7 +474,7 @@ jobs:
           with zipfile.ZipFile(merged_apk, "r") as zin:
               entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
           for abi in abis:
-              dst = out_dir / f"rustudio-v{ver}-{abi}-unsigned.apk"
+              dst = out_dir / f"studio-v{ver}-{abi}-unsigned.apk"
               prefix = f"lib/{abi}/"
               with zipfile.ZipFile(dst, "w") as zout:
                   for info, data in entries:
@@ -493,8 +493,8 @@ jobs:
           if [ -n "${SIGNING_PEM:-}" ]; then
             printf '%s\n' "$SIGNING_PEM" > /tmp/signing.pem
             openssl pkcs12 -export -in /tmp/signing.pem -inkey /tmp/signing.pem \
-              -out /tmp/signing.p12 -name rustudio -passout pass:rustudio_ci
-            KS_ARGS=(--ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:rustudio_ci --key-pass pass:rustudio_ci)
+              -out /tmp/signing.p12 -name studio -passout pass:studio_ci
+            KS_ARGS=(--ks /tmp/signing.p12 --ks-type PKCS12 --ks-pass pass:studio_ci --key-pass pass:studio_ci)
           elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
             echo "::error::ANDROID_SIGNING_PEM secret is required for release tag builds to preserve in-place APK upgrades"
             exit 1
@@ -528,18 +528,18 @@ jobs:
             ls -lh "$signed_apk"
           }
 
-          align_and_sign "$MERGED" "dist/out/rustudio-v${VER}-universal-release.apk"
+          align_and_sign "$MERGED" "dist/out/studio-v${VER}-universal-release.apk"
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            align_and_sign "dist/out/rustudio-v${VER}-${abi}-unsigned.apk" "dist/out/rustudio-v${VER}-${abi}-release.apk"
+            align_and_sign "dist/out/studio-v${VER}-${abi}-unsigned.apk" "dist/out/studio-v${VER}-${abi}-release.apk"
           done
 
           rm -f /tmp/signing.pem /tmp/signing.p12 /tmp/ci-test.jks
 
           # Verify all 5 APKs (universal + 4 per-ABI) are signed with the exact same key
-          UNI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-universal-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+          UNI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/studio-v${VER}-universal-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
           echo "Universal cert: $UNI_CERT"
           for abi in arm64-v8a armeabi-v7a x86_64 x86; do
-            ABI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/rustudio-v${VER}-${abi}-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
+            ABI_CERT=$("$APKSIGNER" verify --print-certs "dist/out/studio-v${VER}-${abi}-release.apk" | grep "Signer #1 certificate SHA-256 digest:")
             if [ "$ABI_CERT" != "$UNI_CERT" ]; then
               echo "::error::Signing key mismatch on ${abi} APK ($ABI_CERT != $UNI_CERT)"
               exit 1
@@ -547,7 +547,7 @@ jobs:
           done
           echo "VERIFIED: All 5 APKs share the identical release signing certificate"
 
-          (cd dist/out && sha256sum rustudio-v${VER}-*-release.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
+          (cd dist/out && sha256sum studio-v${VER}-*-release.apk > SHA256SUMS-android.txt && cat SHA256SUMS-android.txt)
           rm -rf "$ARM64" "$X64" "dist/dex"
 
       - name: Verify All 5 Signed APKs (universal + 4 per-ABI)
@@ -558,11 +558,11 @@ jobs:
           out_dir = pathlib.Path(sys.argv[1])
           ver = sys.argv[2]
           expected = {
-              f"rustudio-v{ver}-universal-release.apk": ("arm64-v8a", "armeabi-v7a", "x86_64", "x86"),
-              f"rustudio-v{ver}-arm64-v8a-release.apk": ("arm64-v8a",),
-              f"rustudio-v{ver}-armeabi-v7a-release.apk": ("armeabi-v7a",),
-              f"rustudio-v{ver}-x86_64-release.apk": ("x86_64",),
-              f"rustudio-v{ver}-x86-release.apk": ("x86",),
+              f"studio-v{ver}-universal-release.apk": ("arm64-v8a", "armeabi-v7a", "x86_64", "x86"),
+              f"studio-v{ver}-arm64-v8a-release.apk": ("arm64-v8a",),
+              f"studio-v{ver}-armeabi-v7a-release.apk": ("armeabi-v7a",),
+              f"studio-v{ver}-x86_64-release.apk": ("x86_64",),
+              f"studio-v{ver}-x86-release.apk": ("x86",),
           }
           for fname, req_abis in expected.items():
               apk = out_dir / fname
@@ -575,7 +575,7 @@ jobs:
                   assert z.getinfo("classes.dex").compress_type == zipfile.ZIP_STORED, f"{fname}: classes.dex not stored"
                   sos = sorted(n for n in names if n.endswith(".so"))
                   for abi in req_abis:
-                      assert f"lib/{abi}/librustudio_android.so" in sos, f"{fname}: missing {abi} .so in {sos}"
+                      assert f"lib/{abi}/libstudio_android.so" in sos, f"{fname}: missing {abi} .so in {sos}"
                   if len(req_abis) == 1:
                       prefix = f"lib/{req_abis[0]}/"
                       assert all(s.startswith(prefix) for s in sos), f"{fname}: unexpected extra ABIs in {sos}"
@@ -586,18 +586,18 @@ jobs:
                   print("VERIFIED APK:", fname, "libs:", sos)
           PY
           AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
-          MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/out/rustudio-v${VER}-universal-release.apk" --file AndroidManifest.xml)
+          MANIFEST_DUMP=$("$AAPT2" dump xmltree "dist/out/studio-v${VER}-universal-release.apk" --file AndroidManifest.xml)
           for needle in \
             "com.discord.socialsdk.AuthenticationActivity" \
             "discord-1576945794349662238" \
             "android.support.customtabs.action.CustomTabsService" \
             "com.discord.socialsdk.rpc.IDiscordRpcService" \
             "com.discord" \
-            "com.logosforgestudios.rustudio.RustudioDocumentsProvider" \
-            "com.logosforgestudios.rustudio.documents" \
+            "com.logosforgestudios.studio.StudioDocumentsProvider" \
+            "com.logosforgestudios.studio.documents" \
             "android.permission.MANAGE_DOCUMENTS" \
             "android.content.action.DOCUMENTS_PROVIDER" \
-            "com.logosforgestudios.rustudio.DiscordPresenceService" \
+            "com.logosforgestudios.studio.DiscordPresenceService" \
             "android.permission.FOREGROUND_SERVICE" \
             "android.permission.FOREGROUND_SERVICE_DATA_SYNC"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
@@ -607,47 +607,47 @@ jobs:
       - name: Upload Signed APK (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release.apk
+          name: studio-v${{ steps.pack.outputs.version }}-arm64-v8a-release
+          path: dist/out/studio-v${{ steps.pack.outputs.version }}-arm64-v8a-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Signed APK (armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
+          name: studio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
+          path: dist/out/studio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Signed APK (x86_64)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-x86_64-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86_64-release.apk
+          name: studio-v${{ steps.pack.outputs.version }}-x86_64-release
+          path: dist/out/studio-v${{ steps.pack.outputs.version }}-x86_64-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Signed APK (x86)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-x86-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86-release.apk
+          name: studio-v${{ steps.pack.outputs.version }}-x86-release
+          path: dist/out/studio-v${{ steps.pack.outputs.version }}-x86-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Signed APK (universal)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-universal-release
-          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-universal-release.apk
+          name: studio-v${{ steps.pack.outputs.version }}-universal-release
+          path: dist/out/studio-v${{ steps.pack.outputs.version }}-universal-release.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload Android SHA256SUMS
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-android-sha256sums
+          name: studio-v${{ steps.pack.outputs.version }}-android-sha256sums
           path: dist/out/SHA256SUMS-android.txt
           if-no-files-found: error
           retention-days: 14
@@ -669,7 +669,7 @@ jobs:
       - name: Download Signed Release APKs and SHA256SUMS
         uses: actions/download-artifact@v4
         with:
-          pattern: rustudio-v${{ steps.ver.outputs.version }}-*
+          pattern: studio-v${{ steps.ver.outputs.version }}-*
           merge-multiple: true
           path: dist
       - name: Upload APKs and SHA256SUMS to GitHub Release
@@ -679,7 +679,7 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           shopt -s nullglob
-          FILES=(dist/rustudio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
+          FILES=(dist/studio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
           test "${#FILES[@]}" -eq 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; ls -la dist; exit 1; }
           (cd dist && sha256sum -c SHA256SUMS-android.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then

@@ -318,7 +318,8 @@ impl Editor {
         #[cfg(target_os = "android")]
         {
             let active_url = ts.public_url.as_deref().unwrap_or(&url);
-            let active_sn = snippets(active_url, token);
+            let active_token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
+            let active_sn = snippets(active_url, active_token);
             let adb_cmd = format!("adb forward tcp:{port} tcp:{port}");
             copy_row(
                 ui,

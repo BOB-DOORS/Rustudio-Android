@@ -4435,7 +4435,7 @@ impl Editor {
                         let kx = track_rect.min.x + pad + (kf.time / dur).clamp(0.0, 1.0) * inner_w;
                         let cy = track_rect.center().y;
                         let sel = self.ui.anim.selected_kf_time.is_some_and(|st| (st - kf.time).abs() < 0.015);
-                        let col = if sel { Color32::WHITE } else { pal.anim_accent };
+                        let col = if sel { pal.text } else { pal.anim_accent };
                         let r = 6.0;
                         painter.add(egui::Shape::convex_polygon(
                             vec![
@@ -4445,7 +4445,7 @@ impl Editor {
                                 Pos2::new(kx - r, cy),
                             ],
                             col,
-                            egui::Stroke::new(1.0, Color32::BLACK),
+                            egui::Stroke::new(1.0, pal.border),
                         ));
                     }
                     let px = track_rect.min.x + pad + (self.ui.anim.time / dur).clamp(0.0, 1.0) * inner_w;

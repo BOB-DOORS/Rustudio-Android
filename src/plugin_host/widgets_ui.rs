@@ -2459,12 +2459,40 @@ impl Editor {
                 sp.distance(pos) <= (screen_r + ADORN_TOUCH_PX * 0.5).max(ADORN_TOUCH_PX)
             })
         };
-        let adorn_refs = self.plugin_ui.core.adorn_refs();
-        if adorn_refs.is_empty() {
-            return false;
-        }
+        let cached_refs = self.plugin_ui.core.adorn_refs();
+        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() {
+            doc.dom
+                .descendants()
+                .filter(|i| {
+                    matches!(
+                        i.class.as_str(),
+                        "BoxHandleAdornment"
+                            | "SphereHandleAdornment"
+                            | "CylinderHandleAdornment"
+                            | "ConeHandleAdornment"
+                            | "LineHandleAdornment"
+                            | "ImageHandleAdornment"
+                            | "PyramidHandleAdornment"
+                            | "Handles"
+                            | "ArcHandles"
+                            | "WireframeHandleAdornment"
+                    )
+                })
+                .map(|i| i.referent())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let adorn_iter: Box<dyn Iterator<Item = Ref> + '_> = if !cached_refs.is_empty() {
+            Box::new(cached_refs.iter().copied())
+        } else {
+            if fallback_refs.is_empty() {
+                return false;
+            }
+            Box::new(fallback_refs.iter().copied())
+        };
         let _ = root;
-        for &r in adorn_refs {
+        for r in adorn_iter {
             let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();
                 if matches!(
@@ -2573,16 +2601,23 @@ impl Editor {
                                         "CylinderHandleAdornment" => {
                                             let h = num_prop("Height", 1.0) * 0.5;
                                             let r_ad = num_prop("Radius", 1.0);
-                                            seg_hit(
-                                                base.apply(glam::Vec3::new(0.0, 0.0, -h)),
-                                                base.apply(glam::Vec3::new(0.0, 0.0, h)),
-                                            ) || seg_hit(
-                                                base.apply(glam::Vec3::new(-r_ad, 0.0, 0.0)),
-                                                base.apply(glam::Vec3::new(r_ad, 0.0, 0.0)),
-                                            ) || seg_hit(
-                                                base.apply(glam::Vec3::new(0.0, -r_ad, 0.0)),
-                                                base.apply(glam::Vec3::new(0.0, r_ad, 0.0)),
-                                            )
+                                            let inner_r = num_prop("InnerRadius", 0.0).clamp(0.0, r_ad);
+                                            let ring_r = if inner_r > 1e-4 { (r_ad + inner_r) * 0.5 } else { r_ad };
+                                            const RING_SEGS: usize = 16;
+                                            let ring_hit = (0..RING_SEGS).any(|i| {
+                                                let t0 = i as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                let t1 = (i + 1) as f32 / RING_SEGS as f32 * std::f32::consts::TAU;
+                                                seg_hit(
+                                                    base.apply(glam::Vec3::new(t0.cos() * ring_r, t0.sin() * ring_r, 0.0)),
+                                                    base.apply(glam::Vec3::new(t1.cos() * ring_r, t1.sin() * ring_r, 0.0)),
+                                                )
+                                            });
+                                            ring_hit
+                                                || (inner_r <= 1e-4
+                                                    && seg_hit(
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, -h)),
+                                                        base.apply(glam::Vec3::new(0.0, 0.0, h)),
+                                                    ))
                                         }
                                         "LineHandleAdornment" => {
                                             let l = num_prop("Length", 5.0);

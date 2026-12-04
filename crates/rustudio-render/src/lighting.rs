@@ -231,9 +231,9 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                         .unwrap_or(Vec3::ONE);
                     let (b, ct, s, t) = cc_acc.unwrap_or((0.0, 0.0, 0.0, Vec3::ONE));
                     cc_acc = Some((
-                        (b + num("Brightness", 0.0).clamp(-1.0, 1.0)).clamp(-1.0, 1.0),
-                        (ct + num("Contrast", 0.0).clamp(-1.0, 1.0)).clamp(-1.0, 1.0),
-                        (s + num("Saturation", 0.0).clamp(-1.0, 1.0)).clamp(-1.0, 1.0),
+                        b + num("Brightness", 0.0),
+                        ct + num("Contrast", 0.0),
+                        s + num("Saturation", 0.0),
                         t * tint,
                     ));
                 }
@@ -289,8 +289,8 @@ pub fn atmosphere(d: &Document) -> Option<Atmos> {
     // Color (199, 170, 107), Decay (92, 60, 13), the rest 0.
     let density = num("Density", 0.395);
     let haze = num("Haze", 0.0).clamp(0.0, 10.0);
-    let glare = num("Glare", 0.0).clamp(0.0, 10.0);
-    let offset = num("Offset", 0.0).clamp(0.0, 1.0);
+    let glare = num("Glare", 0.0);
+    let offset = num("Offset", 0.0);
     let color = color_of(d.prop(a, "Color")).unwrap_or([199, 170, 107]);
     let decay = color_of(d.prop(a, "Decay")).unwrap_or([92, 60, 13]);
     let ca = (haze - mech::ATMOS_HAZE_THRESHOLD).clamp(mech::ATMOS_A_MIN, 1.0);

@@ -104,7 +104,6 @@ impl Game {
         let center = rect.center();
         let radius = (rect.height().min(rect.width()) * 0.32).clamp(120.0, 220.0);
         let cell = (radius * 0.52).min(110.0);
-        self.touch.zones.ui.push(Rect::from_center_size(center, egui::Vec2::splat((radius + cell) * 2.0)));
         let painter = ui.painter_at(rect).with_layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("emote_wheel")));
         // A ring (the character stays visible in the middle) with a slot
         // plate for every position, filled or not.

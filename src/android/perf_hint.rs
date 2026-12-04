@@ -32,55 +32,8 @@ use jni::{jni_sig, jni_str};
 
 use super::jni::{sdk_int, system_service, with_activity, with_env};
 
-struct NdkApi {
-    get_manager: unsafe extern "C" fn() -> *mut std::ffi::c_void,
-    create_session: unsafe extern "C" fn(*mut std::ffi::c_void, *const i32, usize, i64) -> *mut std::ffi::c_void,
-    update_target: unsafe extern "C" fn(*mut std::ffi::c_void, i64) -> i32,
-    report_actual: unsafe extern "C" fn(*mut std::ffi::c_void, i64) -> i32,
-    close_session: unsafe extern "C" fn(*mut std::ffi::c_void),
-}
-
-struct NdkSession {
-    api: NdkApi,
-    ptr: *mut std::ffi::c_void,
-}
-
-// SAFETY: APerformanceHintSession is only accessed while holding `STATE` Mutex.
-unsafe impl Send for NdkSession {}
-
-impl NdkApi {
-    fn load() -> Option<Self> {
-        if sdk_int() < 33 {
-            return None;
-        }
-        unsafe {
-            let handle = libc::RTLD_DEFAULT;
-            let gm = libc::dlsym(handle, c"APerformanceHint_getManager".as_ptr());
-            let cs = libc::dlsym(handle, c"APerformanceHint_createSession".as_ptr());
-            let ut = libc::dlsym(handle, c"APerformanceHint_updateTargetWorkDuration".as_ptr());
-            let ra = libc::dlsym(handle, c"APerformanceHint_reportActualWorkDuration".as_ptr());
-            let cl = libc::dlsym(handle, c"APerformanceHint_closeSession".as_ptr());
-            if gm.is_null() || cs.is_null() || ut.is_null() || ra.is_null() || cl.is_null() {
-                return None;
-            }
-            Some(Self {
-                get_manager: std::mem::transmute(gm),
-                create_session: std::mem::transmute(cs),
-                update_target: std::mem::transmute(ut),
-                report_actual: std::mem::transmute(ra),
-                close_session: std::mem::transmute(cl),
-            })
-        }
-    }
-}
-
-enum Backend {
-    Ndk(NdkSession),
-    Jni(Global<JObject<'static>>),
-}
-
 struct Session {
-    backend: Backend,
+    session: Global<JObject<'static>>,
     target: Duration,
     /// Reports that failed in a row (the session is dropped after a few).
     failures: u32,
@@ -121,19 +74,6 @@ fn open(target: Duration) -> Result<Session, String> {
     }
     let tid = tid();
     let target_ns = target.as_nanos().clamp(1, i64::MAX as u128) as i64;
-    if let Some(api) = NdkApi::load() {
-        let mgr = unsafe { (api.get_manager)() };
-        if !mgr.is_null() {
-            let ptr = unsafe { (api.create_session)(mgr, &tid as *const i32, 1, target_ns) };
-            if !ptr.is_null() {
-                return Ok(Session {
-                    backend: Backend::Ndk(NdkSession { api, ptr }),
-                    target,
-                    failures: 0,
-                });
-            }
-        }
-    }
     let session = with_activity(|env, activity| {
         let manager = system_service(env, activity, "performance_hint")?;
         if manager.is_null() {
@@ -155,7 +95,7 @@ fn open(target: Duration) -> Result<Session, String> {
         Ok(Some(env.new_global_ref(&session)?))
     })?;
     match session {
-        Some(session) => Ok(Session { backend: Backend::Jni(session), target, failures: 0 }),
+        Some(session) => Ok(Session { session, target, failures: 0 }),
         None => Err("no hint session from the device".into()),
     }
 }
@@ -191,25 +131,13 @@ pub fn frame(actual: Duration, target: Duration) {
     let actual_ns = actual.as_nanos().clamp(1, i64::MAX as u128) as i64;
     let retarget = s.target.abs_diff(target) > Duration::from_micros(500);
     let target_ns = target.as_nanos().clamp(1, i64::MAX as u128) as i64;
-    let result = match &s.backend {
-        Backend::Ndk(ndk) => {
-            let mut rc = 0;
-            if retarget {
-                rc = unsafe { (ndk.api.update_target)(ndk.ptr, target_ns) };
-            }
-            if rc == 0 {
-                rc = unsafe { (ndk.api.report_actual)(ndk.ptr, actual_ns) };
-            }
-            if rc == 0 { Ok(()) } else { Err(format!("NDK perf hint rc={rc}")) }
+    let result = with_env(|env| {
+        if retarget {
+            env.call_method(s.session.as_obj(), jni_str!("updateTargetWorkDuration"), jni_sig!("(J)V"), &[JValue::Long(target_ns)])?;
         }
-        Backend::Jni(session) => with_env(|env| {
-            if retarget {
-                env.call_method(session.as_obj(), jni_str!("updateTargetWorkDuration"), jni_sig!("(J)V"), &[JValue::Long(target_ns)])?;
-            }
-            env.call_method(session.as_obj(), jni_str!("reportActualWorkDuration"), jni_sig!("(J)V"), &[JValue::Long(actual_ns)])?;
-            Ok(())
-        }),
-    };
+        env.call_method(s.session.as_obj(), jni_str!("reportActualWorkDuration"), jni_sig!("(J)V"), &[JValue::Long(actual_ns)])?;
+        Ok(())
+    });
     let give_up = match result {
         Ok(()) => {
             s.failures = 0;
@@ -235,12 +163,7 @@ pub fn frame(actual: Duration, target: Duration) {
 pub fn stop() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let State::On(s) = &*state {
-        match &s.backend {
-            Backend::Ndk(ndk) => unsafe { (ndk.api.close_session)(ndk.ptr) },
-            Backend::Jni(session) => {
-                let _ = with_env(|env| env.call_method(session.as_obj(), jni_str!("close"), jni_sig!("()V"), &[]).map(|_| ()));
-            }
-        }
+        let _ = with_env(|env| env.call_method(s.session.as_obj(), jni_str!("close"), jni_sig!("()V"), &[]).map(|_| ()));
         *state = State::Paused;
     }
 }

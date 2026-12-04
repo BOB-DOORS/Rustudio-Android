@@ -376,7 +376,6 @@ impl Game {
         if !open && since >= CLOSE_S {
             return;
         }
-        self.touch.zones.ui.push(rect);
         let ctx = ui.ctx().clone();
         // How far in it is: 0 hidden (below the screen), 1 in place.
         let k = if open {

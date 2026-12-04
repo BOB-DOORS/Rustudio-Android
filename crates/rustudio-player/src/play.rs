@@ -105,9 +105,6 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
-    /// Hold the character anchored right after spawn/respawn until solid,
-    /// non-pending ground is ready beneath the spawn column (or `s.time >= until`).
-    pub(super) spawn_hold_until: Option<f64>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -1394,8 +1391,6 @@ impl Game {
         // Immediately clear play touch state so no held thumbstick/jump or
         // queued game touches linger after Stop Play.
         self.touch.zones.playing = false;
-        self.touch.zones.game = false;
-        self.touch.zones.ui.clear();
         let _ = self.touch.take_game_events();
         crate::emote_wheel::close();
         drag_input::reset();
@@ -2357,7 +2352,6 @@ impl Game {
             .map(|i| i.referent())
             .collect();
         if let Some(p) = self.play.as_mut() {
-            ch.spawn_hold_until = Some(p.time + 5.0);
             p.physics.skip.extend(parts.iter().copied());
             p.physics.refresh(parts);
             p.character = Some(ch);
@@ -2638,7 +2632,6 @@ impl Game {
             ladder_wait: 0,
             dynamic: Default::default(),
             carried: HashSet::new(),
-            spawn_hold_until: None,
         }
     }
 
@@ -3026,9 +3019,6 @@ impl Game {
             }
             ch.dead = true;
             ch.state = State::Dead;
-            s.game.jump = false;
-            s.game.move_target = None;
-            s.game.move_target_elapsed = 0.0;
             s.respawn_at = auto.then(|| s.time + respawn_time as f64);
             let parts: Vec<Ref> = self
                 .doc
@@ -3950,30 +3940,14 @@ impl Game {
         // 2. Character (owned by the client: written to both DataModels).
         let sc = rustudio_core::bench::scope("p2_character");
         let mut hum_out: Option<hum_glue::HumFrameOut> = None;
-        if mode == RunMode::Play && self.play_has_character() {
-            if self.play.as_ref().is_some_and(|s| s.map.gameplay_paused()) {
-                if let Some(s) = self.play.as_mut() {
-                    if let Some(ch) = s.character.as_mut() {
-                        let model = ch.model;
-                        let root_xf = s
-                            .physics
-                            .humanoid_root(model)
-                            .map(|(xf, _, _)| xf)
-                            .or(ch.last_root)
-                            .or_else(|| rustudio_render::scene::xform_of(&self.doc, ch.rig.root));
-                        if let Some(xf) = root_xf {
-                            ch.last_root = Some(xf);
-                        }
-                        s.physics.anchor_humanoid(model, root_xf);
-                    }
-                }
-            } else {
-                let _s = rustudio_core::bench::scope("p2_player_humanoid");
-                hum_out = Some(self.hum_pre(dt));
-                // (the roots the Animator's markers / Stepped / PreSimulation
-                // write against: `hum_stepped_root`)
-                self.hum_roots_seen();
-            }
+        if mode == RunMode::Play && self.play_has_character()
+            && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
+        {
+            let _s = rustudio_core::bench::scope("p2_player_humanoid");
+            hum_out = Some(self.hum_pre(dt));
+            // (the roots the Animator's markers / Stepped / PreSimulation
+            // write against: `hum_stepped_root`)
+            self.hum_roots_seen();
         }
         {
             let _s = rustudio_core::bench::scope("p2_npc_pre");
@@ -5046,13 +5020,9 @@ impl Game {
             self.respawn();
         }
         let initial_due = self.play.as_mut().is_some_and(|s| {
-            let Some(frames) = s.initial_spawn_frames else { return false };
-            if frames > 1 {
-                s.initial_spawn_frames = Some(frames - 1);
-                return false;
-            }
-            if s.map.streaming() && !s.map.initial_stream_ready() && s.time < 10.0 {
-                s.initial_spawn_frames = Some(1);
+            let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
+            *frames -= 1;
+            if *frames != 0 {
                 return false;
             }
             s.initial_spawn_frames = None;

@@ -240,8 +240,6 @@ impl Drop for ClearOnDrop {
 pub struct AutoSaveState {
     last_saved: Arc<Mutex<(u64, u64)>>,
     last_attempt: Instant,
-    last_seen_rev: (u64, u64),
-    last_edit_at: Instant,
     in_flight: Arc<AtomicBool>,
     pub pending_recovery: Option<PendingRecovery>,
 }
@@ -254,12 +252,9 @@ impl Default for AutoSaveState {
 
 impl AutoSaveState {
     pub fn new() -> Self {
-        let now = Instant::now();
         Self {
             last_saved: Arc::new(Mutex::new((0, 0))),
-            last_attempt: now,
-            last_seen_rev: (0, 0),
-            last_edit_at: now,
+            last_attempt: Instant::now(),
             in_flight: Arc::new(AtomicBool::new(false)),
             pending_recovery: None,
         }
@@ -285,16 +280,7 @@ impl AutoSaveState {
         if playing || self.pending_recovery.is_some() || !doc.dirty() {
             return;
         }
-        let cur = (doc.id, doc.revision);
-        if cur != self.last_seen_rev {
-            self.last_seen_rev = cur;
-            self.last_edit_at = Instant::now();
-        }
-        if cur == self.last_saved_tuple() {
-            return;
-        }
-        // Wait for 2s of edit quiescence so dragging/painting never triggers a snapshot spike.
-        if self.last_edit_at.elapsed() < Duration::from_secs(2) {
+        if (doc.id, doc.revision) == self.last_saved_tuple() {
             return;
         }
         let interval = Duration::from_secs(rustudio_core::rustudio_settings::autosave_interval_secs());
@@ -306,7 +292,14 @@ impl AutoSaveState {
         }
 
         self.last_attempt = Instant::now();
-        let (mut dom, roots) = doc.save_snapshot_raw();
+        let bytes = match doc.encode_all(false) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("autosave: encode failed: {e}");
+                return;
+            }
+        };
+
         let key = RecoveryKey::for_doc(doc);
         let meta = RecoveryMeta::for_doc(doc);
         let doc_id = doc.id;
@@ -319,12 +312,6 @@ impl AutoSaveState {
             .name("autosave".into())
             .spawn(move || {
                 let _clear = ClearOnDrop(in_flight);
-                rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
-                let mut bytes = Vec::new();
-                if let Err(e) = rbx_binary::to_writer(&mut bytes, &dom, &roots) {
-                    log::warn!("autosave: encode failed: {e}");
-                    return;
-                }
                 match write_recovery(&key, &bytes, &meta) {
                     Ok(()) => {
                         *last_saved.lock().unwrap_or_else(|e| e.into_inner()) = (doc_id, doc_rev);

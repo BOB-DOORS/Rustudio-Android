@@ -1,0 +1,28 @@
+# Rustudio `v1.1.0` Clean Base + `v1.1.1` Non-Rendering Cherry-Pick Ledger
+
+- **Base Ground Truth:** `v1.1.0` (`0daefba`)
+- **Source Branch:** `src-1.1.1` (`32bfd98`)
+- **Target Branch:** `release/1.1.1-clean`
+- **Renderer Purity Policy:** ZERO bytes changed in `crates/rustudio-render/`, `crates/rustudio-player/`, `crates/rustudio-physics/`, `RustudioActivity.java`, `src/android/lifecycle.rs`, `src/android/perf_hint.rs`, `src/autosave.rs`, or any graphics/OpenGL/Vulkan/wgpu/shader/swapchain/frame-pacing hunks.
+
+## Round 1 Audit Classification (91 Changed Files in `v1.1.0..src-1.1.1`)
+
+| Worker | Scope | File(s) | Classification | R1 Reviewer | Notes |
+|---|---|---|---|---|---|
+| W1 | UI Layout & Ribbon | `src/studio_ribbon.rs`, `src/layout_store.rs`, `src/studio_ui.rs`, `src/mobile_windows.rs`, `src/panels.rs`, `src/studio_panels.rs`, `src/studio_actions.rs`, `vendor/egui/src/containers/popup.rs`, `vendor/egui/src/memory/mod.rs`, `vendor/egui_dock/src/widgets/dock_area/show/mod.rs` (10) | `PORT` | R1 PASS | Pure egui UI & layout persistence; 0 renderer hunks. |
+| W2 | UI Widgets & Dialogs | `src/properties.rs`, `src/explorer.rs`, `src/toolbox/ui.rs`, `src/color_editors.rs`, `src/sequence_editors.rs`, `src/crash_dialog.rs`, `src/file_sync/ui.rs`, `src/update.rs` (8) | `PORT` | R2 PASS | Pure UI/widget/update logic; 0 renderer hunks. |
+| W2 | Studio Settings | `src/studio_settings.rs` (1) | `SPLIT` | R2 PASS | Drop 2 `EditQualityLevel`/`quality` renderer-setting hunks; port egui z-order, collapse fixes, stable IDs, 32-bit int clamp. |
+| W3 | Team Create & Cloud | `crates/rustudio-net/src/live.rs`, `crates/rustudio-net/src/writer.rs`, `crates/rustudio-account/src/cloud.rs`, `src/cloud_ui.rs`, `src/cloud_mcp.rs`, `src/live_sync.rs` (6) | `PORT` | R3 PASS | `0x8d` terrain replication, `0x101` pre-ready retry, v2 permissions, pre-publish asset upload; 0 renderer hunks. |
+| W4 | Model Import & Core Doc | `crates/rustudio-core/src/doc.rs`, `crates/rustudio-core/src/doc_history.rs`, `crates/rustudio-core/src/fbx.rs`, `src/import_studio.rs` (4) | `PORT` | R4 PASS | Binary salvage/referent dedup, extensionless sniffing, `PlaceSettings` `is_a`, `Terrain` delete guard, FBX/glTF import fixes; 0 renderer hunks. |
+| W5 | New Features & Terrain | `src/ru_ai/{exec.rs,mod.rs,policy.rs,tools.rs}`, `src/smart_bones.rs`, `src/anim_editor.rs`, `src/terrain_editor.rs`, `src/terrain_ui.rs` (8) | `PORT` | R5 PASS | RuAI (500+ tools), Smart Bones, RuANIMATOR, terrain brush fixes; 0 renderer hunks. |
+| W6 | Plugin Host | `src/plugin_host/{api.rs,api_builtin.rs,api_studio.rs,api_studio_service.rs,edit_sync.rs,mod.rs,ui_ribbon.rs,widgets_ui.rs}` (8) | `PORT` | R6 PASS | Plugin PC parity, `GizmoRaycast`, `edit_sync`, 3-signal `fire_bare`; 0 renderer hunks. |
+| W7 | Engine Core & Domains | 22 files under `crates/rustudio-engine/src/` (`domains/*`, `editable_project.rs`, `ltypes.rs`, `replicate.rs`, `runtime.rs`, `runtime_ext.rs`, `script_profiler/tests.rs`) | `PORT` | R7 PASS | OBB SAT spatial queries, `GamepadEnabled`/`PreferredInput`, `AudioPlayer.AutoLoad`, `gui_input.luau` `ADORN_H` register fix, 32-bit `mlua::Integer` fixes; 0 renderer hunks. |
+| W8 | Engine GUI & Touch | `crates/rustudio-engine/src/{gui_adorn.rs,gui_input.rs,gui_walk.rs,touch_input.rs}` (4) | `PORT` | R8 PASS | CPU egui adornments, CoreGui hit-testing, touch joystick/slop fixes; 0 GPU/renderer hunks. |
+| W9 | Renderer Blacklist | `crates/rustudio-render/src/render.rs` (1) | `DROP_RENDERER` | R9 PASS | Strict 0-byte drop on `crates/rustudio-render/`. |
+| W9 | App Shell & Viewport | `src/app.rs`, `src/viewport.rs` (2) | `SPLIT` | R9 PASS | `app.rs`: drop `FpsCounter` dead code & `H30` ADPF `base_hz.max(100.0)` frame-pacing override. `viewport.rs`: drop `H8` (`vf_scene.sync` skip) & `H15` (`scene_synced_frame` skip). |
+| W9 | Android Storage & Lib | `src/android/storage.rs`, `src/lib.rs` (2) | `PORT` | R9 PASS | SAF `ERR:` error modal & module exports; 0 renderer hunks. |
+| W10 | Build, CI, Config & Docs | `.cargo/config.toml`, `Cargo.toml`, `Cargo.lock`, `crates/rustudio-android/{build.rs,manifest.yaml}`, `tools/android/*`, `vendor/luau0-src/*` (10) | `PORT` | R10 PASS | Version bump (`1.1.1` / `16842772`), 16 KB alignment, Luau stub. |
+| W10 | CI & Docs (32-bit/Renderer refs) | `.github/workflows/android-apk.yml`, `CHANGELOG.md`, `CONTRIBUTING.md`, `README.md`, `docs/ANDROID.md` (5) | `SPLIT` | R10 PASS | Keep 64-bit split signed 16 KB APKs + `curl` retries + non-renderer changelog; drop `build-32bit` job & renderer changelog entries since `render.rs` is strictly `DROP_RENDERER`. |
+
+## Round Progress Log
+- **Round 1 (`round-1-verified`):** Completed 10/10 worker audit + reviewer sign-off. All 91 files classified (`82 PORT`, `8 SPLIT`, `1 DROP_RENDERER`).

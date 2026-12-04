@@ -80,10 +80,7 @@ android:
           # The editor is a landscape tool; a place's
           # StarterGui.ScreenOrientation re-requests the orientation while
           # it plays (Activity.setRequestedOrientation, src/android/jni.rs).
-          # fullUser in manifest lets Android / Vivo Funtouch OS 15 include Rustudio in
-          # Floating / Small Window mode; RustudioActivity locks sensorLandscape at runtime
-          # whenever !isInMultiWindowMode().
-          orientation: fullUser
+          orientation: sensorLandscape
           # A new instance for every intent (xbuild's default is singleTop):
           # NativeActivity passes no onNewIntent on to native code, so a
           # VIEW intent reaching a running instance would be lost. Each

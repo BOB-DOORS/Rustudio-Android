@@ -1037,7 +1037,7 @@ impl Editor {
         let client = self.game.account.shared_client();
         crate::plugin_store::ui::show(ctx, &mut self.plugin_store, client);
         if std::mem::take(&mut self.plugin_store.ui.request_import_file) {
-            self.import_local_plugin();
+            self.open_local_plugin_file_picker();
         }
         // Plugin menus (ShowAsync), Customize Shortcuts, bound plugin keys.
         self.plugin_popups(ctx);

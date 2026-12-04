@@ -1322,10 +1322,14 @@ impl Editor {
         }
     }
 
-    /// Plugins > Import Plugin...: pick one or more local plugin files
-    /// (`.rbxm`, `.rbxmx`, `.lua`, `.luau`), copy them into the local Plugins
-    /// folder, and load them immediately.
+    /// Plugins > Import Plugin...: opens the Import Plugin dialog (From File, From GitHub Link,
+    /// or Built-in Procedural Plugins like Camera Shakify).
     pub fn import_local_plugin(&mut self) {
+        self.plugin_store.ui.import_dialog_open = true;
+    }
+
+    /// Opens the OS / in-app file picker for local `.rbxm`/`.rbxmx`/`.lua`/`.luau` plugins.
+    pub fn open_local_plugin_file_picker(&mut self) {
         let _ = self.plugin_store.store.ensure_plugins_dir();
         let req = crate::file_dialog::Request::new()
             .set_title("Import Plugin")

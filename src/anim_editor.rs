@@ -253,6 +253,33 @@ pub struct AnimEditorState {
     cached_kfs: Option<((u64, u64, u64, Ref), Rc<Vec<KeyframeData>>)>,
     cached_tree: Option<((u64, u64, Ref, u64), Rc<Vec<JointTreeRow>>)>,
     cached_sel_rig: Option<((u64, u64, Vec<Ref>), Option<Ref>)>,
+    // Camera & VFX Timeline Tracks (RuANIMATOR)
+    pub(crate) cam_vfx_drawer_open: bool,
+    pub(crate) cam_track_preview: bool,
+    pub(crate) cam_keyframes: Vec<CamKeyframe>,
+    pub(crate) vfx_selected: Option<Ref>,
+    pub(crate) vfx_keyframes: Vec<VfxKeyframe>,
+    pub(crate) vfx_draft_enabled: bool,
+    pub(crate) vfx_draft_intensity: f32,
+    pub(crate) vfx_draft_range: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CamKeyframe {
+    pub time: f32,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VfxKeyframe {
+    pub target: Ref,
+    pub time: f32,
+    pub enabled: bool,
+    pub intensity: f32,
+    pub range: f32,
 }
 
 impl AnimEditorState {
@@ -357,6 +384,14 @@ impl Default for AnimEditorState {
             cached_kfs: None,
             cached_tree: None,
             cached_sel_rig: None,
+            cam_vfx_drawer_open: false,
+            cam_track_preview: true,
+            cam_keyframes: Vec::new(),
+            vfx_selected: None,
+            vfx_keyframes: Vec::new(),
+            vfx_draft_enabled: true,
+            vfx_draft_intensity: 20.0,
+            vfx_draft_range: 16.0,
         }
     }
 }
@@ -3081,8 +3116,127 @@ impl Editor {
             &self.ui.anim.muted_joints,
             self.ui.anim.rest_root,
         );
+        self.apply_cam_and_vfx_tracks();
         self.bump_cached_kfs_journal();
         self.game.scene.sync(&mut self.game.doc);
+    }
+
+    /// Evaluates RuANIMATOR's Camera Track (position, yaw, pitch, FOV) and VFX Track
+    /// (ParticleEmitter, Fire, Smoke, Sparkles, Beam, Trail, Lights, Highlight, Sound)
+    /// at the current playhead time `self.ui.anim.time`.
+    fn apply_cam_and_vfx_tracks(&mut self) {
+        let t = self.ui.anim.time;
+        // 1. Camera Track evaluation
+        if self.ui.anim.cam_track_preview && !self.ui.anim.cam_keyframes.is_empty() {
+            let keys = &self.ui.anim.cam_keyframes;
+            let (pos, yaw, pitch, fov) = if keys.len() == 1 || t <= keys[0].time {
+                let k = &keys[0];
+                (k.pos, k.yaw, k.pitch, k.fov)
+            } else if t >= keys[keys.len() - 1].time {
+                let k = &keys[keys.len() - 1];
+                (k.pos, k.yaw, k.pitch, k.fov)
+            } else {
+                let mut idx = 0;
+                for i in 0..keys.len() - 1 {
+                    if t >= keys[i].time && t <= keys[i + 1].time {
+                        idx = i;
+                        break;
+                    }
+                }
+                let a = &keys[idx];
+                let b = &keys[idx + 1];
+                let span = (b.time - a.time).max(1e-5);
+                let alpha = ((t - a.time) / span).clamp(0.0, 1.0);
+                // Smoothstep easing for cinematic camera transitions
+                let s = alpha * alpha * (3.0 - 2.0 * alpha);
+                let pos = a.pos.lerp(b.pos, s);
+                // Shortest-angle yaw interpolation
+                let mut dyaw = (b.yaw - a.yaw) % std::f32::consts::TAU;
+                if dyaw > std::f32::consts::PI { dyaw -= std::f32::consts::TAU; }
+                if dyaw < -std::f32::consts::PI { dyaw += std::f32::consts::TAU; }
+                let yaw = a.yaw + dyaw * s;
+                let pitch = a.pitch + (b.pitch - a.pitch) * s;
+                let fov = (a.fov + (b.fov - a.fov) * s).clamp(1.0, 120.0);
+                (pos, yaw, pitch, fov)
+            };
+            self.game.cam.pos = pos;
+            self.game.cam.yaw = yaw;
+            self.game.cam.pitch = pitch;
+            self.game.cam.fov_deg = fov;
+            self.game.cam.focus = pos + self.game.cam.forward() * 16.0;
+            self.plugin_ui.sync_camera_fov(fov);
+        }
+
+        // 2. VFX Track evaluation
+        if !self.ui.anim.vfx_keyframes.is_empty() {
+            let mut targets: Vec<Ref> = Vec::new();
+            for k in &self.ui.anim.vfx_keyframes {
+                if !targets.contains(&k.target) && self.game.doc.exists(k.target) {
+                    targets.push(k.target);
+                }
+            }
+            let mut edits: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+            for tgt in targets {
+                let Some(cls) = self.game.doc.class_of(tgt) else { continue };
+                let mut klist: Vec<&VfxKeyframe> = self.ui.anim.vfx_keyframes.iter().filter(|k| k.target == tgt).collect();
+                klist.sort_by(|a, b| a.time.total_cmp(&b.time));
+                if klist.is_empty() { continue; }
+                let (en, inten, rng) = if klist.len() == 1 || t <= klist[0].time {
+                    (klist[0].enabled, klist[0].intensity, klist[0].range)
+                } else if t >= klist[klist.len() - 1].time {
+                    let last = klist[klist.len() - 1];
+                    (last.enabled, last.intensity, last.range)
+                } else {
+                    let mut idx = 0;
+                    for i in 0..klist.len() - 1 {
+                        if t >= klist[i].time && t <= klist[i + 1].time {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    let a = klist[idx];
+                    let b = klist[idx + 1];
+                    let alpha = ((t - a.time) / (b.time - a.time).max(1e-5)).clamp(0.0, 1.0);
+                    (a.enabled, a.intensity + (b.intensity - a.intensity) * alpha, a.range + (b.range - a.range) * alpha)
+                };
+                match cls.as_str() {
+                    "ParticleEmitter" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Rate"), Variant::Float32(inten.max(0.0))));
+                        edits.push((tgt, ustr("TimeScale"), Variant::Float32(rng.clamp(0.0, 10.0))));
+                    }
+                    "Fire" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Heat"), Variant::Float32(inten.clamp(-25.0, 25.0))));
+                        edits.push((tgt, ustr("Size"), Variant::Float32(rng.clamp(2.0, 30.0))));
+                    }
+                    "Smoke" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Opacity"), Variant::Float32(inten.clamp(0.0, 1.0))));
+                        edits.push((tgt, ustr("Size"), Variant::Float32(rng.clamp(0.1, 100.0))));
+                    }
+                    "PointLight" | "SpotLight" | "SurfaceLight" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Brightness"), Variant::Float32(inten.clamp(0.0, 40.0))));
+                        edits.push((tgt, ustr("Range"), Variant::Float32(rng.clamp(0.0, 60.0))));
+                    }
+                    "Highlight" => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("FillTransparency"), Variant::Float32(inten.clamp(0.0, 1.0))));
+                    }
+                    "Sound" => {
+                        edits.push((tgt, ustr("Playing"), Variant::Bool(en)));
+                        edits.push((tgt, ustr("Volume"), Variant::Float32(inten.clamp(0.0, 10.0))));
+                    }
+                    _ => {
+                        edits.push((tgt, ustr("Enabled"), Variant::Bool(en)));
+                    }
+                }
+            }
+            if !edits.is_empty() {
+                self.game.doc.set_props("RuANIMATOR VFX Preview", edits, Some("ruanim_vfx_preview".into()));
+            }
+        }
     }
 
     /// Snapshots the active rig's rest pose before a 3D gizmo or part drag mutates any limb `CFrame`.
@@ -5237,7 +5391,25 @@ impl Editor {
                                 self.ui.anim.timeline_zoom = 1.0;
                                 self.ui.anim.timeline_pan = 0.0;
                             }
+                            ui.separator();
+                            let cv_open = self.ui.anim.cam_vfx_drawer_open;
+                            let cv_btn = egui::Button::new(
+                                RichText::new("Cam / VFX")
+                                    .small()
+                                    .strong()
+                                    .color(if cv_open { anim_pal().text_on_accent } else { anim_pal().text }),
+                            )
+                            .fill(if cv_open { anim_pal().anim_accent } else { anim_pal().anim_bg })
+                            .stroke(Stroke::new(1.0, anim_pal().border))
+                            .min_size(Vec2::new(0.0, btn_h));
+                            if ui.add(cv_btn).on_hover_text("Toggle Camera & VFX animation tracks").clicked() {
+                                self.ui.anim.cam_vfx_drawer_open = !self.ui.anim.cam_vfx_drawer_open;
+                            }
                         });
+                        if self.ui.anim.cam_vfx_drawer_open {
+                            ui.add_space(4.0);
+                            self.cam_and_vfx_drawer_ui(ui);
+                        }
                     });
             });
 
@@ -7930,6 +8102,192 @@ impl Editor {
 
 
 impl Editor {
+    /// Renders the collapsible Camera & VFX animation track editor inside RuANIMATOR.
+    fn cam_and_vfx_drawer_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = anim_pal();
+        let cur_t = self.ui.anim.time;
+        let fps = self.ui.anim.fps;
+
+        egui::Frame::new()
+            .fill(pal.anim_bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.columns(2, |cols| {
+                    // Left column: Camera Animation Track
+                    cols[0].vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Camera Track").strong().size(12.5).color(pal.text));
+                            ui.checkbox(&mut self.ui.anim.cam_track_preview, "Preview");
+                            if ui.small_button("+ Key Cam").on_hover_text("Capture current viewport Camera position, rotation & FOV at playhead").clicked() {
+                                let kf = CamKeyframe {
+                                    time: cur_t,
+                                    pos: self.game.cam.pos,
+                                    yaw: self.game.cam.yaw,
+                                    pitch: self.game.cam.pitch,
+                                    fov: self.game.cam.fov_deg,
+                                };
+                                if let Some(existing) = self.ui.anim.cam_keyframes.iter_mut().find(|k| (k.time - cur_t).abs() < 0.015) {
+                                    *existing = kf;
+                                } else {
+                                    self.ui.anim.cam_keyframes.push(kf);
+                                    self.ui.anim.cam_keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                }
+                            }
+                            if ui.small_button("Import Shakify").on_hover_text("Import baked frames from ReplicatedStorage.CameraShakifyTrack").clicked() {
+                                let root = self.game.doc.dom.root_ref();
+                                let rs = self.game.doc.dom.get_by_ref(root).and_then(|r| {
+                                    r.children().iter().copied().find(|&c| self.game.doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "ReplicatedStorage"))
+                                });
+                                if let Some(track) = rs.and_then(|r| self.game.doc.find_child(r, "CameraShakifyTrack")) {
+                                    let mut imported = Vec::new();
+                                    let kids: Vec<Ref> = self.game.doc.dom.get_by_ref(track).map(|i| i.children().to_vec()).unwrap_or_default();
+                                    for (idx, kr) in kids.into_iter().enumerate() {
+                                        let Some(Variant::CFrame(cf)) = self.game.doc.prop(kr, "Value") else { continue };
+                                        let xf = rustudio_core::math::Xform::from_cframe(&cf);
+                                        let fwd = (-xf.rot.z_axis).normalize_or_zero();
+                                        let yaw = (-fwd.x).atan2(-fwd.z);
+                                        let pitch = fwd.y.clamp(-0.999, 0.999).asin();
+                                        let mut kt = idx as f32 / fps.max(1) as f32;
+                                        let mut fov = 70.0_f32;
+                                        if let Some(Variant::Attributes(at)) = self.game.doc.prop(kr, "Attributes") {
+                                            if let Some(Variant::Float64(v)) = at.get("Time") { kt = *v as f32; }
+                                            if let Some(Variant::Float32(v)) = at.get("Time") { kt = *v; }
+                                            if let Some(Variant::Float64(v)) = at.get("FieldOfView") { fov = (*v as f32).clamp(1.0, 120.0); }
+                                            if let Some(Variant::Float32(v)) = at.get("FieldOfView") { fov = v.clamp(1.0, 120.0); }
+                                        }
+                                        imported.push(CamKeyframe { time: kt, pos: xf.pos, yaw, pitch, fov });
+                                    }
+                                    if !imported.is_empty() {
+                                        imported.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                        self.ui.anim.cam_keyframes = imported;
+                                        self.ui.anim.cam_track_preview = true;
+                                    }
+                                }
+                            }
+                            if !self.ui.anim.cam_keyframes.is_empty() && ui.small_button("Clear").clicked() {
+                                self.ui.anim.cam_keyframes.clear();
+                            }
+                        });
+                        if self.ui.anim.cam_keyframes.is_empty() {
+                            ui.label(RichText::new("Move viewport camera & tap '+ Key Cam' to animate camera CFrame + FOV.").small().color(pal.text_muted));
+                        } else {
+                            let mut jump_t: Option<f32> = None;
+                            let mut del_idx: Option<usize> = None;
+                            egui::ScrollArea::horizontal().id_salt("ruanim_cam_kf_strip").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for (i, k) in self.ui.anim.cam_keyframes.iter().enumerate() {
+                                        let f = time_to_frame(k.time, fps);
+                                        if ui.small_button(format!("F{f} ({:.1}°)", k.fov)).clicked() {
+                                            jump_t = Some(k.time);
+                                        }
+                                        if ui.small_button("x").on_hover_text("Delete camera keyframe").clicked() {
+                                            del_idx = Some(i);
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some(di) = del_idx {
+                                self.ui.anim.cam_keyframes.remove(di);
+                            }
+                            if let Some(jt) = jump_t {
+                                self.ui.anim.time = jt;
+                                self.ui.anim.playing = false;
+                                self.apply_cam_and_vfx_tracks();
+                            }
+                        }
+                    });
+
+                    // Right column: VFX Animation Track
+                    cols[1].vertical(|ui| {
+                        let root = self.game.doc.dom.root_ref();
+                        let mut vfx_items: Vec<(Ref, String)> = Vec::new();
+                        for inst in self.game.doc.dom.descendants_of(root) {
+                            if matches!(
+                                inst.class.as_str(),
+                                "ParticleEmitter" | "Fire" | "Smoke" | "Sparkles" | "Beam" | "Trail"
+                                    | "PointLight" | "SpotLight" | "SurfaceLight" | "Highlight" | "Sound"
+                            ) {
+                                vfx_items.push((inst.referent(), format!("{} ({})", inst.name, inst.class.as_str())));
+                            }
+                        }
+                        if self.ui.anim.vfx_selected.is_none_or(|r| !self.game.doc.exists(r)) {
+                            self.ui.anim.vfx_selected = vfx_items.first().map(|(r, _)| *r);
+                        }
+                        let cur_vfx_lbl = self.ui.anim.vfx_selected
+                            .and_then(|r| vfx_items.iter().find(|(vr, _)| *vr == r).map(|(_, l)| l.clone()))
+                            .unwrap_or_else(|| "No VFX in place".into());
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("VFX Track").strong().size(12.5).color(pal.text));
+                            egui::ComboBox::from_id_salt("ruanim_vfx_picker")
+                                .selected_text(cur_vfx_lbl)
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    for (vr, lbl) in &vfx_items {
+                                        if ui.selectable_label(self.ui.anim.vfx_selected == Some(*vr), lbl).clicked() {
+                                            self.ui.anim.vfx_selected = Some(*vr);
+                                        }
+                                    }
+                                });
+                            if let Some(tgt) = self.ui.anim.vfx_selected {
+                                if ui.small_button("+ Key VFX").on_hover_text("Keyframe Enabled, Rate/Brightness & Range/Size at playhead").clicked() {
+                                    let kf = VfxKeyframe {
+                                        target: tgt,
+                                        time: cur_t,
+                                        enabled: self.ui.anim.vfx_draft_enabled,
+                                        intensity: self.ui.anim.vfx_draft_intensity,
+                                        range: self.ui.anim.vfx_draft_range,
+                                    };
+                                    if let Some(existing) = self.ui.anim.vfx_keyframes.iter_mut().find(|k| k.target == tgt && (k.time - cur_t).abs() < 0.015) {
+                                        *existing = kf;
+                                    } else {
+                                        self.ui.anim.vfx_keyframes.push(kf);
+                                        self.ui.anim.vfx_keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+                                    }
+                                    self.apply_cam_and_vfx_tracks();
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.ui.anim.vfx_draft_enabled, "Enabled");
+                            ui.label("Rate/Val:");
+                            ui.add(egui::DragValue::new(&mut self.ui.anim.vfx_draft_intensity).speed(0.25).range(-25.0..=500.0));
+                            ui.label("Range/Size:");
+                            ui.add(egui::DragValue::new(&mut self.ui.anim.vfx_draft_range).speed(0.25).range(0.0..=100.0));
+                        });
+                        if let Some(tgt) = self.ui.anim.vfx_selected {
+                            let mut jump_t: Option<f32> = None;
+                            let mut del_kf: Option<(Ref, f32)> = None;
+                            egui::ScrollArea::horizontal().id_salt("ruanim_vfx_kf_strip").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for k in self.ui.anim.vfx_keyframes.iter().filter(|k| k.target == tgt) {
+                                        let f = time_to_frame(k.time, fps);
+                                        let state_s = if k.enabled { "ON" } else { "OFF" };
+                                        if ui.small_button(format!("F{f} {state_s} {:.1}", k.intensity)).clicked() {
+                                            jump_t = Some(k.time);
+                                        }
+                                        if ui.small_button("x").clicked() {
+                                            del_kf = Some((k.target, k.time));
+                                        }
+                                    }
+                                });
+                            });
+                            if let Some((dr, dt)) = del_kf {
+                                self.ui.anim.vfx_keyframes.retain(|k| !(k.target == dr && (k.time - dt).abs() < 1e-4));
+                            }
+                            if let Some(jt) = jump_t {
+                                self.ui.anim.time = jt;
+                                self.ui.anim.playing = false;
+                                self.apply_cam_and_vfx_tracks();
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
     /// Renders RuANIMATOR inside a dockable/floating `Tab::AnimEditor`
     /// with pinned top toolbars and synchronized multi-track timeline scrolling.
     pub fn anim_editor_panel_ui(&mut self, ui: &mut egui::Ui) {

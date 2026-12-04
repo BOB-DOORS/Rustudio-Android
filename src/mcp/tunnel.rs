@@ -84,7 +84,7 @@ fn run_tunnel(local_port: u16, stop: Arc<AtomicBool>, state: Arc<Mutex<TunnelSta
         g.error = None;
     }
 
-    let pool_size = max_conn.clamp(2, 6);
+    let pool_size = max_conn.clamp(1, 6);
     let mut workers = Vec::with_capacity(pool_size);
     for _ in 0..pool_size {
         let stop_w = stop.clone();
@@ -150,9 +150,27 @@ fn register_tunnel() -> Result<(String, u16, String, usize), String> {
     Err(format!("Could not open public tunnel ({last_err})"))
 }
 
-fn bridge_once(remote: TcpStream, local_port: u16, stop: &AtomicBool) -> io::Result<()> {
-    let local = TcpStream::connect(("127.0.0.1", local_port))?;
+fn bridge_once(mut remote: TcpStream, local_port: u16, stop: &AtomicBool) -> io::Result<()> {
+    use std::io::{Read, Write};
+    // Wait for the first bytes from the remote client before connecting to the local MCP server.
+    // Connecting eagerly causes the local HTTP server to time out idle pool sockets and drop the tunnel (503).
+    let _ = remote.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut first = [0u8; 4096];
+    let first_n = loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match remote.read(&mut first) {
+            Ok(0) => return Ok(()),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let _ = remote.set_read_timeout(None);
+    let mut local = TcpStream::connect(("127.0.0.1", local_port))?;
     let _ = local.set_nodelay(true);
+    local.write_all(&first[..first_n])?;
     let mut r_in = remote.try_clone()?;
     let mut l_out = local.try_clone()?;
     let mut l_in = local;

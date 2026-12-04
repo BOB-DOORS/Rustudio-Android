@@ -2216,7 +2216,7 @@ impl Walk<'_, '_> {
         }
         me.turn += rot;
         if class == "CanvasGroup" {
-            me.alpha *= 1.0 - num(d, r, "GroupTransparency", 0.0);
+            me.alpha = (me.alpha * (1.0 - num(d, r, "GroupTransparency", 0.0))).clamp(0.0, 1.0);
             let c = color(d, r, "GroupColor3", [1.0, 1.0, 1.0]);
             me.tint = [me.tint[0] * c[0], me.tint[1] * c[1], me.tint[2] * c[2]];
         }
@@ -2391,7 +2391,7 @@ impl Walk<'_, '_> {
         let border_stroke = border_strokes.first().map(|&(s, th, st, _)| (s, th, st));
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c.iter().any(|v| *v >= 0.5));
-        if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if me.alpha > 1e-4 && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
             let a = (1.0 - bg_t) * me.alpha;
             let tint = me.tint;
             // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
@@ -3295,6 +3295,9 @@ impl Walk<'_, '_> {
         fill_grad: Option<GradLut>,
         box_rect: Rect,
     ) -> (Option<[f32; 2]>, bool) {
+        if me.alpha <= 1e-4 {
+            return (None, true);
+        }
         let d = self.input.doc;
         let _text = rustudio_core::bench::scope("gui_text");
         let raw_text = text_prop(d, r, "Text");

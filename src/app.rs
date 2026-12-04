@@ -1082,6 +1082,7 @@ impl Editor {
         self.ui.minimized_tabs.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.minimize_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.restore_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
+        self.ui.expand_toggle_requests.retain(|tab| !matches!(tab, Tab::Script(_)));
         self.ui.anim = Default::default();
         self.game.reset_place_resources();
         self.toolbox.thumbs.clear_mem();
@@ -4918,10 +4919,25 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if self.window.is_none()
+            && !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
+            && response.double_clicked()
+        {
+            self.ed.ui.expand_toggle_requests.push(*tab);
+        }
+    }
+
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
         use crate::panels::DockMove;
         if matches!(*tab, Tab::Viewport | Tab::Subplace(_)) {
             return;
+        }
+        if self.window.is_none() {
+            if ui.button("Expand / Restore Size").clicked() {
+                self.ed.ui.expand_toggle_requests.push(*tab);
+                ui.close();
+            }
         }
         let alone = self.window.is_some()
             && self.ed.ui.popped.iter().find(|(k, _)| Some(k.as_str()) == self.window).is_some_and(|(_, t)| t.len() == 1);
@@ -6631,6 +6647,10 @@ impl RustudioApp {
                 self.ed.plugin_widget_show(n);
             }
             self.panels.restore(&mut self.dock, tab);
+        }
+        let expand_reqs = std::mem::take(&mut self.ed.ui.expand_toggle_requests);
+        for tab in expand_reqs {
+            self.panels.toggle_expand(&mut self.dock, tab);
         }
         let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));

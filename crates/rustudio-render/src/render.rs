@@ -3034,6 +3034,7 @@ impl GlPipelineBuilder {
                 );
                 if cfg!(target_os = "android") {
                     source = source
+                        .replace("const SSAO_DOWN_STEP: i32 = 2;", "const SSAO_DOWN_STEP: i32 = 4;")
                         .replace("const SSAO_STEPS: u32 = 7u;", "const SSAO_STEPS: u32 = 3u;")
                         .replace("const SSAO_BLUR_RADIUS: i32 = 3;", "const SSAO_BLUR_RADIUS: i32 = 2;");
                 }
@@ -6151,9 +6152,12 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&glass_depth) },
             ],
         });
-        // SSAO half-resolution target dimensions (1x1 dummy on PowerVR where SSAO is permanently skipped).
+        // SSAO intermediate target dimensions (quarter-res on Android for 4x less tile bandwidth;
+        // 1x1 dummy on PowerVR where SSAO is permanently skipped).
         let half = if self.caps.is_powervr() {
             [1, 1]
+        } else if cfg!(target_os = "android") {
+            [size[0].div_ceil(4).max(1), size[1].div_ceil(4).max(1)]
         } else {
             [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)]
         };

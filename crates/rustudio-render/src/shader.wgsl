@@ -3630,10 +3630,12 @@ fn ssao_load(uv: vec2<f32>) -> vec4<f32> {
 }
 
 // Full → half resolution: the nearest of each 2×2.
+const SSAO_DOWN_STEP: i32 = 2;
+
 @fragment
 fn fs_ssao_down(in: PostOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(ssao_depth_ms)) - vec2<i32>(1);
-    let p = vec2<i32>(in.pos.xy) * 2;
+    let p = vec2<i32>(in.pos.xy) * SSAO_DOWN_STEP;
     var m = 1.0;
     for (var j = 0; j < 2; j++) {
         for (var i = 0; i < 2; i++) {
@@ -3670,7 +3672,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let pixel = vec2<u32>(in.pos.xy);
     let jitter = fract(f32((pixel.y - pixel.x) & 3u) * 0.25)
         + fract(fract(dot(in.uv * 0.5, vec2<f32>(0.06711056, 0.00583715))) * 52.9829189) * 0.5;
-    let radial = max(4.0 / max(dot(p,p), 1e-8), 21.0) * 0.125;
+    let radial = max(4.0 / max(dot(p,p), 1e-8), 21.0) * 0.125 * (2.0 / f32(SSAO_DOWN_STEP));
     var occlusion = 0.0;
     for (var direction = 0u; direction < 4u; direction += 1u) {
         let angle = (jitter - 0.25 + f32(direction)) * 1.57079632679;

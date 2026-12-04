@@ -306,20 +306,26 @@ impl Editor {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
                 let mut picked = None;
                 let combo_w = if compact_right { 68.0 } else { 80.0 };
-                let resp = egui::ComboBox::from_id_salt("run_type")
-                    .width(combo_w)
-                    .selected_text(self.ui.run_type.label())
-                    .show_ui(ui, |ui| {
-                        for t in RunType::ALL {
-                            let b = egui::Button::selectable(self.ui.run_type == t, t.label());
-                            let r = ui.add_enabled(t.available(), b);
-                            self.ui_rects.insert(run_type_key(t), r.rect);
-                            if r.clicked() {
-                                picked = Some(t);
-                            }
-                        }
+                let resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
+                        egui::ComboBox::from_id_salt("run_type")
+                            .width(combo_w)
+                            .selected_text(self.ui.run_type.label())
+                            .show_ui(ui, |ui| {
+                                for t in RunType::ALL {
+                                    let b = egui::Button::selectable(self.ui.run_type == t, t.label());
+                                    let r = ui.add_enabled(t.available(), b);
+                                    self.ui_rects.insert(run_type_key(t), r.rect);
+                                    if r.clicked() {
+                                        picked = Some(t);
+                                    }
+                                }
+                            })
+                            .response
                     })
-                    .response;
+                    .inner;
                 self.ui_rects.insert("test.type", resp.rect);
                 if let Some(t) = picked {
                     self.ui.run_type = t;

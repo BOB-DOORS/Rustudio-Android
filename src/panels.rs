@@ -1076,6 +1076,8 @@ pub struct Panels {
     pub homes: HashMap<String, Home>,
     /// Last known edge rail (`Left`, `Right`, or `Bottom`) for each minimized panel key.
     pub minimized_sides: HashMap<String, RailSide>,
+    /// Temporarily expanded docked tab and its saved parent split `(tab, split_node, saved_fraction)`.
+    pub expanded_split: Option<(Tab, NodeIndex, f32)>,
 }
 
 /// Where a tab is.
@@ -1328,6 +1330,51 @@ impl Panels {
             return side;
         }
         default_rail_side(tab.key())
+    }
+
+    /// Toggles expanding a docked panel's parent split so the selected window is larger (55% of
+    /// its container) on mobile/compact screens, restoring the exact previous split on second tap.
+    pub fn toggle_expand(&mut self, dock: &mut DockState<Tab>, tab: Tab) -> bool {
+        if matches!(tab, Tab::Viewport | Tab::Subplace(_)) {
+            return false;
+        }
+        let prev = self.expanded_split.take();
+        if let Some((prev_tab, split_idx, saved_frac)) = prev {
+            let tree = dock.main_surface_mut();
+            if let Some(node) = tree.iter_mut().nth(split_idx.0) {
+                match node {
+                    Node::Horizontal(s) | Node::Vertical(s) => s.fraction = saved_frac,
+                    _ => {}
+                }
+            }
+            if prev_tab == tab {
+                return true;
+            }
+        }
+        let Some(loc) = dock.find_tab(&tab) else {
+            return false;
+        };
+        if !loc.surface.is_main() {
+            return false;
+        }
+        let leaf_idx = loc.node;
+        let Some(parent_idx) = leaf_idx.parent() else {
+            return false;
+        };
+        let is_left = leaf_idx.is_left();
+        let tree = dock.main_surface_mut();
+        if let Some(node) = tree.iter_mut().nth(parent_idx.0) {
+            match node {
+                Node::Horizontal(s) | Node::Vertical(s) => {
+                    let saved = s.fraction;
+                    s.fraction = if is_left { 0.55 } else { 0.45 };
+                    self.expanded_split = Some((tab, parent_idx, saved));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Records the panel's current topology/split home and collapse rail side, then removes it from `dock`.

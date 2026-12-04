@@ -699,7 +699,9 @@ impl Editor {
                     self.game.account.open = !self.game.account.open;
                     self.game.account.adding = false;
                 }
-                top_icon(ui, "bell", pal.text, false).on_hover_text("Notifications: not in rustudio yet");
+                if !compact_right {
+                    top_icon(ui, "bell", pal.text, false).on_hover_text("Notifications: not in rustudio yet");
+                }
                 let tc = match (&self.game.doc.cloud, &self.cloud.status) {
                     (Some(o), Some((u, s))) if *u == o.universe_id => {
                         self.describe_team_create_status(*u, s)
@@ -723,14 +725,7 @@ impl Editor {
                         self.cloud.live_collaborators_open = true;
                     }
                 }
-                if compact_right {
-                    if top_icon(ui, "user-plus", pal.text, true)
-                        .on_hover_text("Collaborate")
-                        .clicked()
-                    {
-                        self.cloud.live_collaborators_open = true;
-                    }
-                } else {
+                if !compact_right {
                     let collab_btn = egui::Button::new(egui::RichText::new("Collaborate").size(12.5).color(pal.text))
                         .fill(pal.pill_bg)
                         .stroke(egui::Stroke::new(1.0, pal.border))

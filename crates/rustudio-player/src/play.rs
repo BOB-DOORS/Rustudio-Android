@@ -1394,6 +1394,8 @@ impl Game {
         // Immediately clear play touch state so no held thumbstick/jump or
         // queued game touches linger after Stop Play.
         self.touch.zones.playing = false;
+        self.touch.zones.game = false;
+        self.touch.zones.ui.clear();
         let _ = self.touch.take_game_events();
         crate::emote_wheel::close();
         drag_input::reset();
@@ -3024,6 +3026,9 @@ impl Game {
             }
             ch.dead = true;
             ch.state = State::Dead;
+            s.game.jump = false;
+            s.game.move_target = None;
+            s.game.move_target_elapsed = 0.0;
             s.respawn_at = auto.then(|| s.time + respawn_time as f64);
             let parts: Vec<Ref> = self
                 .doc

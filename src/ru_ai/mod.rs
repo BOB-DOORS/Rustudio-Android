@@ -484,8 +484,9 @@ impl Editor {
             .get("ruai.button")
             .map(|r| egui::pos2(r.max.x, r.max.y + 4.0))
             .unwrap_or_else(|| egui::pos2(ctx.content_rect().max.x - 16.0, 64.0));
-        let max_w = (ctx.content_rect().width() - 20.0).clamp(280.0, 480.0);
-        let max_h = (ctx.content_rect().height() - 80.0).clamp(260.0, 580.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 16.0).max(200.0).min(480.0);
+        let max_h = (screen.height() - 64.0).max(160.0).min(580.0);
 
         let mut send_prompt: Option<String> = None;
         let mut quick_tool: Option<String> = None;
@@ -493,6 +494,8 @@ impl Editor {
         egui::Window::new(format!("RuAI ({} Tools)", tools::catalog().len()))
             .id(egui::Id::new("ruai_panel"))
             .order(egui::Order::Foreground)
+            .constrain_to(screen)
+            .collapsible(false)
             .pivot(egui::Align2::RIGHT_TOP)
             .default_pos(anchor)
             .default_width(max_w.min(420.0))

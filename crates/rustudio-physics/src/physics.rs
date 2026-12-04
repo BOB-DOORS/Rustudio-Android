@@ -362,41 +362,46 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let mut piece_scale = Vec3::ONE;
     let (mesh, fidelity) = if class == "MeshPart" {
         let id = mesh_id_prop(doc, r);
-        let mut fid = enum_u32(doc.prop(r, "CollisionFidelity"))
-            .unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        // A MeshPart (anchored or moving) collides with the convex pieces
-        // stored in its inline PhysicalConfigData (CSGPHS), at the fidelity
-        // they were made for, so map meshes get exact convex collision on
-        // frame 0 without waiting for HTTP mesh downloads.
-        fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
-                let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
-                piece_scale = crate::physics_mesh::scale(initial, size);
+        let prop_fid = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CollisionFidelity"))).and_then(|v| match v { Variant::Enum(e) => Some(e.to_u32()), _ => None });
+        let fid = if prop_fid == Some(crate::collision::FIDELITY_BOX) {
+            crate::collision::FIDELITY_BOX
+        } else {
+            let geom = crate::physics_mesh::of_part_id(doc, r);
+            let fid = prop_fid
+                .or_else(|| geom.as_ref().map(|(g, _)| g.fidelity()))
+                .unwrap_or(crate::collision::FIDELITY_DEFAULT);
+            if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = geom {
+                if p.fidelity == fid && pid != 0 {
+                    pieces = pid;
+                    let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
+                    piece_scale = crate::physics_mesh::scale(initial, size);
+                }
             }
-        }
+            fid
+        };
         (
             (!id.is_empty()).then(|| std::sync::Arc::from(id.as_str())),
             fid,
         )
     } else if doc::is_a(class.as_str(), "PartOperation") {
         let mesh = rustudio_core::mesh::union_mesh(doc, r).map(|m| std::sync::Arc::from(m.id));
-        // A union collides with the convex pieces Studio stored in its
-        // PhysicalConfigData, at the fidelity they were made for (the file
-        // has no CollisionFidelity for unions either), anchored or not. Its
-        // own decomposition of the render mesh at Default turned a test place's
-        // Graveyard ground (stored: PreciseConvexDecomposition, 22 pieces)
-        // into one convex blob 63 studs across, on which its loose stones
-        // never came to rest.
-        let fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(crate::collision::FIDELITY_DEFAULT);
-        if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
-            if p.fidelity == fid && pid != 0 {
-                pieces = pid;
-                let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
-                piece_scale = crate::physics_mesh::scale(initial, size);
+        let prop_fid = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CollisionFidelity"))).and_then(|v| match v { Variant::Enum(e) => Some(e.to_u32()), _ => None });
+        let fid = if prop_fid == Some(crate::collision::FIDELITY_BOX) {
+            crate::collision::FIDELITY_BOX
+        } else {
+            let geom = crate::physics_mesh::of_part_id(doc, r);
+            let fid = prop_fid
+                .or_else(|| geom.as_ref().map(|(g, _)| g.fidelity()))
+                .unwrap_or(crate::collision::FIDELITY_DEFAULT);
+            if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = geom {
+                if p.fidelity == fid && pid != 0 {
+                    pieces = pid;
+                    let initial = vec3_of(doc.prop(r, "InitialSize")).unwrap_or(size);
+                    piece_scale = crate::physics_mesh::scale(initial, size);
+                }
             }
-        }
+            fid
+        };
         (mesh, fid)
     } else {
         (None, crate::collision::FIDELITY_BOX)

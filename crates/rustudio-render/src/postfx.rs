@@ -217,7 +217,7 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
     let scale = post_fx_scale(size);
     let weight = (blur_size * 0.125 * (2.0 / 3.0)).clamp(0.0, 1.0);
     let sigma_base = (blur_size * 0.125).clamp(1.0, 7.0);
-    let max_r = if post_fx_tier < 2 { 3.0 } else { 7.0 };
+    let max_r = if post_fx_tier < 2 || cfg!(target_os = "android") { 3.0 } else { 7.0 };
     let sigma = sigma_base * scale;
     let target = sigma_base.min(max_r) * scale;
     let k_pairs = [1u32, 3, 5, 7]
@@ -230,10 +230,13 @@ pub fn studio_blur_params(size: [u32; 2], blur_size: f32, post_fx_tier: u8) -> (
 /// Studio's SunRays tap counts: `(ray_m, radial_n)`.
 pub fn studio_sun_rays_taps(size: [u32; 2]) -> (u32, u32) {
     let target = post_fx_scale(size) * 12.0;
-    let radial_n = [3u32, 6, 9, 12]
+    let mut radial_n = [3u32, 6, 9, 12]
         .into_iter()
         .find(|&n| (n as f32) >= target)
         .unwrap_or(12);
+    if cfg!(target_os = "android") {
+        radial_n = radial_n.min(6);
+    }
     let ray_m = radial_n.max(6);
     (ray_m, radial_n)
 }
@@ -623,7 +626,12 @@ impl PostFx {
         );
         let noise_view = noise_tex.create_view(&Default::default());
 
-        let src = crate::gpu_caps::shader_for(device, include_str!("postfx.wgsl"));
+        let postfx_src = format!(
+            "const POSTFX_MOBILE: bool = {};\n{}",
+            cfg!(target_os = "android"),
+            include_str!("postfx.wgsl")
+        );
+        let src = crate::gpu_caps::shader_for(device, &postfx_src);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postfx"),
             source: wgpu::ShaderSource::Wgsl(src.into()),

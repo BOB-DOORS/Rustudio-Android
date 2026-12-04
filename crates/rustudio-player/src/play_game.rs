@@ -112,6 +112,8 @@ pub struct GameState {
     /// client welds it to its own character's hand and the server never hears of it
     /// (a game's script hands out its tools that way).
     client_tool: Option<Equipped>,
+    server_tool_scan: Option<(Ref, Option<Ref>, u64, usize)>,
+    client_tool_scan: Option<(Ref, Option<Ref>, u64, usize)>,
     /// Tools on the hotbar (server refs), in slot order.
     pub slots: Vec<Ref>,
     walks: HashMap<Ref, Walk>,
@@ -1572,6 +1574,7 @@ impl Game {
     fn follow_client_tool_welds(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_mut(), s.other_doc.as_ref()) else { return };
+
         let Some(handle) = tool_handle(cd, e.tool) else { return };
         let Some(hx) = rustudio_render::scene::xform_of(cd, handle) else { return };
         let mut edges: Vec<(Ref, Ref)> = Vec::new();
@@ -1721,12 +1724,18 @@ impl Game {
         if current.is_some() && self.backpack().is_none() {
             return;
         }
-        let untracked = self.doc.dom.get_by_ref(model).and_then(|m| {
-            m.children().iter().copied().find(|&c| {
-                Some(c) != current
-                    && self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
-            })
+        let Some(m) = self.doc.dom.get_by_ref(model) else { return };
+        let scan_key = (model, current, self.doc.tree_revision, m.children().len());
+        if self.play.as_ref().is_some_and(|s| s.game.server_tool_scan == Some(scan_key)) {
+            return;
+        }
+        let untracked = m.children().iter().copied().find(|&c| {
+            Some(c) != current
+                && self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
         });
+        if let Some(s) = self.play.as_mut() {
+            s.game.server_tool_scan = Some(scan_key);
+        }
         if let Some(tool) = untracked {
             self.equip_tool(tool);
             self.tell_client_equipped();
@@ -1758,13 +1767,24 @@ impl Game {
         if current.is_some() && !has_client_bp {
             return;
         }
-        let untracked = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
-            cd.dom.get_by_ref(model)?.children().iter().copied().find(|&c| {
+        let (scan_key, untracked) = {
+            let Some(s) = self.play.as_ref() else { return };
+            let Some(cd) = s.other_doc.as_ref() else { return };
+            let Some(m) = cd.dom.get_by_ref(model) else { return };
+            let key = (model, current, cd.tree_revision, m.children().len());
+            if s.game.client_tool_scan == Some(key) {
+                return;
+            }
+            let found = m.children().iter().copied().find(|&c| {
                 Some(c) != current
                     && self.server_of(c).is_none()
                     && cd.class_of(c).is_some_and(|k| doc::is_a(&k, "BackpackItem"))
-            })
-        });
+            });
+            (key, found)
+        };
+        if let Some(s) = self.play.as_mut() {
+            s.game.client_tool_scan = Some(scan_key);
+        }
         if let Some(tool) = untracked {
             self.equip_client_tool(tool);
         }
@@ -2864,6 +2884,9 @@ impl Game {
         };
         let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         for (x, y) in touch_taps {
+            if over_gui {
+                continue;
+            }
             let p = Pos2::new(rect.min.x + x, rect.min.y + y + inset);
             if !rect.contains(p) {
                 continue;
@@ -2963,6 +2986,12 @@ impl Game {
             ray_clicks.clear();
             buttons.clear();
             slots.clear();
+            if let Some(s) = self.play.as_mut() {
+                for t in &mut s.game.touches {
+                    t.sunk = true;
+                }
+                s.game.touch_gestures.clear();
+            }
             // A button let go while it's open still ends what its press began
             // (UserInputService.InputEnded, gameProcessedEvent true): a camera
             // pan or a held drag can't stay stuck holding the mouse after Resume.

@@ -450,6 +450,48 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private volatile float targetMaxRefreshRate = 0.0f;
+
+    private void applySurfaceFrameRate(android.view.Surface surface) {
+        if (surface == null || !surface.isValid() || Build.VERSION.SDK_INT < 30) {
+            return;
+        }
+        float rate = targetMaxRefreshRate;
+        if (rate <= 0.0f) {
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                java.lang.reflect.Method m = android.view.Surface.class.getMethod(
+                        "setFrameRate", float.class, int.class, int.class);
+                // FRAME_RATE_COMPATIBILITY_DEFAULT = 0, CHANGE_FRAME_RATE_ALWAYS = 1
+                m.invoke(surface, rate, 0, 1);
+            } else {
+                java.lang.reflect.Method m = android.view.Surface.class.getMethod(
+                        "setFrameRate", float.class, int.class);
+                m.invoke(surface, rate, 0);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void surfaceCreated(android.view.SurfaceHolder holder) {
+        super.surfaceCreated(holder);
+        unlockMaxRefreshRate();
+        if (holder != null) {
+            applySurfaceFrameRate(holder.getSurface());
+        }
+    }
+
+    @Override
+    public void surfaceChanged(android.view.SurfaceHolder holder, int format, int width, int height) {
+        super.surfaceChanged(holder, format, width, height);
+        if (holder != null) {
+            applySurfaceFrameRate(holder.getSurface());
+        }
+    }
+
     private void unlockMaxRefreshRate() {
         if (Build.VERSION.SDK_INT < 23) {
             return;
@@ -497,6 +539,7 @@ public class RustudioActivity extends NativeActivity {
                 }
             }
             if (bestMode != null && maxRate > 0.0f) {
+                targetMaxRefreshRate = maxRate;
                 WindowManager.LayoutParams lp = w.getAttributes();
                 lp.preferredDisplayModeId = bestMode.getModeId();
                 lp.preferredRefreshRate = maxRate;
@@ -1478,6 +1521,7 @@ public class RustudioActivity extends NativeActivity {
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            unlockMaxRefreshRate();
             if (!imeOpen) {
                 applyDarkFullscreenWindow();
                 if (hardwareMouseActive) {

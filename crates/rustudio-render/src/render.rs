@@ -3313,7 +3313,12 @@ impl GlPipelineBuilder {
                 self.glass_resolve = Some(self.make_ssao(device, "glass depth", "fs_glass_depth", depth_format, None));
             }
             S::SsaoDown => {
-                self.ssao_down = Some(self.make_ssao(device, "ssao depth", "fs_ssao_down", depth_format, None));
+                let ssao_depth_fmt = if cfg!(target_os = "android") && ao_format == wgpu::TextureFormat::Rg16Float {
+                    wgpu::TextureFormat::R16Float
+                } else {
+                    depth_format
+                };
+                self.ssao_down = Some(self.make_ssao(device, "ssao depth", "fs_ssao_down", ssao_depth_fmt, None));
             }
             S::SsaoMain => {
                 self.ssao_main = Some(self.make_ssao(device, "ssao", "fs_ssao", ao_format, None));
@@ -3922,6 +3927,7 @@ pub struct Renderer {
     /// Per-frame instances: moving and see-through parts, overlay.
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
+    last_instance_bytes: Vec<u8>,
     static_buf: wgpu::Buffer,
     static_cap: usize,
     items: RefMap<Item>,
@@ -4847,6 +4853,7 @@ impl Renderer {
                 instance_cap * std::mem::size_of::<InstanceRaw>(),
             ),
             instance_cap,
+            last_instance_bytes: Vec::new(),
             static_buf: Self::make_buf(
                 device,
                 "static instances",
@@ -6245,7 +6252,12 @@ impl Renderer {
                 })
                 .create_view(&Default::default())
         };
-        let ssao_depth_view = half_float("ssao depth", depth_format);
+        let ssao_depth_fmt = if cfg!(target_os = "android") && ao_format == wgpu::TextureFormat::Rg16Float {
+            wgpu::TextureFormat::R16Float
+        } else {
+            depth_format
+        };
+        let ssao_depth_view = half_float("ssao depth", ssao_depth_fmt);
         let ssao_views = [
             half_float("ssao a", ao_format),
             half_float("ssao b", ao_format),
@@ -6621,7 +6633,8 @@ impl Renderer {
         static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
         let total_scene_batches = self.st.batches.len() + self.per_frame.len() + self.terrain_chunks.len();
-        if occlusion_enabled && total_scene_batches >= 32 {
+        let occ_min_batches = if cfg!(target_os = "android") { 128 } else { 32 };
+        if occlusion_enabled && total_scene_batches >= occ_min_batches {
             let occ_key = (
                 frame.cull_view_proj.to_cols_array().map(f32::to_bits),
                 self.static_gen,
@@ -6935,9 +6948,15 @@ impl Renderer {
                 "instances",
                 self.instance_cap * std::mem::size_of::<InstanceRaw>(),
             );
+            self.last_instance_bytes.clear();
         }
         if !raw.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(raw));
+            let bytes: &[u8] = bytemuck::cast_slice(raw);
+            if self.last_instance_bytes.as_slice() != bytes {
+                queue.write_buffer(&self.instance_buf, 0, bytes);
+                self.last_instance_bytes.clear();
+                self.last_instance_bytes.extend_from_slice(bytes);
+            }
         }
         // Runs of equal keys in a per-frame list → (key, start, end) in `raw`.
         let fill_runs = |out: &mut Vec<((usize, usize), u32, u32)>,

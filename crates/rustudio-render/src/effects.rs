@@ -705,7 +705,10 @@ struct EmitterCfg {
 fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
     let spread = match d.prop(r, "SpreadAngle") {
         Some(Variant::Vector2(v)) => Vec2::new(v.x, v.y),
-        _ => Vec2::ZERO,
+        _ => {
+            let vs = f32_of(d.prop(r, "VelocitySpread")).unwrap_or(0.0);
+            Vec2::splat(vs)
+        }
     };
     // ParticleFlipbookLayout: None, Grid2x2, Grid4x4, Grid8x8, Custom
     // (FlipbookSizeX × FlipbookSizeY frames).
@@ -1155,6 +1158,7 @@ struct TrailPoint {
 #[derive(Default)]
 struct TrailState {
     points: VecDeque<TrailPoint>,
+    was_enabled: bool,
 }
 
 /// A NormalId as a unit vector: Right, Top, Back, Left, Bottom, Front.
@@ -1945,6 +1949,10 @@ fn age_t(c: &TrailCfg, age: f32) -> f32 {
 impl TrailState {
     fn step(&mut self, c: &TrailCfg, a: Vec3, b: Vec3, now: f64) {
         let mid = (a + b) * 0.5;
+        if c.enabled && !self.was_enabled {
+            self.points.clear();
+        }
+        self.was_enabled = c.enabled;
         if c.enabled {
             match self.points.back() {
                 Some(l) => {

@@ -1056,7 +1056,7 @@ impl Dialog {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(grid);
         let mut area = egui::ScrollArea::vertical()
-            .id_salt(("studio_settings_grid", self.page, self.search.clone()))
+            .id_salt(("studio_settings_grid", self.page))
             .auto_shrink([false, false]);
         if let Some(y) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(y);

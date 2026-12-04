@@ -367,7 +367,9 @@ fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u6
     let id = |key: &str| {
         let uri = content_string(doc.prop(v, key))
             .or_else(|| content_string(doc.prop(v, &format!("{key}Content"))))?;
-        uri.strip_prefix("rbxassetid://").unwrap_or(&uri).trim().parse::<u64>().ok()
+        rustudio_core::assets::asset_ref(&uri)
+            .filter(|a| a.id != 0)
+            .map(|a| a.id)
     };
     let pack = rustudio_core::texture_pack::Pack {
         color: Some(id("ColorMap")?),

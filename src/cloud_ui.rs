@@ -611,6 +611,7 @@ const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 fn disconnect_reason(error: &str) -> String {
     let code = error.rsplit("error ").next().and_then(|n| n.trim().parse::<u64>().ok()).filter(|c| c >> 40 == 1).map(|c| c & 0xffff);
     let text = match code {
+        Some(0x101) => "the server closed the session (try rejoining in a moment)",
         Some(0x102) => "unsupported version",
         Some(0x103) => "protocol mismatch",
         Some(0x104) => "the server could not read an edit rustudio sent (Error while receiving data)",
@@ -2799,6 +2800,9 @@ impl Editor {
                         if let Some(inst) = self.game.doc.dom.get_by_ref_mut(terrain) {
                             if need_voxels {
                                 if let Some(grid) = saved.smooth_grid {
+                                    if let Ok(v) = rustudio_core::terrain::Voxels::decode(&grid) {
+                                        live.last_terrain = Some(v);
+                                    }
                                     inst.properties.insert("SmoothGrid".into(), rbx_types::Variant::BinaryString(grid.into()));
                                     live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "SmoothGrid".into()));
                                     loaded_voxels = true;
@@ -2882,6 +2886,11 @@ impl Editor {
                 LiveEvent::Stage(stage) => {
                     log::info!("Team Create join stage (place={}): {stage:?}", live.place);
                     if live.document_id.is_none() {
+                        if matches!(stage, rustudio_net::live::JoinStage::Connecting) {
+                            live.model = Default::default();
+                            live.terrain_lods.clear();
+                            live.last_terrain = None;
+                        }
                         if let Some(j) = self.cloud.join.as_mut() { j.stage(stage); }
                     }
                 }
@@ -3166,6 +3175,17 @@ impl Editor {
                         live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
+                        if live.last_terrain.is_none() {
+                            if let Some(ws) = self.game.doc.workspace() {
+                                if let Some(t) = self.game.doc.find_child(ws, "Terrain") {
+                                    if let Some(rbx_types::Variant::BinaryString(b)) = self.game.doc.prop(t, "SmoothGrid") {
+                                        if let Ok(v) = rustudio_core::terrain::Voxels::decode(b.as_ref()) {
+                                            live.last_terrain = Some(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
                             && live_terrain_without_voxels(&self.game.doc).is_some())
                             || live_missing_terrain_style(&self.game.doc)
@@ -5638,6 +5658,8 @@ impl Editor {
                 self.cloud.exp_settings.description.clear();
                 self.cloud.exp_settings.playable_devices.clear();
                 self.cloud.exp_settings.studio_access_to_apis = false;
+                self.cloud.exp_settings.allow_third_party_sales = false;
+                self.cloud.exp_settings.allow_third_party_teleports = false;
                 self.cloud.exp_settings.cloud_avatar_type = None;
                 self.fetch_universe_config(u, &fallback_name);
             }
@@ -6263,7 +6285,7 @@ impl Editor {
                             }
                             SettingsTab::Security => {
                                 if effective_universe_id.is_some() {
-                                    !busy_cfg
+                                    self.cloud.exp_settings.loaded_ok && !busy_cfg
                                 } else {
                                     !is_playing
                                 }

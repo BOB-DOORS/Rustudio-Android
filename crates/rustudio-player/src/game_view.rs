@@ -2371,7 +2371,8 @@ impl Game {
         self.sync_terrain_grass();
         // Decoration sways in Edit mode too, even when input is idle.
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            let ms = if cfg!(target_os = "android") { 8 } else { 16 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
     }
 
@@ -2388,10 +2389,18 @@ impl Game {
     /// Emits 3D wireframe range/direction guides for selected local lights
     /// (`PointLight`, `SpotLight`, `SurfaceLight`) or selected `Part`/`Attachment`
     /// hosts that directly parent them.
-    fn push_selected_light_guides(&self, lines: &mut Vec<LineVertex>) {
+    fn push_selected_light_guides(&mut self, lines: &mut Vec<LineVertex>) {
         if self.doc.selection.is_empty() {
+            self.lighting.light_guides_cache = None;
             return;
         }
+        if let Some(((doc_id, rev, ref sel), ref cached)) = self.lighting.light_guides_cache {
+            if doc_id == self.doc.id && rev == self.doc.revision && sel.as_slice() == self.doc.selection.as_slice() {
+                lines.extend_from_slice(cached);
+                return;
+            }
+        }
+        let start_len = lines.len();
         let mut light_refs: Vec<Ref> = Vec::new();
         let mut add_light = |r: Ref| {
             if !light_refs.contains(&r) {
@@ -2621,6 +2630,10 @@ impl Game {
                 _ => {}
             }
         }
+        self.lighting.light_guides_cache = Some((
+            (self.doc.id, self.doc.revision, self.doc.selection.clone()),
+            lines[start_len..].to_vec(),
+        ));
     }
 
     pub fn draw_world(
@@ -2633,11 +2646,11 @@ impl Game {
         started: std::time::Instant,
     ) {
         let playing = self.is_playing();
-        let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
+        let quality = self.quality_profile();
+        let quality_start = quality.map(|_| std::time::Instant::now());
         if quality_start.is_none() {
             self.quality_frame_at = None;
         }
-        let quality = self.quality_profile();
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
@@ -2686,7 +2699,7 @@ impl Game {
         self.last_render_target = size;
         let (globals, postfx, lights, shadows, sun_cascades) = {
             let _l = rustudio_core::bench::scope("lighting");
-            self.frame_lighting(rrect)
+            self.frame_lighting(rrect, quality)
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
         // technologies' 128 px indoor reflection cube.
@@ -3628,6 +3641,7 @@ pub struct LightingState {
     pub fx: rustudio_render::effects::SceneLight,
     /// Last rendered idle Edit-mode viewport key for skipping redundant 3D draws.
     viewport_cache_key: Option<ViewportDirtyKey>,
+    light_guides_cache: Option<((u64, u64, Vec<Ref>), Vec<LineVertex>)>,
 }
 
 impl Game {
@@ -4306,6 +4320,7 @@ impl Game {
     pub fn frame_lighting(
         &mut self,
         rect: Rect,
+        quality: Option<rustudio_render::quality::Profile>,
     ) -> (
         rustudio_render::render::Globals,
         rustudio_render::postfx::PostFxParams,
@@ -4324,7 +4339,6 @@ impl Game {
         self.sync_studs();
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
-        let quality = self.quality_profile();
         let user_detail = match rustudio_core::rustudio_settings::performance_value("detail") {
             "low" => Some(0.0_f32),
             "medium" => Some(1.0_f32),

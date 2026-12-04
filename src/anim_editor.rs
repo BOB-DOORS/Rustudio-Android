@@ -3718,9 +3718,7 @@ impl Editor {
                         pub_dlg.status = PublishStatus::Error("Upload thread disconnected.".into());
                         ctx.request_repaint();
                     }
-                    Err(mpsc::TryRecvError::Empty) => {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
         }
@@ -5282,7 +5280,7 @@ impl Editor {
                             scrub_to = Some(snap_time_to_fps(
                                 raw_t,
                                 self.ui.anim.fps,
-                                self.ui.anim.snap_frames && r_resp.clicked(),
+                                self.ui.anim.snap_frames,
                             ));
                         }
                     }
@@ -7465,6 +7463,7 @@ impl Editor {
             .default_width(360.0)
             .show(ctx, |ui| {
             if !rustudio_core::studio_content::builtin_plugins_installed() {
+                if self.ui.anim.publish.as_ref().is_some_and(|d| d.asset_type == "Animation") {
                 egui::Frame::new()
                     .fill(anim_pal().card)
                     .corner_radius(4.0)
@@ -7483,6 +7482,7 @@ impl Editor {
                         });
                     });
                 ui.add_space(4.0);
+                }
             }
 
                 let d = self.ui.anim.publish.as_mut().unwrap();

@@ -577,13 +577,18 @@ impl Editor {
         let mut do_shake = false;
         let mut do_clear = false;
 
-        let max_h = (ctx.content_rect().height() - 80.0).clamp(240.0, 520.0);
+        let screen = ctx.content_rect();
+        let max_w = (screen.width() - 16.0).max(200.0).min(380.0);
+        let max_h = (screen.height() - 64.0).max(160.0).min(520.0);
         egui::Window::new("Smart Bones")
             .id(egui::Id::new("smart_bones_window"))
             .order(egui::Order::Foreground)
+            .constrain_to(screen)
+            .collapsible(false)
             .open(&mut open)
             .resizable(true)
-            .default_width(340.0)
+            .default_width(max_w.min(340.0))
+            .max_width(max_w)
             .max_height(max_h)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()

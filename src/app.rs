@@ -3645,14 +3645,20 @@ impl Editor {
         let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
         let journal = doc.journal_end();
         let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
-        if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
+        let same_parts = info.scene == Some(scene)
+            && info.tree_rev == doc.tree_revision
+            && info.selection == doc.selection;
+        if !same_parts {
             *info = SelectionInfo {
                 scene: Some(scene),
+                tree_rev: doc.tree_revision,
                 selection: doc.selection.clone(),
                 parts: std::rc::Rc::new(self.walk_selected_parts()),
                 ..Default::default()
             };
+        } else if info.journal != journal && !self.only_camera_motion_since(info.journal) {
+            info.all_true.clear();
+            info.material = None;
         }
         info.journal = journal;
         info
@@ -6611,19 +6617,14 @@ impl RustudioApp {
         let modal_open = self.is_modal_open(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("rustudio_modal_open"), modal_open));
         rustudio_engine::touch_input::set_modal_open(modal_open);
-        // Sync live DockWidgetPluginGui titles into any floating plugin windows.
-        if self.mobile_windows.windows().iter().any(|w| matches!(w.tab, Tab::Plugin(_))) {
-            let plugin_titles: Vec<(Tab, String)> = self
-                .mobile_windows
-                .windows()
-                .iter()
-                .filter_map(|w| match w.tab {
-                    Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
-                    _ => None,
-                })
-                .collect();
-            for (tab, title) in plugin_titles {
-                self.mobile_windows.set_title(&tab, title);
+        // Sync live DockWidgetPluginGui titles into any floating plugin windows (zero-alloc when unchanged).
+        for i in 0..self.mobile_windows.windows().len() {
+            if let Tab::Plugin(n) = self.mobile_windows.windows()[i].tab {
+                let title = self.ed.plugin_widget_title(n);
+                if self.mobile_windows.windows()[i].title != title {
+                    let tab = self.mobile_windows.windows()[i].tab;
+                    self.mobile_windows.set_title(&tab, title);
+                }
             }
         }
         let mobile_actions = {
@@ -7267,7 +7268,10 @@ impl RustudioApp {
         let mut docked_plugins: Vec<Tab> = Vec::new();
         for (_, s) in self.dock.iter_surfaces_indexed() {
             for (_, t) in s.iter_all_tabs() {
-                if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                if matches!(t, Tab::Plugin(_))
+                    && !self.mobile_windows.contains_tab(t)
+                    && !docked_plugins.contains(t)
+                {
                     docked_plugins.push(*t);
                 }
             }
@@ -7275,36 +7279,34 @@ impl RustudioApp {
         for p in &self.panels.popped {
             for (_, s) in p.dock.iter_surfaces_indexed() {
                 for (_, t) in s.iter_all_tabs() {
-                    if matches!(t, Tab::Plugin(_)) && !docked_plugins.contains(t) {
+                    if matches!(t, Tab::Plugin(_))
+                        && !self.mobile_windows.contains_tab(t)
+                        && !docked_plugins.contains(t)
+                    {
                         docked_plugins.push(*t);
                     }
                 }
             }
         }
         for tab in docked_plugins {
-            if !self.mobile_windows.contains_tab(&tab) {
-                let title = self.ed.resolved_tab_title(&tab);
-                let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
-                    egui::vec2(s[0].max(60.0), s[1].max(40.0))
-                        .min(dock_rect.size() - egui::vec2(8.0, 8.0))
-                });
-                let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
-                self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
-            }
+            let title = self.ed.resolved_tab_title(&tab);
+            let init_size = crate::plugin_host::widgets_ui::float_size(&tab).map(|s| {
+                egui::vec2(s[0].max(60.0), s[1].max(40.0))
+                    .min(dock_rect.size() - egui::vec2(8.0, 8.0))
+            });
+            let init_pos = init_size.map(|sz| dock_rect.center() - sz * 0.5);
+            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, init_size, init_pos);
         }
 
-        // Sync live plugin titles.
-        let live_plugin_titles: Vec<(Tab, String)> = self
-            .mobile_windows
-            .windows()
-            .iter()
-            .filter_map(|w| match w.tab {
-                Tab::Plugin(n) => Some((w.tab, self.ed.plugin_widget_title(n))),
-                _ => None,
-            })
-            .collect();
-        for (tab, title) in live_plugin_titles {
-            self.mobile_windows.set_title(&tab, title);
+        // Sync live plugin titles (zero-alloc when unchanged).
+        for i in 0..self.mobile_windows.windows().len() {
+            if let Tab::Plugin(n) = self.mobile_windows.windows()[i].tab {
+                let title = self.ed.plugin_widget_title(n);
+                if self.mobile_windows.windows()[i].title != title {
+                    let tab = self.mobile_windows.windows()[i].tab;
+                    self.mobile_windows.set_title(&tab, title);
+                }
+            }
         }
 
         // When RuANIMATOR is enabled in Plugin Mode, host it as a bottom-positioned
@@ -7959,6 +7961,7 @@ pub fn view_pixels(r: egui::Rect, ppp: f32, size: [usize; 2]) -> (usize, usize, 
 #[derive(Default)]
 pub struct SelectionInfo {
     scene: Option<(u64, u64, usize)>,
+    tree_rev: u64,
     journal: u64,
     selection: Vec<Ref>,
     parts: std::rc::Rc<Vec<Ref>>,

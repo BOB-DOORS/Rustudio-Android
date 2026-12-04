@@ -2663,7 +2663,7 @@ impl Gui {
                         let far = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt();
                         if !f.scrolled && far > mech::TOUCH_TAP_SLOP_PX {
                             f.scrolled = true;
-                            if let Some(pr) = f.pressed.take() {
+                            if let Some(pr) = f.pressed {
                                 if super::share().pressed == Some(pr) {
                                     super::share().pressed = None;
                                 }

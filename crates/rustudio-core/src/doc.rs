@@ -330,6 +330,12 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         ("Clouds", "Enabled") => Some(Variant::Bool(true)),
         ("Clouds", "Cover") => Some(Variant::Float32(0.5)),
         ("Clouds", "Density") => Some(Variant::Float32(0.7)),
+        ("Highlight", "Enabled") => Some(Variant::Bool(true)),
+        ("Highlight", "FillColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 0.0, 0.0))),
+        ("Highlight", "FillTransparency") => Some(Variant::Float32(0.5)),
+        ("Highlight", "OutlineColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
+        ("Highlight", "OutlineTransparency") => Some(Variant::Float32(0.0)),
+        ("Highlight", "DepthMode") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         ("Clouds", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))),
         ("PointLight", "Enabled") => Some(Variant::Bool(true)),
         ("PointLight", "Brightness") => Some(Variant::Float32(1.0)),
@@ -1528,9 +1534,15 @@ impl Document {
     /// Copies the saveable tree so background serialization sees the revision
     /// that was submitted, while the editor keeps working on the original.
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
+        let (mut dom, roots) = self.save_snapshot_raw();
+        sanitize_dom_for_serialization(&mut dom, &roots);
+        (dom, roots)
+    }
+
+    /// Clones the saveable tree without running serialization sanitization on the caller's thread.
+    pub fn save_snapshot_raw(&self) -> (WeakDom, Vec<Ref>) {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
-        sanitize_dom_for_serialization(&mut dom, &roots);
         (dom, roots)
     }
 

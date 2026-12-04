@@ -489,10 +489,19 @@ pub(crate) fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
 
 /// The BrickColor whose colour this exactly is (Studio adds its name).
 fn brick_name(rgb: [u8; 3]) -> Option<String> {
-    (1..=1032u16)
-        .filter_map(BrickColor::from_number)
-        .find(|b| rustudio_render::scene::brick_rgb(*b) == rgb)
-        .map(|b| b.to_string())
+    static MAP: std::sync::OnceLock<std::collections::HashMap<[u8; 3], String>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = std::collections::HashMap::with_capacity(256);
+        for n in 1..=1032u16 {
+            if let Some(b) = BrickColor::from_number(n) {
+                m.entry(rustudio_render::scene::brick_rgb(b))
+                    .or_insert_with(|| b.to_string());
+            }
+        }
+        m
+    });
+    map.get(&rgb).cloned()
 }
 
 fn mul(a: &Xform, b: &Xform) -> Xform {

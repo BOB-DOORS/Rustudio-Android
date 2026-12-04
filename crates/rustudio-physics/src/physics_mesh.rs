@@ -347,9 +347,10 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
     let Some(Variant::SharedString(s)) = d.prop(r, "PhysicalConfigData") else {
         return None;
     };
-    let key = s.hash().as_bytes().to_vec();
+    let hash = s.hash();
+    let key = hash.as_bytes();
     let mut reg = registry().lock().ok()?;
-    if let Some((g, id)) = reg.by_blob.get(&key) {
+    if let Some((g, id)) = reg.by_blob.get(key) {
         return g.clone().map(|g| (g, *id));
     }
     let g = decode(s.data()).ok();
@@ -360,7 +361,7 @@ pub fn of_part_id(d: &Document, r: Ref) -> Option<(Geometry, u32)> {
         }
         _ => 0,
     };
-    reg.by_blob.insert(key, (g.clone(), id));
+    reg.by_blob.insert(key.to_vec(), (g.clone(), id));
     g.map(|g| (g, id))
 }
 

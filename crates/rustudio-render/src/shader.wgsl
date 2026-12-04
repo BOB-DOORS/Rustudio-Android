@@ -1642,7 +1642,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     let sa = textureSample(surface_tex, tex_sampler, in.uv);
     let udx = dpdx(in.uv);
     let udy = dpdy(in.uv);
-    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
+    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && mode != 2u && textureDimensions(surface_tex).x > 1u) {
         mat_rough = sa.b;
         mat_metal = sa.a;
         let det = udx.x * udy.y - udx.y * udy.x;
@@ -3711,7 +3711,8 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let texel = 1.0 / dims_f;
     let d = ssao_load_dims(in.uv, dims_i, dims_f).x;
     if (d > 0.99 || g.ssao.w < 0.5) { return vec4<f32>(1.0, d, 0.0, 1.0); }
-    let p = ssao_point(in.uv, dims_i, dims_f);
+    let d_scaled = d / SSAO_DEPTH_SCALE;
+    let p = vec3<f32>((in.uv.x - 0.5) * d_scaled / g.ssao.x, (0.5 - in.uv.y) * d_scaled / g.ssao.y, -d_scaled);
     let right = ssao_point(in.uv + vec2<f32>(texel.x, 0.0), dims_i, dims_f) - p;
     let left = p - ssao_point(in.uv - vec2<f32>(texel.x, 0.0), dims_i, dims_f);
     let down = ssao_point(in.uv + vec2<f32>(0.0, texel.y), dims_i, dims_f) - p;
@@ -3748,9 +3749,11 @@ fn ssao_blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
     let texel = 1.0 / dims_f;
     let c = ssao_load_dims(uv, dims_i, dims_f);
     let th = clamp(c.y * SSAO_BLUR_DEPTH, SSAO_BLUR_DEPTH_MIN, SSAO_BLUR_DEPTH_MAX);
-    var acc = 0.0;
-    var ws = 0.0;
+    let cx = select(1.0, c.x, c.x >= 0.0 && c.x <= 1.0);
+    var acc = cx * SSAO_BLUR_WEIGHTS[0];
+    var ws = SSAO_BLUR_WEIGHTS[0];
     for (var i = -SSAO_BLUR_RADIUS; i <= SSAO_BLUR_RADIUS; i++) {
+        if (i == 0) { continue; }
         let fi = f32(i);
         let s = ssao_load_dims(uv + dir * texel * fi, dims_i, dims_f);
         let sx = select(1.0, s.x, s.x >= 0.0 && s.x <= 1.0);
@@ -3818,22 +3821,25 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let d = ssao_lin(raw);
     let o = 2.0 / full;
     let c = ssao_load(in.uv);
-    let n = array<vec4<f32>, 4>(
-        ssao_load(in.uv + vec2<f32>(o.x, 0.0)),
-        ssao_load(in.uv - vec2<f32>(o.x, 0.0)),
-        ssao_load(in.uv + vec2<f32>(0.0, o.y)),
-        ssao_load(in.uv - vec2<f32>(0.0, o.y)),
-    );
-    var m = 0.0;
-    var s = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let k = select(0.0, 1.0, abs(n[i].y - d) < SSAO_UPSAMPLE_DEPTH);
-        m += k;
-        s += n[i].x * k;
-    }
     var ao = c.x;
-    if (any(textureDimensions(ssao_in) != vec2<u32>(full)) && abs(c.y - d) * m > 0.00004) {
-        ao = s / m;
+    let half_res = any(textureDimensions(ssao_in) != vec2<u32>(full));
+    if (half_res && abs(c.y - d) > 0.00004) {
+        let n = array<vec4<f32>, 4>(
+            ssao_load(in.uv + vec2<f32>(o.x, 0.0)),
+            ssao_load(in.uv - vec2<f32>(o.x, 0.0)),
+            ssao_load(in.uv + vec2<f32>(0.0, o.y)),
+            ssao_load(in.uv - vec2<f32>(0.0, o.y)),
+        );
+        var m = 0.0;
+        var s = 0.0;
+        for (var i = 0; i < 4; i++) {
+            let k = select(0.0, 1.0, abs(n[i].y - d) < SSAO_UPSAMPLE_DEPTH);
+            m += k;
+            s += n[i].x * k;
+        }
+        if (abs(c.y - d) * m > 0.00004) {
+            ao = s / m;
+        }
     }
     if (all(textureDimensions(ssao_in) == vec2<u32>(full))) {
         // Native event498: blend linear AO with a four-texel gather mean.

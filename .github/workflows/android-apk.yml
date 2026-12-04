@@ -287,13 +287,13 @@ jobs:
             # com.discord.socialsdk.AuthenticationActivity and ForegroundService.
             fetch_aar() {
               local name="$1" url="$2"
-              curl -fsSL "$url" -o "/tmp/androidx-deps/${name}.aar"
+              curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 "$url" -o "/tmp/androidx-deps/${name}.aar"
               unzip -o -p "/tmp/androidx-deps/${name}.aar" classes.jar > "/tmp/androidx-deps/${name}.jar"
               DISCORD_JARS+=("/tmp/androidx-deps/${name}.jar")
             }
             fetch_jar() {
               local name="$1" url="$2"
-              curl -fsSL "$url" -o "/tmp/androidx-deps/${name}.jar"
+              curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 "$url" -o "/tmp/androidx-deps/${name}.jar"
               DISCORD_JARS+=("/tmp/androidx-deps/${name}.jar")
             }
             GM="https://dl.google.com/dl/android/maven2"
@@ -335,7 +335,7 @@ jobs:
           # Patch AndroidManifest.xml with <queries> (CustomTabsService, IDiscordRpcService,
           # com.discord) and translucent theme on AuthenticationActivity, since xbuild e67b501
           # does not support these fields in manifest.yaml.
-          curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" -o /tmp/apktool.jar
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 "https://github.com/iBotPeaches/Apktool/releases/download/v2.10.0/apktool_2.10.0.jar" -o /tmp/apktool.jar
           java -jar /tmp/apktool.jar d -s -f "$ARM64" -o /tmp/apk-decoded
           python3 - /tmp/apk-decoded/AndroidManifest.xml << 'PYMANIFEST'
           import sys, xml.etree.ElementTree as ET

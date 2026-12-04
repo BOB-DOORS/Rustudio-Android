@@ -1930,16 +1930,40 @@ enum Outcome {
 #[derive(Default)]
 struct EditGate {
     failed: std::collections::HashSet<u64>,
+    /// Client-only / non-replicated instance IDs (e.g. `Camera` / `ThumbnailCamera`)
+    /// that must never be sent to the server and never block Team Create saving.
+    non_replicated: std::collections::HashSet<u64>,
     /// Shared strings (script Source) already sent on this connection.
     shared: crate::writer::SharedSent,
     /// `(class, prop)` pairs whose non-replicated notice was already emitted this session.
     seen_non_replicated: std::collections::HashSet<(String, String)>,
+    /// Non-replicated class names already noticed this session.
+    seen_non_replicated_classes: std::collections::HashSet<String>,
 }
 
 /// Returns true when `class` is present in the negotiated server schema
 /// but `name` (and its wire alias) is absent from that class's replicated
 /// property list. Such properties are benign editor-only/non-replicated
 /// state rather than a synchronization failure.
+fn is_known_non_replicated_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Camera"
+            | "ViewportCamera"
+            | "Plugin"
+            | "PluginAction"
+            | "StudioAttachment"
+            | "StudioCallout"
+            | "ExplorerFilter"
+            | "Breakpoint"
+            | "DockWidgetPluginGui"
+            | "QWidgetPluginGui"
+            | "PluginGui"
+            | "RelativeGui"
+            | "Noise"
+    )
+}
+
 fn is_non_replicated_prop(schema: &Schema, class: &str, name: &str) -> bool {
     let Some(cls) = schema.classes.iter().find(|c| c.name == class) else {
         return false;
@@ -1971,18 +1995,30 @@ impl EditGate {
             return vec![match edit {
                 LiveEdit::Event { .. } => Outcome::Notice(error),
                 LiveEdit::Property { class, .. } if class == "Player" => Outcome::Notice(error),
-                LiveEdit::Property { id, .. } | LiveEdit::Create { id, .. } | LiveEdit::Reparent { id, .. } | LiveEdit::Delete(id) => {
+                LiveEdit::Delete(id) => Outcome::Failed { id, error },
+                LiveEdit::Property { id, .. } | LiveEdit::Create { id, .. } | LiveEdit::Reparent { id, .. } => {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
                 LiveEdit::Terrain { .. } | LiveEdit::ResetFailed { .. } => unreachable!(),
             }];
         };
+        fn contains_ref_in(set: &std::collections::HashSet<u64>, value: &PropValue) -> bool {
+            match value {
+                PropValue::Ref(Some(target)) => set.contains(target),
+                PropValue::Array(items) => items.iter().any(|v| contains_ref_in(set, v)),
+                PropValue::Dictionary(entries) => entries.iter().any(|(_, v)| contains_ref_in(set, v)),
+                _ => false,
+            }
+        }
         let failed_ref = |failed: &std::collections::HashSet<u64>, value: &PropValue| {
-            matches!(value, PropValue::Ref(Some(target)) if failed.contains(target))
+            contains_ref_in(failed, value)
         };
         match edit {
             LiveEdit::Event { id, class, name, args } => {
+                if self.non_replicated.contains(&id) || args.iter().any(|a| contains_ref_in(&self.non_replicated, a)) {
+                    return Vec::new();
+                }
                 if self.failed.contains(&id) || args.iter().any(|a| failed_ref(&self.failed, a)) {
                     return vec![Outcome::Notice(format!(
                         "{class}.{name} refers to an instance that was not created on the server"
@@ -1994,6 +2030,9 @@ impl EditGate {
                 }]
             }
             LiveEdit::Property { id, class, name, value } => {
+                if self.non_replicated.contains(&id) || contains_ref_in(&self.non_replicated, &value) {
+                    return Vec::new();
+                }
                 let document = class != "Player";
                 if self.failed.contains(&id) || failed_ref(&self.failed, &value) {
                     return vec![Outcome::Failed { id, error: format!("{class}.{name} refers to an instance that was not created on the server") }];
@@ -2008,12 +2047,22 @@ impl EditGate {
                 }
             }
             LiveEdit::Create { id, class, parent, mut props } => {
+                if self.non_replicated.contains(&parent) || (!crate::writer::has_class(schema, &class) && is_known_non_replicated_class(&class)) {
+                    self.non_replicated.insert(id);
+                    if self.seen_non_replicated_classes.insert(class.clone()) {
+                        return vec![Outcome::Notice(format!("Skipped local-only class {class} (not replicated by Team Create server)"))];
+                    }
+                    return Vec::new();
+                }
                 if self.failed.contains(&parent) {
                     self.failed.insert(id);
                     return vec![Outcome::Failed { id, error: format!("{class} was not created because its parent was not") }];
                 }
                 let mut out = Vec::new();
                 props.retain(|(name, value)| {
+                    if contains_ref_in(&self.non_replicated, value) {
+                        return false;
+                    }
                     let keep = !failed_ref(&self.failed, value);
                     if !keep {
                         out.push(Outcome::Skipped { id, name: name.clone(), reason: "it refers to an instance that was not created".into() });
@@ -2041,9 +2090,15 @@ impl EditGate {
                 out
             }
             // Never created there: nothing to delete.
-            LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
+            LiveEdit::Delete(id) if self.non_replicated.remove(&id) || self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
             LiveEdit::Reparent { id, parent } => {
+                if self.non_replicated.contains(&id) {
+                    return Vec::new();
+                }
+                if self.non_replicated.contains(&parent) {
+                    return vec![Outcome::Frame(crate::writer::delete(id))];
+                }
                 if self.failed.contains(&id) || self.failed.contains(&parent) {
                     return vec![Outcome::Failed { id, error: "The move was not sent because the instance or its new parent was not created on the server".into() }];
                 }

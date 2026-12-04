@@ -292,7 +292,6 @@ pub struct Editor {
     pub control: Option<crate::control::Control>,
     /// The built-in MCP server and its panel (src/mcp).
     pub mcp: crate::mcp::Mcp,
-    pub ruai: crate::ru_ai::RuAi,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -617,7 +616,6 @@ impl RustudioApp {
             #[cfg(unix)]
             control: None,
             mcp: Default::default(),
-            ruai: crate::ru_ai::RuAi::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -4515,7 +4513,6 @@ impl Editor {
             || self.import_3d_settings.pending_path.is_some()
             || self.game.starting_play_mode().is_some()
             || self.mcp.panel_open
-            || self.ruai.panel_open
             || self.ui.smart_bones.open
             || !self.mcp.confirm.is_empty()
             || self.file_sync.popover
@@ -6076,12 +6073,10 @@ impl RustudioApp {
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
-            ed.ruai_windows(&ctx);
             ed.file_sync_popover_ui(&ctx);
             ed.graphics_settings_ui(&ctx);
             ed.studio_settings_ui(&ctx);
             ed.mcp_tick(&ctx);
-            ed.ruai_tick(&ctx);
             if ed.harness.run.screenshot.is_some() {
                 ed.harness_tick(&ctx);
                 ctx.request_repaint();
@@ -6143,9 +6138,7 @@ impl RustudioApp {
                     self.ed.maximized_script_ui(ui);
                 });
             self.ed.mcp_windows(&ctx);
-            self.ed.ruai_windows(&ctx);
             self.ed.mcp_tick(&ctx);
-            self.ed.ruai_tick(&ctx);
             self.ed.game.touch.zones.viewport = egui::Rect::NOTHING;
             self.ed.game.touch.zones.frame = self.ed.game.frame_no;
             #[cfg(target_os = "android")]
@@ -6905,7 +6898,6 @@ impl RustudioApp {
         ed.import_3d_settings_modal(&ctx);
         ed.import_error_modal(&ctx);
         ed.mcp_windows(&ctx);
-        ed.ruai_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
         let _ = ed;
         if !self.ed.game.play_game_input() && self.ed.ui.studio_settings.open {
@@ -7009,7 +7001,6 @@ impl RustudioApp {
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
-        ed.ruai_tick(&ctx);
         ed.edit_audio_tick();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -7147,7 +7138,6 @@ impl RustudioApp {
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
-        ed.ruai_windows(ctx);
         #[cfg(target_os = "android")]
         let vm_kb_open = self.keyboard.height(ctx) > 0.0;
         #[cfg(not(target_os = "android"))]
@@ -7435,7 +7425,6 @@ impl RustudioApp {
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
-        ed.ruai_windows(ctx);
         let _ = ed;
 
         let end_modal_open = self.is_modal_open(ctx);

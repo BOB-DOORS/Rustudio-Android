@@ -2428,10 +2428,27 @@ impl Editor {
 
     /// Join the server's live DataModel, with network work on its own thread.
     pub fn open_team_create(&mut self, universe: u64, place: u64) {
-        if self.cloud.live.as_ref().is_some_and(|l| l.place != place) {
-            self.cloud.drop_live();
-            self.cloud.live_collaborators_open = false;
-        }
+        let existing_origin = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.place == place)
+            .and_then(|l| l.origin.clone())
+            .or_else(|| {
+                self.game
+                    .doc
+                    .cloud
+                    .as_ref()
+                    .filter(|o| o.place_id == place)
+                    .cloned()
+                    .map(|mut o| {
+                        o.local_copy = false;
+                        o.team_create = Some(true);
+                        o
+                    })
+            });
+        self.cloud.drop_live();
+        self.cloud.live_collaborators_open = false;
         rustudio_account::session::set_place_context(place);
         if self.cloud.join.is_none() {
             let mut j = crate::join_ui::JoinProgress::new(place);
@@ -2452,13 +2469,14 @@ impl Editor {
                 self.cloud.open_error = None;
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
-                    origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
+                    origin: self.cloud.live_origin.take().or(existing_origin), place, universe, document_id: None, requested_document_id: self.game.doc.id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), sync_issues: Vec::new(), sync_dialog_debounce: None, sync_dialog_ack_count: 0, created_ids: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), last_terrain: None,
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
             }
             Err(e) => {
+                self.cloud.live_origin = None;
                 if let Some(j) = self.cloud.join.as_mut() { j.fail(e.to_string()); }
                 self.error(e.to_string()); self.cloud.open_error = Some(e.to_string());
             }
@@ -3239,17 +3257,17 @@ impl Editor {
                 LiveEvent::EditFailed { id, error } => {
                     live.sync_failed = true;
                     let instance_ref = live.model.reference(id);
-                    if live.created_ids.contains(&id)
-                        && (error.starts_with("Class ")
-                            || error.contains("was not created")
-                            || error == "The live schema is not ready")
-                    {
-                        live.created_ids.remove(&id);
+                    if live.created_ids.remove(&id) {
                         if let Some(r) = instance_ref {
                             live.model.unbind(r);
                         }
                     }
-                    let what = live.labels.get(&id).cloned().unwrap_or_else(|| format!("instance {id:#x}"));
+                    let what = live
+                        .labels
+                        .get(&id)
+                        .cloned()
+                        .or_else(|| instance_ref.map(|r| crate::live_sync::path(&self.game.doc, r)))
+                        .unwrap_or_else(|| format!("instance {id:#x}"));
                     self.error(format!("Team Create: {what} did not reach the server: {error}"));
                     live.record_sync_issue(
                         SyncIssueKind::EditFailed,
@@ -3390,8 +3408,7 @@ impl Editor {
             }
             let active_sync = live.backlogged
                 || live.sync_dialog_debounce.is_some()
-                || !live.script_commits.is_empty()
-                || live.last_activity.elapsed() < std::time::Duration::from_secs(2);
+                || !live.script_commits.is_empty();
             self.cloud.live = Some(live);
             let interval_ms = if active_sync { 16 } else { 200 };
             ctx.request_repaint_after(std::time::Duration::from_millis(interval_ms));
@@ -5476,6 +5493,7 @@ impl Editor {
                     live.sync_dialog_ack_count = live.total_sync_issue_count();
                     live.sync_dialog_debounce = None;
                     live.sync_failed = false;
+                    live.unsynced.clear();
                     let _ = live.session.reset_failed(Vec::new(), true);
                 }
                 self.cloud.sync_dialog = None;
@@ -7103,52 +7121,67 @@ fn build_live_terrain_chunks(
 ) -> Vec<rustudio_net::replicator::TerrainChunk> {
     use rustudio_net::replicator::{TerrainChunk, TerrainRun};
     let dirty = rustudio_core::terrain::dirty_chunks(old, new);
-    let mut out = Vec::with_capacity(dirty.len());
+    let mut out = Vec::with_capacity(dirty.len() * 8);
     for key in dirty {
-        let origin = [key[0] * 16, key[1] * 16, key[2] * 16];
-        let mut runs: Vec<TerrainRun> = Vec::new();
-        let mut any_non_air = false;
-        for y in 0..16 {
-            for z in 0..16 {
-                for x in 0..16 {
-                    let (mat, occ, water) = new.get_raw([origin[0] + x, origin[1] + y, origin[2] + z]);
-                    if mat != 0 && occ != 0 {
-                        any_non_air = true;
-                    }
-                    let cell_mat = if occ == 0 { 0 } else { mat };
-                    let cell_occ = if cell_mat == 0 { 0 } else { occ };
-                    let cell_water = if cell_mat > rustudio_core::terrain::WATER && cell_occ != 255 { water } else { 0 };
-                    if let Some(last) = runs.last_mut() {
-                        if last.material == cell_mat
-                            && last.occupancy == cell_occ
-                            && last.water == cell_water
-                            && cell_water == 0
-                            && last.length < 256
-                        {
-                            last.length += 1;
-                            continue;
+        for oy in [0i32, 16] {
+            for oz in [0i32, 16] {
+                for ox in [0i32, 16] {
+                    let origin = [key[0] * 32 + ox, key[1] * 32 + oy, key[2] * 32 + oz];
+                    let mut changed = old.is_none();
+                    let mut runs: Vec<TerrainRun> = Vec::new();
+                    let mut any_non_air = false;
+                    for y in 0..16 {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                let p = [origin[0] + x, origin[1] + y, origin[2] + z];
+                                let cur = new.get_raw(p);
+                                if !changed && old.is_some_and(|o| o.get_raw(p) != cur) {
+                                    changed = true;
+                                }
+                                let (mat, occ, water) = cur;
+                                if mat != 0 && occ != 0 {
+                                    any_non_air = true;
+                                }
+                                let cell_mat = if occ == 0 { 0 } else { mat };
+                                let cell_occ = if cell_mat == 0 { 0 } else { occ };
+                                let cell_water = if cell_mat > rustudio_core::terrain::WATER && cell_occ != 255 { water } else { 0 };
+                                if let Some(last) = runs.last_mut() {
+                                    if last.material == cell_mat
+                                        && last.occupancy == cell_occ
+                                        && last.water == cell_water
+                                        && cell_water == 0
+                                        && last.length < 256
+                                    {
+                                        last.length += 1;
+                                        continue;
+                                    }
+                                }
+                                runs.push(TerrainRun {
+                                    length: 1,
+                                    material: cell_mat,
+                                    occupancy: cell_occ,
+                                    water: cell_water,
+                                });
+                            }
                         }
                     }
-                    runs.push(TerrainRun {
-                        length: 1,
-                        material: cell_mat,
-                        occupancy: cell_occ,
-                        water: cell_water,
+                    if !changed {
+                        continue;
+                    }
+                    if !any_non_air {
+                        runs.clear();
+                    }
+                    out.push(TerrainChunk {
+                        mode: Some(2),
+                        origin,
+                        size_log2: 4,
+                        lod: 0,
+                        runs,
+                        boxes: vec![([0, 0, 0], [16, 16, 16])],
                     });
                 }
             }
         }
-        if !any_non_air {
-            runs.clear();
-        }
-        out.push(TerrainChunk {
-            mode: Some(0),
-            origin,
-            size_log2: 4,
-            lod: 0,
-            runs,
-            boxes: vec![([0, 0, 0], [16, 16, 16])],
-        });
     }
     out
 }

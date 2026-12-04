@@ -779,6 +779,60 @@ pub fn is_service(class: &str) -> bool {
         .is_some_and(|c| c.tags.contains(&ClassTag::Service))
 }
 
+/// Returns `true` for non-service classes tagged `NotReplicated` (direct or
+/// inherited, e.g. `Camera` / `ViewportCamera`), while preserving Team Create
+/// server services (`ServerScriptService`, `ServerStorage`, `Chat`, etc.).
+pub fn is_non_replicated_non_service(class: &str) -> bool {
+    if is_service(class) {
+        return false;
+    }
+    if class == "Camera" || class == "ViewportCamera" {
+        return true;
+    }
+    let classes = &db().classes;
+    let mut cur: Option<&str> = Some(class);
+    let mut guard = 0usize;
+    while let Some(c) = cur {
+        guard += 1;
+        if guard > 32 || matches!(c, "Object" | "Instance" | "<<<ROOT>>>") {
+            break;
+        }
+        if let Some(info) = classes.get(c) {
+            if info.tags.contains(&ClassTag::Service) {
+                return false;
+            }
+            if info.tags.contains(&ClassTag::NotReplicated) {
+                return true;
+            }
+            cur = info.superclass.as_deref();
+        } else {
+            break;
+        }
+    }
+    if let Some(api) = crate::api::get() {
+        let mut cur_api: Option<&str> = Some(class);
+        let mut guard_api = 0usize;
+        while let Some(c) = cur_api {
+            guard_api += 1;
+            if guard_api > 32 || matches!(c, "Object" | "Instance" | "<<<ROOT>>>") {
+                break;
+            }
+            if let Some(info) = api.classes.get(c) {
+                if info.service {
+                    return false;
+                }
+                if info.not_replicated {
+                    return true;
+                }
+                cur_api = info.superclass.as_deref();
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_creatable(class: &str) -> bool {
     if !is_script_creatable(class) {
         return false;
@@ -1647,6 +1701,10 @@ impl Document {
     }
 
     #[inline]
+    pub fn instance_or_limbo(&self, r: Ref) -> Option<&rbx_dom_weak::Instance> {
+        self.dom.get_by_ref(r).or_else(|| self.limbo.get_by_ref(r))
+    }
+
     pub fn exists(&self, r: Ref) -> bool {
         self.dom.get_by_ref(r).is_some()
     }
@@ -1813,11 +1871,12 @@ impl Document {
     }
 
     fn apply(&mut self, c: &Change, forward: bool) {
-        self.apply_inner(c, forward);
-        self.mark_change(c);
+        if self.apply_inner(c, forward) {
+            self.mark_change(c);
+        }
     }
 
-    fn apply_inner(&mut self, c: &Change, forward: bool) {
+    fn apply_inner(&mut self, c: &Change, forward: bool) -> bool {
         match c {
             Change::Prop { r, name, old, new } => {
                 let v = if forward { new } else { old };
@@ -1830,11 +1889,17 @@ impl Document {
                             inst.properties.remove(name);
                         }
                     }
+                    true
+                } else {
+                    false
                 }
             }
             Change::Name { r, old, new } => {
                 if let Some(inst) = self.dom.get_by_ref_mut(*r) {
                     inst.name = if forward { new.clone() } else { old.clone() };
+                    true
+                } else {
+                    false
                 }
             }
             Change::Parent { r, old, new } | Change::Enter { r, old, new } => {
@@ -1848,22 +1913,32 @@ impl Document {
                 // (A script's instance can go back to no parent at all.)
                 if self.exists(*r) && (self.exists(to) || to.is_none()) && !(to.is_some() && self.is_ancestor(*r, to)) {
                     self.dom.transfer_within(*r, to);
+                    true
+                } else {
+                    false
                 }
             }
-            Change::Destroy { .. } => {}
+            Change::Destroy { .. } => false,
             Change::Create { r, parent } | Change::Remove { r, parent } => {
                 let into_dom = matches!(c, Change::Create { .. }) == forward;
                 if into_dom {
                     if self.limbo.get_by_ref(*r).is_some() && self.exists(*parent) {
                         self.limbo.transfer(*r, &mut self.dom, *parent);
+                        true
                     } else if self.exists(*r) && self.exists(*parent) && !self.is_ancestor(*r, *parent) {
                         // (Lent back to the document, parentless, because a
                         // plugin still holds it: plugin_host/edit_sync.rs.)
                         self.dom.transfer_within(*r, *parent);
+                        true
+                    } else {
+                        false
                     }
                 } else if self.exists(*r) {
                     let lr = self.limbo.root_ref();
                     self.dom.transfer(*r, &mut self.limbo, lr);
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -2309,7 +2384,11 @@ impl Document {
         let mut targets = Vec::new();
         for &root in roots {
             for r in self.subtree(root) {
-                if matches!(self.dom.get_by_ref(r).and_then(|i| i.properties.get(&Ustr::from("ScriptGuid"))), Some(Variant::String(g)) if !g.is_empty()) {
+                let is_script = self.dom.get_by_ref(r).is_some_and(|i| {
+                    matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+                        || matches!(i.properties.get(&Ustr::from("ScriptGuid")), Some(Variant::String(g)) if !g.is_empty())
+                });
+                if is_script {
                     targets.push(r);
                 }
             }
@@ -2591,6 +2670,8 @@ impl Document {
     pub fn duplicate(&mut self, refs: &[Ref]) -> Vec<Ref> {
         let mut out = Vec::new();
         let mut changes = Vec::new();
+        let mut editable = Vec::new();
+        let mut parents = Vec::new();
         for r in self.top_level(refs) {
             if !self.can_edit_structure(r) {
                 continue;
@@ -2600,16 +2681,22 @@ impl Document {
                 .get_by_ref(r)
                 .map(|i| i.parent())
                 .unwrap_or_else(Ref::none);
-            let Ok(bytes) = self.encode(&[r], false) else {
-                continue;
-            };
-            let Ok(mut tmp) = Self::decode(&bytes) else {
-                continue;
-            };
-            for nr in tmp.root().children().to_vec() {
-                tmp.transfer(nr, &mut self.dom, parent);
-                changes.push(Change::Create { r: nr, parent });
-                out.push(nr);
+            editable.push(r);
+            parents.push(parent);
+        }
+        if !editable.is_empty() {
+            if let Ok(bytes) = self.encode(&editable, false) {
+                if let Ok(mut tmp) = Self::decode(&bytes) {
+                    let children = tmp.root().children().to_vec();
+                    for (idx, nr) in children.into_iter().enumerate() {
+                        let parent = parents.get(idx).copied().unwrap_or_else(Ref::none);
+                        if self.exists(parent) {
+                            tmp.transfer(nr, &mut self.dom, parent);
+                            changes.push(Change::Create { r: nr, parent });
+                            out.push(nr);
+                        }
+                    }
+                }
             }
         }
         self.renew_script_guids(&out);

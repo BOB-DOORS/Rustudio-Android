@@ -1252,7 +1252,7 @@ impl CloudApi {
                     let s = get_str(&["action", "Action"]);
                     if s.is_empty() { "Edit".to_string() } else { s }
                 };
-                if subject_id != 0 || !name.is_empty() {
+                if subject_id != 0 {
                     out.push(UniverseCollaborator {
                         subject_type,
                         subject_id,
@@ -1510,6 +1510,9 @@ impl CloudApi {
                     let msg = parse_roblox_error_msg(&text)
                         .unwrap_or_else(|| format!("HTTP {status}: {}", text.trim()));
                     last_err = msg;
+                    if !matches!(status, 404 | 405 | 501) {
+                        break;
+                    }
                 }
                 Err(e) => {
                     last_err = e.to_string();
@@ -2103,7 +2106,7 @@ pub(crate) fn upload_place(
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::new("Place Publishing: completed operation has no valid revisionId"))?;
-    if operation.pointer("/response/isPublished").and_then(Value::as_bool) != Some(published) {
+    if operation.pointer("/response/isPublished").and_then(Value::as_bool).unwrap_or(false) != published {
         return Err(Error::new(format!(
             "Place Publishing: revision {version} did not confirm isPublished={published}"
         )));
@@ -2472,6 +2475,7 @@ impl PlaceCache {
             let mut new_place_name = None;
             if is_root
                 && !is_placeholder_place_name(exp_name)
+                && is_placeholder_place_name(&entry.origin.name)
                 && entry.origin.name != exp_name
             {
                 entry.origin.name = exp_name.to_string();

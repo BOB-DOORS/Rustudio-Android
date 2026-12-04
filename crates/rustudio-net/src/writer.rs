@@ -147,7 +147,9 @@ pub fn terrain(
                 if has_occ {
                     raw.push(run.occupancy);
                 }
-                if run.length > 1 {
+                if run.length > 1 && run.water > 0 {
+                    return Err("terrain water run cannot have length > 1".into());
+                } else if run.length > 1 {
                     raw.push((run.length - 1) as u8);
                 } else if run.water > 0 {
                     raw.push(0);
@@ -168,12 +170,26 @@ pub fn terrain(
     out.push(crate::replicator::packet_id::TERRAIN);
     put_reference(&mut out, id);
     if streaming {
-        out.push(0); // mode 0 = standard chunk update
+        out.push(chunks.first().and_then(|c| c.mode).unwrap_or(2));
     }
     out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     out.extend_from_slice(&compressed);
     Ok(out)
+}
+
+pub fn has_class(schema: &Schema, class: &str) -> bool {
+    schema.classes.iter().any(|c| c.name == class)
+}
+
+pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
+    match (class, name) {
+        ("Model", "Scale") => "ScaleFactor",
+        ("WeldConstraint", "Part0") => "Part0Internal",
+        ("WeldConstraint", "Part1") => "Part1Internal",
+        ("WeldConstraint", "Enabled") => "State",
+        _ => wire_name(name),
+    }
 }
 
 pub fn wire_name(name: &str) -> &str {
@@ -225,8 +241,8 @@ pub fn wire_name(name: &str) -> &str {
 fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
     use blake2::digest::{Update,VariableOutput};
     let bytes=match (ty,value) {
-        (0x06 | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
-        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes))=>Some(bytes.as_slice()),
+        (0x06 | 0x2e | 0x2f,PropValue::String(source))=>Some(source.as_bytes()),
+        (0x06 | 0x2e | 0x2f,PropValue::SharedString(bytes) | PropValue::BinaryString(bytes))=>Some(bytes.as_slice()),
         _=>None,
     };
     if let Some(bytes)=bytes {
@@ -596,16 +612,12 @@ pub fn create_partial_with(
     let mut skipped=Vec::new();
     for (name,value) in props {
         let find=|n: &str| cls.props.iter().enumerate().find(|(_,p)| p.name==n);
-        let Some((pi,prop))=find(wire_name(name)).or_else(|| find(name)) else {
+        let Some((pi,prop))=find(wire_name_for(class, name)).or_else(|| find(name)) else {
             skipped.push((name.clone(),format!("{class}.{name} is not replicated by this server")));
             continue;
         };
         if pi>=255 {skipped.push((name.clone(),"Property index exceeds protocol range".into()));continue;}
-        // Any Ref-typed property in a NewObject, nil included, resets the
-        // session (0x104); as a property change after the create it is
-        // applied (live probes on a test place, 2026-11-21). Callers send
-        // references that way (live_sync defers them past every create).
-        if prop.ty==0x1c {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
+        if matches!(prop.ty, 0x1c | 0x45) {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
         let value=match prepare_value(prop.ty,value) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
         if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
@@ -642,7 +654,7 @@ pub fn create_partial_with(
     for (_,_,value,_) in encoded.iter().filter(|(_,ty,_,_)| *ty==0x06).chain(encoded.iter().filter(|(_,ty,_,_)| *ty!=0x06)) {
         append_shared(&mut out,value,sent);
     }
-    put_reference(&mut out, parent);
+    if parent == 0 { out.push(0); } else { put_reference(&mut out, parent); }
     out.push(0);
     Ok((out, skipped))
 }

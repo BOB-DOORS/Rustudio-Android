@@ -764,7 +764,10 @@ pub fn is_a(class: &str, base: &str) -> bool {
         Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
         // Classes newer than the reflection database (UIBlur,
         // ParticleEmitter2D…): the API dump's hierarchy.
-        None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
+        None => {
+            crate::api::get().is_some_and(|a| a.is_a(class, base))
+                || (matches!(base, "Instance" | "Object") && crate::mech::DATAMODEL_SERVICES.contains(&class))
+        }
     };
     CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
     v

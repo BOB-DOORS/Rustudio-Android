@@ -4123,7 +4123,7 @@ impl Editor {
                 "Snap off".into()
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps.max(0.0))).color(theme::current().text_dim));
+                ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
             });
         });
     }
@@ -5881,8 +5881,16 @@ impl RustudioApp {
         // phone, where no pointer hovers, a still editor's few frames a
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
-        // Periodic idle wakeups (e.g. 100 ms plugin idle poll) are not active frame pacing.
-        ed.fps = ed.fps_counter.record(now);
+        const IDLE_PAUSE_S: f32 = 0.25;
+        let continuous = ed.game.play.is_some() || ctx.requested_repaint_last_pass();
+        let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
+        if dt > 0.0 && !is_idle_gap && dt < 2.0 {
+            let prev_dt = if ed.fps > 0.5 { 1.0 / ed.fps } else { dt };
+            let avg_dt = prev_dt * 0.85 + dt * 0.15;
+            ed.fps = if avg_dt > 0.0 { 1.0 / avg_dt } else { 0.0 };
+        } else if is_idle_gap {
+            ed.fps = 0.0;
+        }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
         ed.flush_output_changes();
@@ -7090,8 +7098,8 @@ impl RustudioApp {
             || ed.asset_picker.busy()
         {
             ctx.request_repaint();
-        } else if ed.fps_counter.in_window_len() > 1 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else if ed.fps >= 0.5 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
         // Text copied this frame goes to the system clipboard too; a long
         // press on a text field has its Cut / Copy / Paste menu.

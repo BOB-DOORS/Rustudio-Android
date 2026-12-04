@@ -1060,16 +1060,11 @@ impl PluginHost {
                 w.listening.contains(&rs).then_some(rs)
             });
         if let Some(rs) = rs_listening {
-            // Use fire_bare in Edit mode so Play-only native Animator/Tween hooks
-            // (domains::anim::hook_after) are not queued on every Edit plugin tick.
-            if rendering {
-                e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
-                e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
-            }
-            e.rt.fire_bare(rs, "PreAnimation", vec![Value::Number(dt)]);
-            e.rt.fire_bare(rs, "PreSimulation", vec![Value::Number(dt)]);
-            e.rt.fire_bare(rs, "PostSimulation", vec![Value::Number(dt)]);
             e.rt.fire_bare(rs, "Heartbeat", vec![Value::Number(dt)]);
+            if rendering {
+                e.rt.fire_bare(rs, "RenderStepped", vec![Value::Number(dt)]);
+                e.rt.fire_bare(rs, "PreRender", vec![Value::Number(dt)]);
+            }
         }
         e.rt.step(dt);
         if !pending_triggers.is_empty() {

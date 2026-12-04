@@ -24,11 +24,13 @@
 
 pub mod bridge;
 mod exec;
+mod exec_extra;
 pub mod project_apply;
 pub mod server;
 pub mod sessions;
 pub mod settings;
 pub mod tools;
+pub mod tools_extra;
 pub mod tree;
 pub mod tunnel;
 pub mod ui;

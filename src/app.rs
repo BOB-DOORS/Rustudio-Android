@@ -4909,8 +4909,8 @@ impl TabViewer for Viewer<'_> {
         self.ed.ui.dock_moves.push(if self.window.is_some() { DockMove::DockBack(*tab) } else { DockMove::PopOut(*tab) });
     }
 
-    fn show_minimize_button(&self, tab: &Tab) -> bool {
-        !matches!(*tab, Tab::Viewport | Tab::Subplace(_))
+    fn show_minimize_button(&self, _tab: &Tab) -> bool {
+        false
     }
 
     fn on_minimize(&mut self, tab: &mut Tab) {
@@ -7464,6 +7464,7 @@ impl RustudioApp {
         self.ed.game.touch.zones.direct_drag.extend_from_slice(&self.ed.mobile_drag_rects);
 
         let ed = &mut self.ed;
+        ed.anim_and_avatar_windows_ui(ctx);
         ed.plugins_ui(ctx);
         ed.user_screenshot_tick(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);

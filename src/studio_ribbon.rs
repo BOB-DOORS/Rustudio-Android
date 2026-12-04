@@ -244,7 +244,7 @@ impl Editor {
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
         let pal = theme::current();
         let mode = self.game.play.as_ref().map(|p| p.mode);
-        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 24.0), Sense::hover());
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.0), 30.0), Sense::hover());
         let full = row_rect;
         let compact_right = full.width() < 980.0;
 

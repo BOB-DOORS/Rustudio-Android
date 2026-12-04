@@ -393,6 +393,34 @@ jobs:
                       f"{{{ANDROID_NS}}}foregroundServiceType": "dataSync",
                   })
 
+              # 5. Enable Android Freeform / Multi-Window / Vivo Funtouch OS 15 Small Window support
+              a_value = f"{{{ANDROID_NS}}}value"
+              app_el.attrib[f"{{{ANDROID_NS}}}resizeableActivity"] = "true"
+              def ensure_meta(parent, key, val):
+                  for m in parent.findall("meta-data"):
+                      if m.attrib.get(a_name) == key:
+                          m.attrib[a_value] = val
+                          return
+                  ET.SubElement(parent, "meta-data", {a_name: key, a_value: val})
+              ensure_meta(app_el, "android.allow_multiple_resumed_activities", "true")
+              ensure_meta(app_el, "android.max_aspect", "2.4")
+              ensure_meta(app_el, "vivo_multiwindow", "true")
+              for act in app_el.findall("activity"):
+                  if act.attrib.get(a_name) == "com.logosforgestudios.rustudio.RustudioActivity":
+                      act.attrib[f"{{{ANDROID_NS}}}resizeableActivity"] = "true"
+                      act.attrib[f"{{{ANDROID_NS}}}screenOrientation"] = "fullUser"
+                      act.attrib[f"{{{ANDROID_NS}}}supportsPictureInPicture"] = "false"
+                      ensure_meta(act, "WindowManagerPreference:FreeformWindowSize", "maximize")
+                      ensure_meta(act, "WindowManagerPreference:FreeformWindowOrientation", "landscape")
+                      if act.find("layout") is None:
+                          ET.SubElement(act, "layout", {
+                              f"{{{ANDROID_NS}}}defaultWidth": "640dp",
+                              f"{{{ANDROID_NS}}}defaultHeight": "420dp",
+                              f"{{{ANDROID_NS}}}minWidth": "320dp",
+                              f"{{{ANDROID_NS}}}minHeight": "240dp",
+                              f"{{{ANDROID_NS}}}gravity": "center",
+                          })
+
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYMANIFEST
           java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk

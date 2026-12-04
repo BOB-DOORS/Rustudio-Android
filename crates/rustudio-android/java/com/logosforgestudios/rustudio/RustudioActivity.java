@@ -21,6 +21,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -141,8 +142,13 @@ public class RustudioActivity extends NativeActivity {
         int darkBg = 0xFF1C1E22;
         w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
                 | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
-        w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
-                | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        boolean inMultiWindow = Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode();
+        w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        if (inMultiWindow) {
+            w.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        } else {
+            w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        }
         // Prevent Android from panning the NativeActivity window upward off-screen
         // on API 30+ where WindowInsets.Type.ime reports keyboard height accurately.
         // On API 26-29, leave default resize behavior so system window insets report IME height.
@@ -705,6 +711,7 @@ public class RustudioActivity extends NativeActivity {
         exitHarvester.setPriority(Thread.MIN_PRIORITY);
         exitHarvester.start();
         super.onCreate(savedInstanceState);
+        syncOrientationForWindowMode();
         applyDarkFullscreenWindow();
         unlockMaxRefreshRate();
         imeView = new ImeProxyView(this);
@@ -1496,6 +1503,29 @@ public class RustudioActivity extends NativeActivity {
             releaseHardwareMouseCapture(true);
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    private void syncOrientationForWindowMode() {
+        boolean inMultiWindow = Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode();
+        super.setRequestedOrientation(inMultiWindow
+                ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    @Override
+    public void setRequestedOrientation(int requestedOrientation) {
+        if (Build.VERSION.SDK_INT >= 24 && isInMultiWindowMode()) {
+            super.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            return;
+        }
+        super.setRequestedOrientation(requestedOrientation);
+    }
+
+    @Override
+    public void onMultiWindowModeChanged(boolean isInMultiWindowMode, Configuration newConfig) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
+        syncOrientationForWindowMode();
+        applyDarkFullscreenWindow();
     }
 
     @Override

@@ -7938,6 +7938,423 @@ impl Editor {
     }
 }
 
+impl Editor {
+    pub(crate) fn mcp_anim_rig_ref(&self) -> Option<Ref> {
+        self.ui.anim.rig_ref
+    }
+
+    pub(crate) fn mcp_anim_clip_ref(&self) -> Option<Ref> {
+        self.ui.anim.clip_ref
+    }
+
+    pub(crate) fn mcp_anim_fps(&self) -> u32 {
+        self.ui.anim.fps
+    }
+
+    pub(crate) fn mcp_anim_time(&self) -> f32 {
+        self.ui.anim.time
+    }
+
+    /// MCP: Discover all rigs in the DataModel (Models containing Motor6D/Bone joints).
+    pub(crate) fn mcp_anim_list_rigs(&self) -> serde_json::Value {
+        let mut rigs = Vec::new();
+        let root = self.game.doc.dom.root_ref();
+        for inst in self.game.doc.dom.descendants_of(root) {
+            if inst.class.as_str() != "Model" {
+                continue;
+            }
+            let r = inst.referent();
+            let joints = rig_joints(&self.game.doc, r);
+            if joints.is_empty() {
+                continue;
+            }
+            let path = crate::mcp::tree::path(&self.game.doc, r);
+            let joint_names: Vec<String> = joints.iter().map(|j| j.part1_name.clone()).collect();
+            rigs.push(serde_json::json!({
+                "path": path,
+                "name": inst.name,
+                "joint_count": joints.len(),
+                "joints": joint_names,
+                "is_active": self.ui.anim.rig_ref == Some(r),
+            }));
+        }
+        serde_json::json!({ "rigs": rigs, "count": rigs.len() })
+    }
+
+    /// MCP: List all Motor6D/Bone joints of a rig.
+    pub(crate) fn mcp_anim_list_joints(&mut self, rig_r: Ref) -> serde_json::Value {
+        let joints = self.anim_cached_joints(rig_r);
+        let list: Vec<serde_json::Value> = joints
+            .iter()
+            .map(|j| {
+                serde_json::json!({
+                    "motor": j.motor_name,
+                    "part0": j.part0_name,
+                    "part1": j.part1_name,
+                    "is_bone": j.is_bone,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "joints": list,
+            "count": list.len(),
+        })
+    }
+
+    /// MCP: List all KeyframeSequence / CurveAnimation clips in the place or under a rig.
+    pub(crate) fn mcp_anim_list_clips(&self, scope: Option<Ref>) -> serde_json::Value {
+        let root = scope.unwrap_or_else(|| self.game.doc.dom.root_ref());
+        let mut clips = Vec::new();
+        for inst in self.game.doc.dom.descendants_of(root) {
+            if matches!(inst.class.as_str(), "KeyframeSequence" | "CurveAnimation") {
+                let r = inst.referent();
+                let looped = matches!(self.game.doc.prop(r, "Loop"), Some(Variant::Bool(true)));
+                clips.push(serde_json::json!({
+                    "path": crate::mcp::tree::path(&self.game.doc, r),
+                    "name": inst.name,
+                    "class": inst.class.as_str(),
+                    "loop": looped,
+                    "is_active": self.ui.anim.clip_ref == Some(r),
+                }));
+            }
+        }
+        serde_json::json!({ "clips": clips, "count": clips.len() })
+    }
+
+    /// MCP: Bind RuANIMATOR to a rig and/or clip and apply the live pose preview.
+    pub(crate) fn mcp_anim_select(&mut self, rig_r: Option<Ref>, clip_r: Option<Ref>) -> serde_json::Value {
+        if let Some(rr) = rig_r {
+            if self.ui.anim.rig_ref != Some(rr) {
+                self.stop_anim_preview();
+            }
+            self.ui.anim.rig_ref = Some(rr);
+            self.ui.anim.anim_open = true;
+        }
+        if let Some(cr) = clip_r {
+            self.ui.anim.clip_ref = Some(cr);
+            self.sync_timeline_to_clip(cr);
+            if let Some(Variant::Bool(l)) = self.game.doc.prop(cr, "Loop") {
+                self.ui.anim.looping = l;
+            }
+        }
+        if let (Some(rr), Some(cr)) = (self.ui.anim.rig_ref, self.ui.anim.clip_ref) {
+            if self.game.doc.exists(rr) && self.game.doc.exists(cr) {
+                self.apply_live_pose(rr, cr);
+            }
+        }
+        self.mcp_anim_get_state()
+    }
+
+    /// MCP: Create a new KeyframeSequence clip under rig.AnimSaves and bind it to RuANIMATOR.
+    pub(crate) fn mcp_anim_create_clip(&mut self, rig_r: Ref, name: &str, duration: f32, looped: bool, priority: Option<u32>) -> serde_json::Value {
+        let saves = self.game.doc.find_child(rig_r, "AnimSaves").unwrap_or_else(|| {
+            self.game.doc.insert(rig_r, InstanceBuilder::new("Folder").with_name("AnimSaves"))
+        });
+        let mut builder = InstanceBuilder::new("KeyframeSequence")
+            .with_name(name)
+            .with_property("Loop", Variant::Bool(looped));
+        if let Some(p) = priority {
+            builder = builder.with_property("Priority", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(p)));
+        }
+        let clip_r = self.game.doc.insert(saves, builder);
+        let _ = self.game.doc.insert(
+            clip_r,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Keyframe")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        self.ui.anim.rig_ref = Some(rig_r);
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = 0.0;
+        self.ui.anim.looping = looped;
+        self.ui.anim.timeline_length = duration.clamp(0.1, 120.0);
+        self.ui.anim.anim_open = true;
+        self.apply_live_pose(rig_r, clip_r);
+        serde_json::json!({
+            "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
+            "rig": crate::mcp::tree::path(&self.game.doc, rig_r),
+            "duration": self.ui.anim.timeline_length,
+            "loop": looped,
+        })
+    }
+
+    /// MCP: Return full RuANIMATOR state.
+    pub(crate) fn mcp_anim_get_state(&mut self) -> serde_json::Value {
+        let rig_path = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)).map(|r| crate::mcp::tree::path(&self.game.doc, r));
+        let clip_path = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).map(|r| crate::mcp::tree::path(&self.game.doc, r));
+        let kf_count = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).map(|cr| self.anim_cached_kfs(cr).len()).unwrap_or(0);
+        serde_json::json!({
+            "rig": rig_path,
+            "clip": clip_path,
+            "time": self.ui.anim.time,
+            "frame": (self.ui.anim.time * self.ui.anim.fps as f32).round() as i32,
+            "fps": self.ui.anim.fps,
+            "duration": self.ui.anim.timeline_length,
+            "playing": self.ui.anim.playing,
+            "looping": self.ui.anim.looping,
+            "speed": self.ui.anim.speed,
+            "ping_pong": self.ui.anim.ping_pong,
+            "keyframe_count": kf_count,
+        })
+    }
+
+    /// MCP: Seek playhead to exact time (seconds) and apply live pose to the active rig.
+    pub(crate) fn mcp_anim_set_time(&mut self, time: f32) -> Result<serde_json::Value, String> {
+        let rig_r = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active rig selected in RuANIMATOR (call anim_select_rig first)")?;
+        let clip_r = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)).ok_or("No active clip selected in RuANIMATOR (call anim_select_clip or anim_create_clip first)")?;
+        self.ui.anim.playing = false;
+        self.ui.anim.last_tick = None;
+        self.ui.anim.time = time.max(0.0);
+        if self.ui.anim.time > self.ui.anim.timeline_length {
+            self.ui.anim.timeline_length = self.ui.anim.time;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+        Ok(self.mcp_anim_get_state())
+    }
+
+    /// MCP: Control RuANIMATOR playback (play / pause / stop / loop / speed / fps).
+    pub(crate) fn mcp_anim_playback(&mut self, playing: Option<bool>, stop: bool, looping: Option<bool>, speed: Option<f32>, fps: Option<u32>) -> serde_json::Value {
+        if stop {
+            self.stop_anim_preview();
+            self.ui.anim.time = 0.0;
+        } else if let Some(p) = playing {
+            self.ui.anim.playing = p;
+            self.ui.anim.last_tick = if p { Some(Instant::now()) } else { None };
+        }
+        if let Some(l) = looping {
+            self.ui.anim.looping = l;
+            if let Some(cr) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) {
+                self.game.doc.set_props("Set Animation Loop", vec![(cr, ustr("Loop"), Variant::Bool(l))], None);
+            }
+        }
+        if let Some(s) = speed {
+            self.ui.anim.speed = s.clamp(0.05, 8.0);
+        }
+        if let Some(f) = fps {
+            self.ui.anim.fps = f.clamp(1, 240);
+        }
+        self.mcp_anim_get_state()
+    }
+
+    /// MCP: List all keyframes and their posed joints in a clip.
+    pub(crate) fn mcp_anim_list_keyframes(&mut self, clip_r: Ref) -> serde_json::Value {
+        let kfs = self.anim_cached_kfs(clip_r);
+        let list: Vec<serde_json::Value> = kfs
+            .iter()
+            .map(|k| {
+                let kf_name = self.game.doc.dom.get_by_ref(k.kf_ref).map(|i| i.name.clone()).unwrap_or_else(|| "Keyframe".into());
+                let poses: Vec<serde_json::Value> = k
+                    .poses
+                    .iter()
+                    .map(|(jname, pd)| {
+                        let (ry, rx, rz) = pd.xform.rot.to_euler(glam::EulerRot::YXZ);
+                        serde_json::json!({
+                            "joint": jname,
+                            "pos": [pd.xform.pos.x, pd.xform.pos.y, pd.xform.pos.z],
+                            "rot_deg": [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+                            "weight": pd.weight,
+                            "easing_style": format!("{:?}", pd.easing_style),
+                            "easing_direction": format!("{:?}", pd.easing_dir),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "time": k.time,
+                    "frame": (k.time * self.ui.anim.fps as f32).round() as i32,
+                    "name": kf_name,
+                    "pose_count": poses.len(),
+                    "poses": poses,
+                })
+            })
+            .collect();
+        serde_json::json!({ "keyframes": list, "count": list.len() })
+    }
+
+    /// MCP: Set one or more joint poses at a specific timestamp (or frame) in one atomic step,
+    /// building the exact Roblox Keyframe -> root Pose -> child Pose hierarchy and updating live preview.
+    pub(crate) fn mcp_anim_set_frame_poses(
+        &mut self,
+        rig_r: Ref,
+        clip_r: Ref,
+        time: f32,
+        poses: &[(String, [f32; 3], [f32; 3], Option<u32>, Option<u32>, Option<f32>)],
+    ) -> Result<serde_json::Value, String> {
+        let t = time.max(0.0);
+        let kf_r = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .and_then(|c| {
+                c.children().iter().copied().find(|&kr| {
+                    self.game.doc.dom.get_by_ref(kr).is_some_and(|ki| {
+                        ki.class.as_str() == "Keyframe"
+                            && match self.game.doc.prop(kr, "Time") {
+                                Some(Variant::Float32(kt)) => (kt - t).abs() < 0.002,
+                                Some(Variant::Float64(kt)) => (kt as f32 - t).abs() < 0.002,
+                                _ => false,
+                            }
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                self.game.doc.insert(
+                    clip_r,
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Keyframe")
+                        .with_property("Time", Variant::Float32(t)),
+                )
+            });
+
+        let joints = self.anim_cached_joints(rig_r);
+        let mut parent_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for j in joints.iter() {
+            if !j.part0_name.is_empty() && !j.part1_name.is_empty() {
+                parent_map.insert(j.part1_name.clone(), j.part0_name.clone());
+            }
+        }
+
+        let ensure_pose = |doc: &mut rustudio_core::doc::Document, joint_name: &str| -> Ref {
+            for inst in doc.dom.descendants_of(kf_r) {
+                if inst.class.as_str() == "Pose" && inst.name == joint_name {
+                    return inst.referent();
+                }
+            }
+            let mut chain = vec![joint_name.to_string()];
+            let mut cur = joint_name.to_string();
+            let mut guard = 0;
+            while let Some(par) = parent_map.get(&cur) {
+                if chain.contains(par) || guard > 32 {
+                    break;
+                }
+                chain.push(par.clone());
+                cur = par.clone();
+                guard += 1;
+            }
+            chain.reverse();
+            let mut parent_ref = kf_r;
+            for node_name in chain {
+                let existing = doc.dom.get_by_ref(parent_ref).and_then(|p| {
+                    p.children().iter().copied().find(|&c| {
+                        doc.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Pose" && ci.name == node_name)
+                    })
+                });
+                parent_ref = existing.unwrap_or_else(|| {
+                    doc.insert(
+                        parent_ref,
+                        InstanceBuilder::new("Pose")
+                            .with_name(&node_name)
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    )
+                });
+            }
+            parent_ref
+        };
+
+        let mut edits = Vec::new();
+        for (jname, pos, rot_deg, style, dir, weight) in poses {
+            let pose_r = ensure_pose(&mut self.game.doc, jname);
+            let rot = glam::Mat3::from_euler(
+                glam::EulerRot::YXZ,
+                rot_deg[1].to_radians(),
+                rot_deg[0].to_radians(),
+                rot_deg[2].to_radians(),
+            );
+            let xf = rustudio_core::math::Xform {
+                pos: glam::Vec3::new(pos[0], pos[1], pos[2]),
+                rot,
+            };
+            edits.push((pose_r, ustr("CFrame"), Variant::CFrame(xf.to_cframe())));
+            if let Some(w) = weight {
+                edits.push((pose_r, ustr("Weight"), Variant::Float32(*w)));
+            }
+            if let Some(es) = style {
+                edits.push((pose_r, ustr("EasingStyle"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*es))));
+            }
+            if let Some(ed) = dir {
+                edits.push((pose_r, ustr("EasingDirection"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*ed))));
+            }
+        }
+        if !edits.is_empty() {
+            self.game.doc.set_props("RuANIMATOR Set Frame Poses", edits, None);
+        }
+        self.ui.anim.rig_ref = Some(rig_r);
+        self.ui.anim.clip_ref = Some(clip_r);
+        self.ui.anim.time = t;
+        if t > self.ui.anim.timeline_length {
+            self.ui.anim.timeline_length = t;
+        }
+        self.apply_live_pose(rig_r, clip_r);
+        Ok(serde_json::json!({
+            "time": t,
+            "frame": (t * self.ui.anim.fps as f32).round() as i32,
+            "poses_written": poses.len(),
+            "keyframe_path": crate::mcp::tree::path(&self.game.doc, kf_r),
+        }))
+    }
+
+    /// MCP: Delete a keyframe at timestamp `time`.
+    pub(crate) fn mcp_anim_delete_keyframe(&mut self, clip_r: Ref, time: f32) -> Result<serde_json::Value, String> {
+        let target = self.game.doc.dom.get_by_ref(clip_r).and_then(|c| {
+            c.children().iter().copied().find(|&kr| {
+                self.game.doc.dom.get_by_ref(kr).is_some_and(|ki| {
+                    ki.class.as_str() == "Keyframe"
+                        && match self.game.doc.prop(kr, "Time") {
+                            Some(Variant::Float32(kt)) => (kt - time).abs() < 0.005,
+                            Some(Variant::Float64(kt)) => (kt as f32 - time).abs() < 0.005,
+                            _ => false,
+                        }
+                })
+            })
+        }).ok_or_else(|| format!("No keyframe found near time {time}"))?;
+        self.game.doc.remove(&[target]);
+        if let Some(rr) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
+            self.apply_live_pose(rr, clip_r);
+        }
+        Ok(serde_json::json!({ "deleted_time": time }))
+    }
+
+    /// MCP: Open RuANIMATOR's Roblox Publish Animation dialog for a clip.
+    pub(crate) fn mcp_anim_open_publish(&mut self, clip_r: Ref, title: Option<&str>) -> serde_json::Value {
+        self.ui.anim.clip_ref = Some(clip_r);
+        let clip_name = title
+            .map(str::to_string)
+            .or_else(|| self.game.doc.dom.get_by_ref(clip_r).map(|i| i.name.clone()))
+            .unwrap_or_else(|| "Animation".into());
+        self.ui.anim.publish = Some(PublishDialog {
+            asset_type: "Animation",
+            target_refs: vec![clip_r],
+            name: clip_name.clone(),
+            description: String::new(),
+            creator_group_id: None,
+            groups: Vec::new(),
+            groups_loading: false,
+            groups_rx: None,
+            status: PublishStatus::Idle,
+            rx: None,
+        });
+        serde_json::json!({
+            "opened_publish_dialog": true,
+            "clip": crate::mcp::tree::path(&self.game.doc, clip_r),
+            "title": clip_name,
+        })
+    }
+
+    /// MCP: Import a Roblox animation by numeric asset ID into RuANIMATOR.
+    pub(crate) fn mcp_anim_import_asset(&mut self, asset_id: u64, rig_r: Option<Ref>) -> serde_json::Value {
+        if let Some(rr) = rig_r {
+            self.ui.anim.rig_ref = Some(rr);
+        }
+        self.ui.anim.import_asset_input = asset_id.to_string();
+        self.start_import_animation();
+        serde_json::json!({
+            "import_started": true,
+            "asset_id": asset_id,
+            "status": self.ui.anim.import_status,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

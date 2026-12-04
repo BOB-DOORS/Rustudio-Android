@@ -128,30 +128,48 @@ pub struct Opened {
 enum SettingsTab {
     #[default]
     BasicInfo,
+    Permissions,
     Security,
     Avatar,
     World,
+    Monetization,
+    Places,
+    Localization,
+    Events,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 9] = [
         SettingsTab::BasicInfo,
+        SettingsTab::Permissions,
         SettingsTab::Security,
         SettingsTab::Avatar,
         SettingsTab::World,
+        SettingsTab::Monetization,
+        SettingsTab::Places,
+        SettingsTab::Localization,
+        SettingsTab::Events,
     ];
 
     fn label(self) -> &'static str {
         match self {
             SettingsTab::BasicInfo => "Basic Info",
+            SettingsTab::Permissions => "Permissions",
             SettingsTab::Security => "Security",
             SettingsTab::Avatar => "Avatar",
             SettingsTab::World => "World",
+            SettingsTab::Monetization => "Monetization",
+            SettingsTab::Places => "Places",
+            SettingsTab::Localization => "Localization",
+            SettingsTab::Events => "Events",
         }
     }
 }
 
 const PLAYABLE_DEVICES: [&str; 5] = ["Computer", "Phone", "Tablet", "Console", "VR"];
+const EVENT_CATEGORIES: [&str; 6] = [
+    "Content Update", "Live Event", "Challenge", "Social Hangout", "Season Launch", "Tournament",
+];
 
 #[derive(Default)]
 struct ExperienceSettingsState {
@@ -164,11 +182,36 @@ struct ExperienceSettingsState {
     status_msg: Option<String>,
     name: String,
     description: String,
+    genre: String,
     playable_devices: HashSet<String>,
+    // Permissions & Monetization
+    privacy_type: String,
+    allow_private_servers: bool,
+    private_server_price: i64,
+    is_for_sale: bool,
+    paid_access_price: i64,
+    is_copying_allowed: bool,
+    // Security
     studio_access_to_apis: bool,
     allow_third_party_sales: bool,
     allow_third_party_teleports: bool,
+    allow_mesh_texture_apis: bool,
+    // Avatar
     cloud_avatar_type: Option<u32>,
+    avatar_collision_type: String,
+    avatar_animation_type: String,
+    avatar_scale_type: String,
+    avatar_body_type: String,
+    // Localization
+    source_language: String,
+    // Experience Events draft form
+    new_event_title: String,
+    new_event_subtitle: String,
+    new_event_desc: String,
+    new_event_category: usize,
+    new_event_start_utc: String,
+    new_event_end_utc: String,
+    new_event_published: bool,
 }
 
 enum Msg {
@@ -877,6 +920,8 @@ fn project_recovery_modal_layout(screen: egui::Vec2) -> (f32, f32, bool) {
 }
 
 impl CloudUi {
+    pub fn has_live_session(&self) -> bool { self.live.is_some() }
+
     /// Whether any cloud window or blocking modal dialog is currently open.
     pub fn has_modal_open(&self) -> bool {
         self.open
@@ -2003,9 +2048,69 @@ impl Editor {
                                     .or_else(|| cfg.get("allowThirdPartyTeleports"))
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
+                                s.genre = cfg
+                                    .get("genre")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("All")
+                                    .to_string();
+                                s.privacy_type = cfg
+                                    .get("privacyType")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        if cfg.get("isFriendsOnly").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                            "Friends".to_string()
+                                        } else {
+                                            "Public".to_string()
+                                        }
+                                    });
+                                s.allow_private_servers = cfg
+                                    .get("allowPrivateServers")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.private_server_price = cfg
+                                    .get("privateServerPrice")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                s.is_for_sale = cfg
+                                    .get("isForSale")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.paid_access_price = cfg
+                                    .get("price")
+                                    .and_then(|v| v.as_i64())
+                                    .unwrap_or(0);
+                                s.is_copying_allowed = cfg
+                                    .get("isCopyingAllowed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.allow_mesh_texture_apis = cfg
+                                    .get("isMeshTextureApiAccessAllowed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
                                 s.cloud_avatar_type = cfg
                                     .get("universeAvatarType")
                                     .and_then(parse_universe_avatar_type);
+                                s.avatar_collision_type = cfg
+                                    .get("universeCollisionType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("OuterBox")
+                                    .to_string();
+                                s.avatar_animation_type = cfg
+                                    .get("universeAnimationType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("PlayerChoice")
+                                    .to_string();
+                                s.avatar_scale_type = cfg
+                                    .get("universeScaleType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("AllScales")
+                                    .to_string();
+                                s.avatar_body_type = cfg
+                                    .get("universeBodyType")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Standard")
+                                    .to_string();
                             }
                             Err(e) => {
                                 self.cloud.exp_settings.loaded_ok = false;
@@ -5686,16 +5791,63 @@ impl Editor {
         let root = self.game.doc.dom.root_ref();
         let is_playing = self.game.play.is_some();
         let doc_dirty = self.game.doc.dirty();
-        let http_ref = self.game.doc.find_child(root, "HttpService");
+        let find_service = |doc: &rustudio_core::doc::Document, cls: &str| -> Option<rbx_dom_weak::types::Ref> {
+            doc.dom.get_by_ref(root).and_then(|r| {
+                r.children()
+                    .iter()
+                    .copied()
+                    .find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == cls))
+            }).or_else(|| doc.find_child(root, cls))
+        };
+        let http_ref = find_service(&self.game.doc, "HttpService");
         let mut http_enabled = http_ref.is_some_and(|r| {
             matches!(
                 self.game.doc.prop(r, "HttpEnabled"),
                 Some(rbx_dom_weak::types::Variant::Bool(true))
             )
         });
+        let sss_ref = find_service(&self.game.doc, "ServerScriptService");
+        let mut load_string_enabled = sss_ref.is_some_and(|r| {
+            matches!(
+                self.game.doc.prop(r, "LoadStringEnabled"),
+                Some(rbx_dom_weak::types::Variant::Bool(true))
+            )
+        });
+        let ws_ref = find_service(&self.game.doc, "Workspace");
+        let mut ws_third_party_sales = ws_ref.is_some_and(|r| {
+            matches!(
+                self.game.doc.prop(r, "AllowThirdPartySales"),
+                Some(rbx_dom_weak::types::Variant::Bool(true))
+            )
+        });
+        let mut streaming_enabled = ws_ref.is_some_and(|r| {
+            matches!(
+                self.game.doc.prop(r, "StreamingEnabled"),
+                Some(rbx_dom_weak::types::Variant::Bool(true))
+            )
+        });
+        let mut fallen_parts_y = ws_ref
+            .map(|r| doc_f32(&self.game.doc, r, "FallenPartsDestroyHeight", -500.0))
+            .unwrap_or(-500.0);
+        let players_ref = find_service(&self.game.doc, "Players");
+        let mut char_auto_loads = players_ref.map_or(true, |r| {
+            !matches!(
+                self.game.doc.prop(r, "CharacterAutoLoads"),
+                Some(rbx_dom_weak::types::Variant::Bool(false))
+            )
+        });
+        let mut respawn_time = players_ref
+            .map(|r| doc_f32(&self.game.doc, r, "RespawnTime", 5.0))
+            .unwrap_or(5.0);
+        let loc_ref = find_service(&self.game.doc, "LocalizationService");
+        let mut auto_text_capture = loc_ref.is_some_and(|r| {
+            matches!(
+                self.game.doc.prop(r, "IsTextScraperRunning"),
+                Some(rbx_dom_weak::types::Variant::Bool(true))
+            )
+        });
         let cur_avatar = self.avatar_type();
-        let ws_ref = self.game.doc.find_child(root, "Workspace");
-        let sp_ref = self.game.doc.find_child(root, "StarterPlayer");
+        let sp_ref = find_service(&self.game.doc, "StarterPlayer");
         let mut gravity = ws_ref.map(|r| doc_f32(&self.game.doc, r, "Gravity", 196.2)).unwrap_or(196.2);
         let mut walk_speed = sp_ref
             .map(|r| doc_f32(&self.game.doc, r, "CharacterWalkSpeed", 16.0))
@@ -5706,9 +5858,27 @@ impl Editor {
         let mut jump_height = sp_ref
             .map(|r| doc_f32(&self.game.doc, r, "CharacterJumpHeight", 7.2))
             .unwrap_or(7.2);
+        let mut use_jump_power = sp_ref.map_or(true, |r| {
+            !matches!(
+                self.game.doc.prop(r, "CharacterUseJumpPower"),
+                Some(rbx_dom_weak::types::Variant::Bool(false))
+            )
+        });
+        let mut auto_jump = sp_ref.map_or(true, |r| {
+            !matches!(
+                self.game.doc.prop(r, "AutoJumpEnabled"),
+                Some(rbx_dom_weak::types::Variant::Bool(false))
+            )
+        });
         let mut max_slope = sp_ref
             .map(|r| doc_f32(&self.game.doc, r, "CharacterMaxSlopeAngle", 89.0))
             .unwrap_or(89.0);
+        let mut cam_max_zoom = sp_ref
+            .map(|r| doc_f32(&self.game.doc, r, "CameraMaxZoomDistance", 400.0))
+            .unwrap_or(400.0);
+        let mut cam_min_zoom = sp_ref
+            .map(|r| doc_f32(&self.game.doc, r, "CameraMinZoomDistance", 0.5))
+            .unwrap_or(0.5);
 
         let mut open = true;
         let mut close_requested = false;
@@ -5716,10 +5886,16 @@ impl Editor {
         let mut open_recovery_from_settings = false;
         let mut reload_cfg = false;
         let mut save_basic_info = false;
+        let mut save_permissions = false;
         let mut save_security_api = false;
+        let mut save_monetization = false;
         let mut set_http_enabled: Option<bool> = None;
+        let mut set_local_bool: Option<(&'static str, &'static str, &'static str, bool)> = None;
         let mut set_avatar: Option<u32> = None;
         let mut world_edit: Option<(&'static str, rbx_dom_weak::types::Ref, &'static str, f32)> = None;
+        let mut save_event_clicked = false;
+        let mut delete_event_ref: Option<rbx_dom_weak::types::Ref> = None;
+        let mut toggle_event_pub: Option<(rbx_dom_weak::types::Ref, bool)> = None;
 
         let screen = ctx.content_rect();
         let win_w = (screen.width() - 32.0).clamp(320.0, 640.0);
@@ -6070,23 +6246,111 @@ impl Editor {
                                             ui.add_space(4.0);
                                             ui.label(RichText::new("Local Place Security").strong().size(13.5));
                                             ui.add_space(4.0);
-                                            if ui
-                                                .add_enabled(
-                                                    !is_playing,
-                                                    egui::Checkbox::new(
-                                                        &mut http_enabled,
-                                                        "Allow HTTP Requests (HttpService.HttpEnabled)",
-                                                    ),
-                                                )
-                                                .changed()
-                                            {
-                                                set_http_enabled = Some(http_enabled);
-                                            }
+                                            egui::Frame::new()
+                                                .fill(pal.card)
+                                                .stroke(egui::Stroke::new(1.0, pal.border))
+                                                .corner_radius(6.0)
+                                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                                .show(ui, |ui| {
+                                                    ui.scope(|ui| {
+                                                        let w = &mut ui.style_mut().visuals.widgets;
+                                                        w.inactive.bg_stroke = egui::Stroke::new(1.5, pal.text_muted);
+                                                        w.inactive.bg_fill = pal.panel_alt;
+                                                        w.inactive.fg_stroke = egui::Stroke::new(2.0, pal.accent);
+                                                        w.hovered.bg_stroke = egui::Stroke::new(1.5, pal.accent);
+                                                        w.hovered.fg_stroke = egui::Stroke::new(2.0, pal.accent);
+                                                        w.active.bg_stroke = egui::Stroke::new(1.5, pal.accent);
+                                                        w.active.fg_stroke = egui::Stroke::new(2.0, pal.text_on_accent);
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_playing,
+                                                                egui::Checkbox::new(
+                                                                    &mut http_enabled,
+                                                                    RichText::new("Allow HTTP Requests (HttpService.HttpEnabled)")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                ),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            set_http_enabled = Some(http_enabled);
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_playing,
+                                                                egui::Checkbox::new(
+                                                                    &mut load_string_enabled,
+                                                                    RichText::new("Enable LoadString (ServerScriptService.LoadStringEnabled)")
+                                                                        .color(pal.text),
+                                                                ),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            set_local_bool = Some(("ServerScriptService.LoadStringEnabled", "ServerScriptService", "LoadStringEnabled", load_string_enabled));
+                                                        }
+                                                        ui.add_space(4.0);
+                                                        if ui
+                                                            .add_enabled(
+                                                                !is_playing,
+                                                                egui::Checkbox::new(
+                                                                    &mut ws_third_party_sales,
+                                                                    RichText::new("Allow Third Party Sales (Workspace.AllowThirdPartySales)")
+                                                                        .color(pal.text),
+                                                                ),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            set_local_bool = Some(("Workspace.AllowThirdPartySales", "Workspace", "AllowThirdPartySales", ws_third_party_sales));
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
                                             ui.label(
-                                                RichText::new("Saved with this place on HttpService.HttpEnabled (undoable).")
-                                                    .small()
-                                                    .color(theme::current().text_muted),
+                                                RichText::new(if http_enabled {
+                                                    "HttpService.HttpEnabled is ON (saved with place, active in Play/Run)."
+                                                } else {
+                                                    "HttpService.HttpEnabled is OFF (toggle above to allow HttpService:GetAsync / RequestAsync)."
+                                                })
+                                                .small()
+                                                .color(if http_enabled { pal.accent } else { theme::current().text_muted }),
                                             );
+                                        }
+                                        SettingsTab::Permissions => {
+                                            ui.label(RichText::new("Playability & Access").strong().size(14.0));
+                                            ui.add_space(6.0);
+                                            if effective_universe_id.is_some() {
+                                                ui.add_enabled_ui(!busy_cfg, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Playability");
+                                                        for (lbl, val) in [("Public", "Public"), ("Friends", "Friends"), ("Private", "Private")] {
+                                                            if ui.selectable_label(self.cloud.exp_settings.privacy_type == val, lbl).clicked() {
+                                                                self.cloud.exp_settings.privacy_type = val.to_string();
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    ui.checkbox(&mut self.cloud.exp_settings.is_copying_allowed, "Allow Copying (Uncopylocked)");
+                                                    ui.checkbox(&mut self.cloud.exp_settings.allow_private_servers, "Allow Private Servers");
+                                                    if self.cloud.exp_settings.allow_private_servers {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Private Server Price (Robux)");
+                                                            ui.add(egui::DragValue::new(&mut self.cloud.exp_settings.private_server_price).range(0..=100000));
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new("Click Save to push Permissions changes to Roblox.")
+                                                        .small()
+                                                        .color(theme::current().text_muted),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Open or publish this place to Roblox to configure experience playability and permissions.")
+                                                        .color(theme::current().text_muted),
+                                                );
+                                            }
                                         }
                                         SettingsTab::Avatar => {
                                             ui.label(RichText::new("Avatar Type").strong().size(14.0));
@@ -6248,6 +6512,57 @@ impl Editor {
                                                         ui.end_row();
                                                     });
                                             });
+                                                ui.add_space(6.0);
+                                                ui.add_enabled_ui(!is_playing, |ui| {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        if ui.add_enabled(sp_ref.is_some(), egui::Checkbox::new(&mut use_jump_power, "Use Jump Power")).changed() {
+                                                            set_local_bool = Some(("StarterPlayer.CharacterUseJumpPower", "StarterPlayer", "CharacterUseJumpPower", use_jump_power));
+                                                        }
+                                                        if ui.add_enabled(sp_ref.is_some(), egui::Checkbox::new(&mut auto_jump, "Auto Jump Enabled")).changed() {
+                                                            set_local_bool = Some(("StarterPlayer.AutoJumpEnabled", "StarterPlayer", "AutoJumpEnabled", auto_jump));
+                                                        }
+                                                        if ui.add_enabled(players_ref.is_some(), egui::Checkbox::new(&mut char_auto_loads, "Character Auto Loads")).changed() {
+                                                            set_local_bool = Some(("Players.CharacterAutoLoads", "Players", "CharacterAutoLoads", char_auto_loads));
+                                                        }
+                                                        if ui.add_enabled(ws_ref.is_some(), egui::Checkbox::new(&mut streaming_enabled, "Streaming Enabled")).changed() {
+                                                            set_local_bool = Some(("Workspace.StreamingEnabled", "Workspace", "StreamingEnabled", streaming_enabled));
+                                                        }
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    egui::Grid::new("exp_settings_world_extra")
+                                                        .num_columns(2)
+                                                        .spacing([14.0, 6.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label("FallenPartsDestroyHeight");
+                                                            if ui.add_enabled(ws_ref.is_some(), egui::DragValue::new(&mut fallen_parts_y).speed(5.0).range(-50000.0..=50000.0)).changed() {
+                                                                if let Some(ws) = ws_ref {
+                                                                    world_edit = Some(("Workspace.FallenPartsDestroyHeight", ws, "FallenPartsDestroyHeight", fallen_parts_y));
+                                                                }
+                                                            }
+                                                            ui.end_row();
+                                                            ui.label("RespawnTime (Players)");
+                                                            if ui.add_enabled(players_ref.is_some(), egui::DragValue::new(&mut respawn_time).speed(0.2).range(0.0..=120.0).suffix(" s")).changed() {
+                                                                if let Some(pl) = players_ref {
+                                                                    world_edit = Some(("Players.RespawnTime", pl, "RespawnTime", respawn_time));
+                                                                }
+                                                            }
+                                                            ui.end_row();
+                                                            ui.label("Camera Max Zoom Distance");
+                                                            if ui.add_enabled(sp_ref.is_some(), egui::DragValue::new(&mut cam_max_zoom).speed(2.0).range(0.5..=10000.0)).changed() {
+                                                                if let Some(sp) = sp_ref {
+                                                                    world_edit = Some(("StarterPlayer.CameraMaxZoomDistance", sp, "CameraMaxZoomDistance", cam_max_zoom));
+                                                                }
+                                                            }
+                                                            ui.end_row();
+                                                            ui.label("Camera Min Zoom Distance");
+                                                            if ui.add_enabled(sp_ref.is_some(), egui::DragValue::new(&mut cam_min_zoom).speed(0.1).range(0.5..=1000.0)).changed() {
+                                                                if let Some(sp) = sp_ref {
+                                                                    world_edit = Some(("StarterPlayer.CameraMinZoomDistance", sp, "CameraMinZoomDistance", cam_min_zoom));
+                                                                }
+                                                            }
+                                                            ui.end_row();
+                                                        });
+                                                });
                                             if ws_ref.is_none() || sp_ref.is_none() {
                                                 ui.add_space(4.0);
                                                 ui.label(
@@ -6256,6 +6571,189 @@ impl Editor {
                                                         .color(theme::current().warning),
                                                 );
                                             }
+                                        }
+                                        SettingsTab::Monetization => {
+                                            ui.label(RichText::new("Monetization").strong().size(14.0));
+                                            ui.add_space(6.0);
+                                            if effective_universe_id.is_some() {
+                                                ui.add_enabled_ui(!busy_cfg, |ui| {
+                                                    ui.checkbox(&mut self.cloud.exp_settings.is_for_sale, "Paid Access (Require Robux to play)");
+                                                    if self.cloud.exp_settings.is_for_sale {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Paid Access Price (Robux)");
+                                                            ui.add(egui::DragValue::new(&mut self.cloud.exp_settings.paid_access_price).range(25..=1000));
+                                                        });
+                                                    }
+                                                    ui.add_space(6.0);
+                                                    ui.checkbox(&mut self.cloud.exp_settings.allow_private_servers, "Allow Private Servers");
+                                                    if self.cloud.exp_settings.allow_private_servers {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label("Private Server Price (Robux)");
+                                                            ui.add(egui::DragValue::new(&mut self.cloud.exp_settings.private_server_price).range(0..=100000));
+                                                        });
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Developer Products & Passes are managed via Roblox Creator Hub or Open Cloud.")
+                                                        .small()
+                                                        .color(theme::current().text_muted),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Publish or open a Roblox experience to configure Paid Access and Private Servers.")
+                                                        .color(theme::current().text_muted),
+                                                );
+                                            }
+                                        }
+                                        SettingsTab::Places => {
+                                            ui.label(RichText::new("Experience Places").strong().size(14.0));
+                                            ui.add_space(6.0);
+                                            if let Some(o) = &origin {
+                                                ui.label(format!("Current Place: {} (Place ID {})", o.name, o.place_id));
+                                                ui.label(format!("Start Place ID: {}", o.root_place_id));
+                                                ui.label(format!("Universe ID: {}", o.universe_id));
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Local place (not linked to a Roblox Experience). Use File > Publish to Roblox to create one.")
+                                                        .color(theme::current().text_muted),
+                                                );
+                                            }
+                                        }
+                                        SettingsTab::Localization => {
+                                            ui.label(RichText::new("Localization").strong().size(14.0));
+                                            ui.add_space(6.0);
+                                            ui.add_enabled_ui(!is_playing, |ui| {
+                                                if ui.checkbox(&mut auto_text_capture, "Automatic Text Capture (LocalizationService.IsTextScraperRunning)").changed() {
+                                                    set_local_bool = Some(("LocalizationService.IsTextScraperRunning", "LocalizationService", "IsTextScraperRunning", auto_text_capture));
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Source Language");
+                                                if self.cloud.exp_settings.source_language.is_empty() {
+                                                    self.cloud.exp_settings.source_language = "en-us".to_string();
+                                                }
+                                                ui.add(egui::TextEdit::singleline(&mut self.cloud.exp_settings.source_language).desired_width(120.0));
+                                            });
+                                        }
+                                        SettingsTab::Events => {
+                                            ui.label(RichText::new("Experience Events").strong().size(14.0));
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                RichText::new("Create, edit, and schedule in-experience events (stored in ReplicatedStorage.ExperienceEvents so scripts can read them live).")
+                                                    .small()
+                                                    .color(theme::current().text_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            let rs_ref = find_service(&self.game.doc, "ReplicatedStorage");
+                                            let events_folder = rs_ref.and_then(|rs| self.game.doc.find_child(rs, "ExperienceEvents"));
+                                            let existing_events: Vec<(rbx_dom_weak::types::Ref, String, String, String, String, bool)> = events_folder
+                                                .and_then(|f| self.game.doc.dom.get_by_ref(f))
+                                                .map(|f| {
+                                                    f.children().iter().filter_map(|&c| {
+                                                        let inst = self.game.doc.dom.get_by_ref(c)?;
+                                                        let get_attr = |k: &str| -> String {
+                                                            match self.game.doc.prop(c, "Attributes") {
+                                                                Some(rbx_dom_weak::types::Variant::Attributes(a)) => match a.get(k) {
+                                                                    Some(rbx_dom_weak::types::Variant::String(s)) => s.clone(),
+                                                                    _ => String::new(),
+                                                                },
+                                                                _ => String::new(),
+                                                            }
+                                                        };
+                                                        let published = match self.game.doc.prop(c, "Attributes") {
+                                                            Some(rbx_dom_weak::types::Variant::Attributes(a)) => matches!(a.get("Published"), Some(rbx_dom_weak::types::Variant::Bool(true))),
+                                                            _ => false,
+                                                        };
+                                                        Some((c, inst.name.clone(), get_attr("Subtitle"), get_attr("Category"), get_attr("StartUtc"), published))
+                                                    }).collect()
+                                                })
+                                                .unwrap_or_default();
+
+                                            if existing_events.is_empty() {
+                                                ui.label(RichText::new("No experience events yet. Create one below.").small().color(theme::current().text_muted));
+                                            } else {
+                                                for (eref, title, subtitle, cat, start_utc, published) in &existing_events {
+                                                    egui::Frame::new()
+                                                        .fill(pal.card)
+                                                        .stroke(egui::Stroke::new(1.0, pal.border))
+                                                        .corner_radius(6.0)
+                                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.vertical(|ui| {
+                                                                    ui.label(RichText::new(title).strong());
+                                                                    let meta = format!(
+                                                                        "{}  •  {}{}",
+                                                                        if cat.is_empty() { "Event" } else { cat.as_str() },
+                                                                        if *published { "Published" } else { "Draft" },
+                                                                        if start_utc.is_empty() { String::new() } else { format!("  •  {start_utc}") }
+                                                                    );
+                                                                    ui.label(RichText::new(meta).small().color(theme::current().text_muted));
+                                                                    if !subtitle.is_empty() {
+                                                                        ui.label(RichText::new(subtitle).small());
+                                                                    }
+                                                                });
+                                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                    if ui.add_enabled(!is_playing, egui::Button::new("Delete")).clicked() {
+                                                                        delete_event_ref = Some(*eref);
+                                                                    }
+                                                                    if ui.add_enabled(!is_playing, egui::Button::new(if *published { "Unpublish" } else { "Publish" })).clicked() {
+                                                                        toggle_event_pub = Some((*eref, !*published));
+                                                                    }
+                                                                });
+                                                            });
+                                                        });
+                                                    ui.add_space(4.0);
+                                                }
+                                            }
+
+                                            ui.add_space(6.0);
+                                            ui.separator();
+                                            ui.add_space(6.0);
+                                            ui.label(RichText::new("Create / Edit Event").strong().size(13.0));
+                                            ui.add_space(4.0);
+                                            ui.add_enabled_ui(!is_playing, |ui| {
+                                                egui::Grid::new("exp_settings_new_event")
+                                                    .num_columns(2)
+                                                    .spacing([12.0, 6.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label("Title");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.cloud.exp_settings.new_event_title).hint_text("e.g. Summer Update Live!").desired_width(f32::INFINITY));
+                                                        ui.end_row();
+                                                        ui.label("Subtitle");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.cloud.exp_settings.new_event_subtitle).hint_text("Short teaser").desired_width(f32::INFINITY));
+                                                        ui.end_row();
+                                                        ui.label("Category");
+                                                        let cur_cat = EVENT_CATEGORIES.get(self.cloud.exp_settings.new_event_category).copied().unwrap_or(EVENT_CATEGORIES[0]);
+                                                        egui::ComboBox::from_id_salt("exp_event_cat")
+                                                            .selected_text(cur_cat)
+                                                            .show_ui(ui, |ui| {
+                                                                for (idx, c) in EVENT_CATEGORIES.iter().enumerate() {
+                                                                    ui.selectable_value(&mut self.cloud.exp_settings.new_event_category, idx, *c);
+                                                                }
+                                                            });
+                                                        ui.end_row();
+                                                        ui.label("Start (UTC)");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.cloud.exp_settings.new_event_start_utc).hint_text("2026-12-20T18:00:00Z").desired_width(f32::INFINITY));
+                                                        ui.end_row();
+                                                        ui.label("End (UTC)");
+                                                        ui.add(egui::TextEdit::singleline(&mut self.cloud.exp_settings.new_event_end_utc).hint_text("2026-12-27T18:00:00Z").desired_width(f32::INFINITY));
+                                                        ui.end_row();
+                                                        ui.label("Description");
+                                                        ui.add(egui::TextEdit::multiline(&mut self.cloud.exp_settings.new_event_desc).desired_rows(2).desired_width(f32::INFINITY));
+                                                        ui.end_row();
+                                                        ui.label("Status");
+                                                        ui.checkbox(&mut self.cloud.exp_settings.new_event_published, "Published (Active)");
+                                                        ui.end_row();
+                                                    });
+                                                ui.add_space(6.0);
+                                                let can_add = !self.cloud.exp_settings.new_event_title.trim().is_empty();
+                                                if ui.add_enabled(can_add, egui::Button::new("Add Experience Event")).clicked() {
+                                                    save_event_clicked = true;
+                                                }
+                                            });
                                         }
                                     }
                                 });
@@ -6301,15 +6799,12 @@ impl Editor {
                                     && !busy_cfg
                                     && !self.cloud.exp_settings.name.trim().is_empty()
                             }
-                            SettingsTab::Security => {
-                                if effective_universe_id.is_some() {
-                                    self.cloud.exp_settings.loaded_ok && !busy_cfg
-                                } else {
-                                    !is_playing
-                                }
+                            SettingsTab::Permissions | SettingsTab::Monetization => {
+                                effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok && !busy_cfg
                             }
+                            SettingsTab::Security => !busy_cfg && !is_playing,
                             SettingsTab::Avatar => !busy_cfg && !is_playing && sp_ref.is_some(),
-                            SettingsTab::World => !is_playing,
+                            SettingsTab::World | SettingsTab::Places | SettingsTab::Localization | SettingsTab::Events => !is_playing,
                         };
                         let save_btn = egui::Button::new(
                             RichText::new("Save").strong().color(pal.text_on_accent),
@@ -6320,8 +6815,10 @@ impl Editor {
                         if ui.add_enabled(can_save, save_btn).clicked() {
                             match self.cloud.exp_settings.tab {
                                 SettingsTab::BasicInfo => save_basic_info = true,
+                                SettingsTab::Permissions => save_permissions = true,
+                                SettingsTab::Monetization => save_monetization = true,
                                 SettingsTab::Security => {
-                                    if effective_universe_id.is_some() {
+                                    if effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok {
                                         save_security_api = true;
                                     } else {
                                         close_requested = true;
@@ -6334,7 +6831,14 @@ impl Editor {
                                         close_requested = true;
                                     }
                                 }
-                                SettingsTab::World => close_requested = true,
+                                SettingsTab::World | SettingsTab::Places | SettingsTab::Localization => close_requested = true,
+                                SettingsTab::Events => {
+                                    if !self.cloud.exp_settings.new_event_title.trim().is_empty() {
+                                        save_event_clicked = true;
+                                    } else {
+                                        close_requested = true;
+                                    }
+                                }
                             }
                         }
 
@@ -6443,8 +6947,67 @@ impl Editor {
                 });
             }
         }
+        if save_permissions {
+            if let Some(u) = effective_universe_id {
+                let privacy = self.cloud.exp_settings.privacy_type.clone();
+                let patch = serde_json::json!({
+                    "privacyType": if privacy.is_empty() { "Public" } else { privacy.as_str() },
+                    "isFriendsOnly": privacy == "Friends",
+                    "isCopyingAllowed": self.cloud.exp_settings.is_copying_allowed,
+                    "allowPrivateServers": self.cloud.exp_settings.allow_private_servers,
+                    "privateServerPrice": self.cloud.exp_settings.private_server_price.max(0),
+                });
+                self.cloud.exp_settings.saving = true;
+                self.cloud.exp_settings.error = None;
+                self.cloud.exp_settings.status_msg = None;
+                let api = self.cloud.factory(self.game.account.shared_client());
+                self.cloud.spawn(api, move |a, tx| {
+                    let result = a
+                        .ok_or_else(|| "Sign in to save permissions to Roblox".to_owned())
+                        .and_then(|a| a.patch_universe_config(u, patch).map_err(|e| e.0));
+                    let _ = tx.send(Msg::UniverseConfigSaved {
+                        universe_id: u,
+                        root_place_id: 0,
+                        new_name: None,
+                        avatar_type: None,
+                        result,
+                    });
+                });
+            }
+        }
+        if save_monetization {
+            if let Some(u) = effective_universe_id {
+                let patch = serde_json::json!({
+                    "isForSale": self.cloud.exp_settings.is_for_sale,
+                    "price": if self.cloud.exp_settings.is_for_sale { self.cloud.exp_settings.paid_access_price.max(25) } else { 0 },
+                    "allowPrivateServers": self.cloud.exp_settings.allow_private_servers,
+                    "privateServerPrice": self.cloud.exp_settings.private_server_price.max(0),
+                });
+                self.cloud.exp_settings.saving = true;
+                self.cloud.exp_settings.error = None;
+                self.cloud.exp_settings.status_msg = None;
+                let api = self.cloud.factory(self.game.account.shared_client());
+                self.cloud.spawn(api, move |a, tx| {
+                    let result = a
+                        .ok_or_else(|| "Sign in to save monetization settings to Roblox".to_owned())
+                        .and_then(|a| a.patch_universe_config(u, patch).map_err(|e| e.0));
+                    let _ = tx.send(Msg::UniverseConfigSaved {
+                        universe_id: u,
+                        root_place_id: 0,
+                        new_name: None,
+                        avatar_type: None,
+                        result,
+                    });
+                });
+            }
+        }
         if let Some(enabled) = set_http_enabled {
-            let hs = self.game.doc.find_child(root, "HttpService").unwrap_or_else(|| {
+            let hs = self.game.doc.dom.get_by_ref(root).and_then(|r| {
+                r.children()
+                    .iter()
+                    .copied()
+                    .find(|&c| self.game.doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "HttpService"))
+            }).or_else(|| self.game.doc.find_child(root, "HttpService")).unwrap_or_else(|| {
                 self.game.doc.insert(
                     root,
                     rbx_dom_weak::InstanceBuilder::new("HttpService").with_name("HttpService"),
@@ -6459,6 +7022,90 @@ impl Editor {
                 )],
                 None,
             );
+            self.cloud.exp_settings.error = None;
+            self.cloud.exp_settings.status_msg = Some(if enabled {
+                "Allow HTTP Requests enabled (HttpService.HttpEnabled = true)".into()
+            } else {
+                "Allow HTTP Requests disabled (HttpService.HttpEnabled = false)".into()
+            });
+        }
+        if let Some((label, svc_class, prop_name, val)) = set_local_bool {
+            let svc = self.game.doc.dom.get_by_ref(root).and_then(|r| {
+                r.children()
+                    .iter()
+                    .copied()
+                    .find(|&c| self.game.doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == svc_class))
+            }).or_else(|| self.game.doc.find_child(root, svc_class)).unwrap_or_else(|| {
+                self.game.doc.insert(
+                    root,
+                    rbx_dom_weak::InstanceBuilder::new(svc_class).with_name(svc_class),
+                )
+            });
+            self.game.doc.set_props(
+                label,
+                vec![(
+                    svc,
+                    rbx_dom_weak::ustr(prop_name),
+                    rbx_dom_weak::types::Variant::Bool(val),
+                )],
+                None,
+            );
+            self.cloud.exp_settings.error = None;
+            self.cloud.exp_settings.status_msg = Some(format!("Updated {label} = {val}"));
+        }
+        if save_event_clicked {
+            let title = self.cloud.exp_settings.new_event_title.trim().to_string();
+            if !title.is_empty() {
+                let rs = self.game.doc.dom.get_by_ref(root).and_then(|r| {
+                    r.children().iter().copied().find(|&c| {
+                        self.game.doc.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "ReplicatedStorage")
+                    })
+                }).unwrap_or_else(|| {
+                    self.game.doc.insert(root, rbx_dom_weak::InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"))
+                });
+                let folder = self.game.doc.find_child(rs, "ExperienceEvents").unwrap_or_else(|| {
+                    self.game.doc.insert(rs, rbx_dom_weak::InstanceBuilder::new("Folder").with_name("ExperienceEvents"))
+                });
+                let mut attrs = rbx_dom_weak::types::Attributes::new();
+                attrs.insert("Title".into(), rbx_dom_weak::types::Variant::String(title.clone()));
+                attrs.insert("Subtitle".into(), rbx_dom_weak::types::Variant::String(self.cloud.exp_settings.new_event_subtitle.trim().to_string()));
+                attrs.insert("Description".into(), rbx_dom_weak::types::Variant::String(self.cloud.exp_settings.new_event_desc.trim().to_string()));
+                let cat = EVENT_CATEGORIES.get(self.cloud.exp_settings.new_event_category).copied().unwrap_or(EVENT_CATEGORIES[0]);
+                attrs.insert("Category".into(), rbx_dom_weak::types::Variant::String(cat.to_string()));
+                attrs.insert("StartUtc".into(), rbx_dom_weak::types::Variant::String(self.cloud.exp_settings.new_event_start_utc.trim().to_string()));
+                attrs.insert("EndUtc".into(), rbx_dom_weak::types::Variant::String(self.cloud.exp_settings.new_event_end_utc.trim().to_string()));
+                attrs.insert("Published".into(), rbx_dom_weak::types::Variant::Bool(self.cloud.exp_settings.new_event_published));
+                let ev_ref = self.game.doc.insert(
+                    folder,
+                    rbx_dom_weak::InstanceBuilder::new("Configuration").with_name(&title),
+                );
+                self.game.doc.set_props(
+                    "Add Experience Event",
+                    vec![(ev_ref, rbx_dom_weak::ustr("Attributes"), rbx_dom_weak::types::Variant::Attributes(attrs))],
+                    None,
+                );
+                self.cloud.exp_settings.new_event_title.clear();
+                self.cloud.exp_settings.new_event_subtitle.clear();
+                self.cloud.exp_settings.new_event_desc.clear();
+                self.cloud.exp_settings.status_msg = Some(format!("Added event \"{title}\""));
+            }
+        }
+        if let Some(eref) = delete_event_ref {
+            self.game.doc.remove(&[eref]);
+            self.cloud.exp_settings.status_msg = Some("Deleted experience event".into());
+        }
+        if let Some((eref, pub_flag)) = toggle_event_pub {
+            let mut attrs = match self.game.doc.prop(eref, "Attributes") {
+                Some(rbx_dom_weak::types::Variant::Attributes(a)) => a.clone(),
+                _ => rbx_dom_weak::types::Attributes::new(),
+            };
+            attrs.insert("Published".into(), rbx_dom_weak::types::Variant::Bool(pub_flag));
+            self.game.doc.set_props(
+                "Toggle Event Published",
+                vec![(eref, rbx_dom_weak::ustr("Attributes"), rbx_dom_weak::types::Variant::Attributes(attrs))],
+                None,
+            );
+            self.cloud.exp_settings.status_msg = Some(if pub_flag { "Event published".into() } else { "Event set to Draft".into() });
         }
         if let Some(v) = set_avatar {
             self.set_avatar_type(v);

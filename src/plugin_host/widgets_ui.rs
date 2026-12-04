@@ -494,6 +494,12 @@ impl PluginUi {
     /// shortcuts, camera keys, and Android soft keyboard follow this). Hidden
     /// shortcut-capture TextBoxes (e.g. 1x1 transparent focus sinks) return false
     /// while still receiving hardware keyboard events inside their Gui.
+    pub fn sync_camera_fov(&mut self, fov: f32) {
+        if let Some(sent) = self.cam_sent.as_mut() {
+            sent.2 = fov;
+        }
+    }
+
     pub fn has_text_focus(&self) -> bool {
         self.text_focus.is_some() || (self.core.focus.is_some() && self.core_text_focus_visible)
     }

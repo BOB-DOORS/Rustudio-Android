@@ -3596,8 +3596,40 @@ impl Editor {
     }
 
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
+        let mut cam_fov_edited: Option<f32> = None;
         for e in edits {
+            if let Edit::Prop(ref name, ref val) = e {
+                if name == "FieldOfView"
+                    && sel.iter().any(|&r| {
+                        self.game.doc.class_of(r).as_deref() == Some("Camera")
+                    })
+                {
+                    let fov = match val {
+                        Variant::Float32(f) => Some(*f),
+                        Variant::Float64(f) => Some(*f as f32),
+                        Variant::Int32(n) => Some(*n as f32),
+                        _ => None,
+                    };
+                    if let Some(f) = fov.filter(|f| f.is_finite()) {
+                        cam_fov_edited = Some(f.clamp(1.0, 120.0));
+                    }
+                }
+            }
             apply_prop_edit_doc(&mut self.game.doc, sel, first, e);
+        }
+        if let Some(fov) = cam_fov_edited {
+            // Sync Workspace.CurrentCamera (or Workspace/Camera) FieldOfView live to the viewport camera.
+            let is_current_cam = self.game.doc.workspace().is_some_and(|ws| {
+                let current = match self.game.doc.prop(ws, "CurrentCamera") {
+                    Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                    _ => self.game.doc.find_child(ws, "Camera"),
+                };
+                current.is_some_and(|c| sel.contains(&c))
+            });
+            if is_current_cam {
+                self.game.cam.fov_deg = fov;
+                self.plugin_ui.sync_camera_fov(fov);
+            }
         }
     }
 }

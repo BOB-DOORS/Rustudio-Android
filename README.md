@@ -15,7 +15,7 @@ Roblox places, press Play and run them with real Luau, physics, characters,
 touch controls, and GUIs, directly on your Android device.
 
 
-Rustudio is very much a beta/prototype on Android, but provides a portable Roblox Studio experience in your pocket.
+Studio is very much a beta/prototype on Android, but provides a portable Roblox Studio experience in your pocket.
 
 ![Editing a place in Studio on Android](docs/images/android-editor.jpg)
 

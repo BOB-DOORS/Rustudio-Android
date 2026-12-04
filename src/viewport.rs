@@ -1347,6 +1347,14 @@ impl Editor {
         rect
     }
 
+    fn is_on_viewport_overlay(&self, ctx: &egui::Context, p: Pos2) -> bool {
+        self.mobile_window_rects.iter().any(|r| r.contains(p))
+            || self.ui.collapsed_toolbar_rects.iter().any(|r| r.contains(p))
+            || self.game.touch.zones.virtual_mouse_pad.is_some_and(|r| r.contains(p))
+            || self.game.touch.zones.virtual_mouse_pill.is_some_and(|r| r.contains(p))
+            || ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
+    }
+
     pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
         // (a game TextBox typed into under the soft keyboard: the view slides up to show it)
@@ -1365,22 +1373,12 @@ impl Editor {
         let modal_open = rustudio_engine::touch_input::is_modal_open()
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
-        let mobile_window_rects = self.mobile_window_rects.clone();
-        let vm_pad_rect = self.game.touch.zones.virtual_mouse_pad;
-        let vm_pill_rect = self.game.touch.zones.virtual_mouse_pill;
-        let overlay_ctx = ctx.clone();
-        let is_on_overlay = move |p: Pos2| -> bool {
-            mobile_window_rects.iter().any(|r| r.contains(p))
-                || vm_pad_rect.is_some_and(|r| r.contains(p))
-                || vm_pill_rect.is_some_and(|r| r.contains(p))
-                || overlay_ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background)
-        };
         let press_started_on_overlay = ctx
             .input(|i| i.pointer.press_origin())
-            .is_some_and(&is_on_overlay);
+            .is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
         let hover_on_overlay = ctx
             .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
-            .is_some_and(&is_on_overlay);
+            .is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
         let active_viewport_drag = self.drag.is_some()
             || self.part_drag.is_some()
             || self.marquee.is_some()
@@ -1433,7 +1431,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -1447,8 +1445,15 @@ impl Editor {
         if !driving && !modal_open && !press_started_on_overlay && !ui_pointer && !ui_scrolling && (!hover_on_overlay || self.game.look_grab.is_some()) && (!over_selector || self.game.look_grab.is_some()) {
             // Camera look (mouse RMB drag, virtual mouse RMB drag, and Android touch Mode::Look)
             // must ALWAYS remain available even while a plugin like Eclipse Animator is active.
-            let allow_look = self.game.look_grab.is_some()
-                || !(self.ui.show_gui && self.plugin_ui.core_pointer_over_sink());
+            let core_hit_pos = ctx.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .or_else(|| i.pointer.interact_pos())
+                    .or_else(|| i.pointer.hover_pos())
+            });
+            let over_core_gui = self.ui.show_gui
+                && core_hit_pos.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p));
+            let allow_look = self.game.look_grab.is_some() || !over_core_gui;
             if allow_look {
                 let look = self.game.update_look_grab(&ctx, &resp, delta);
                 if let Some(d) = look {
@@ -1463,7 +1468,7 @@ impl Editor {
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
-            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !(self.ui.show_gui && self.plugin_ui.core_pointer_over_sink()) {
+            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui && !self.plugins.active_plugin_exclusive_mouse() {
                 self.game.cam.orbit(delta.x, delta.y);
             }
         }
@@ -1501,7 +1506,7 @@ impl Editor {
                     // even if the thumb drifted onto a side/bottom panel or floating window.
                     // Never skip joystick touches for ScreenGui elements or resize handles beneath it.
                     let owns_joy = self.editor_joystick.active_touch() == Some(tid);
-                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || is_on_overlay(pos)) {
+                    if !owns_joy && (self.game.touch.is_ui_touch(tid) || self.is_on_viewport_overlay(&ctx, pos)) {
                         continue;
                     }
                     let _ = self.editor_joystick.handle_touch(tid, phase, pos, rect, driving, &joystick_cfg);
@@ -1539,7 +1544,7 @@ impl Editor {
         if !modal_open && !press_started_on_overlay && !self.editor_joystick.is_active() && !self.game.touch.any_ui_touch() && !ui_scrolling {
         if let Some(mt) = ctx.input(|i| i.multi_touch()) {
             self.touch_look.on_multi_touch(mt.num_touches);
-            let on_view = rect.contains(mt.center_pos) && !is_on_overlay(mt.center_pos);
+            let on_view = rect.contains(mt.center_pos) && !self.is_on_viewport_overlay(&ctx, mt.center_pos);
             if on_view && mt.num_touches == 2 {
                 let notches = mt.zoom_delta.max(1e-3).ln() / std::f32::consts::LN_2 * mech::PINCH_NOTCHES_PER_DOUBLING;
                 if driving {
@@ -1665,7 +1670,16 @@ impl Editor {
                 .terrain_ed
                 .tool
                 .is_some_and(|t| t != crate::terrain_editor::Tool::Clear);
-        let handles = if !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
+        let plugin_owns_viewport = !driving && self.plugins.active_plugin_exclusive_mouse();
+        if plugin_owns_viewport {
+            self.marquee = None;
+            self.drag = None;
+            self.part_drag = None;
+        }
+        let pre_interaction_rev = self.game.doc.revision;
+        let pre_interaction_cam = (self.game.cam.pos, self.game.cam.yaw, self.game.cam.pitch);
+        let handles_computed = !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary));
+        let handles = if handles_computed {
             self.handles(rect)
         } else {
             Vec::new()
@@ -1698,13 +1712,14 @@ impl Editor {
             let mut ui = Vec::with_capacity(
                 (if game { 8 } else { 0 })
                     + usize::from(joystick_zone.is_some())
-                    + if driving { self.mobile_window_rects.len() } else { 0 },
+                    + if driving { self.mobile_window_rects.len() } else { self.ui.collapsed_toolbar_rects.len() },
             );
             if let Some(jr) = joystick_zone {
                 ui.push(jr);
             }
-            if driving {
-                ui.extend_from_slice(&self.mobile_window_rects);
+            ui.extend_from_slice(&self.mobile_window_rects);
+            if !driving {
+                ui.extend_from_slice(&self.ui.collapsed_toolbar_rects);
             }
             let mut direct_drag = std::mem::take(&mut self.game.touch.zones.direct_drag);
             if !driving {
@@ -1755,12 +1770,16 @@ impl Editor {
                     || self.drag.is_some()
                     || rustudio_engine::gui::share().adorn_hot
                     || { let _ch = rustudio_engine::gui::share_channel(1); rustudio_engine::gui::share().adorn_hot }
-                    || (!driving && self.ui.show_gui && self.plugin_ui.core_pointer_over_sink()),
+                    || (!driving
+                        && self.ui.show_gui
+                        && pointer.is_some_and(|p| self.plugin_ui.core_pointer_over_interactive_or_opaque(p)))
+                    || (!driving
+                        && !self.plugins.is_idle()
+                        && pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p))),
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving
-                    && self.plugins.active_plugin_exclusive_mouse()
-                    && pointer.is_some_and(|p| self.plugin_touch_hits_3d_target(rect, p)),
+                    && self.plugins.active_plugin_exclusive_mouse(),
                 virtual_mouse_pad: self.game.touch.zones.virtual_mouse_pad,
                 virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,
@@ -1780,7 +1799,7 @@ impl Editor {
             .input(|i| i.pointer.press_origin())
             .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
-        let pointer_on_overlay = pointer.is_some_and(&is_on_overlay);
+        let pointer_on_overlay = pointer.is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -1983,8 +2002,8 @@ impl Editor {
         };
 
         // -------------------------------------------------- select & gizmo
-        let primary_drag = resp.dragged_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
-        if resp.drag_started_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        let primary_drag = resp.dragged_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
+        if resp.drag_started_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
                 // A handle takes the press even with Alt held (Alt = scale all axes).
@@ -2050,7 +2069,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        if resp.clicked_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             if let Some(p) = pointer {
                 if hover_handle.is_none() && self.handle_at(rect, &handles, p).is_none() {
                     // A GUI object under the cursor is picked first, as in Studio.
@@ -2079,7 +2098,7 @@ impl Editor {
             }
         }
 
-        if !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
+        if !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -2108,7 +2127,16 @@ impl Editor {
             self.hover_outline_refs.1 = refs;
         }
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() { Vec::new() } else { self.handles(rect) };
+        let handles = if self.part_drag.is_some() {
+            Vec::new()
+        } else if handles_computed
+            && self.game.doc.revision == pre_interaction_rev
+            && (self.game.cam.pos, self.game.cam.yaw, self.game.cam.pitch) == pre_interaction_cam
+        {
+            handles
+        } else {
+            self.handles(rect)
+        };
         // A grab point per handle: arrow/handle tips, and 45° along each ring
         // (where no other ring crosses it).
         self.gizmo_points = handles
@@ -2229,6 +2257,15 @@ impl Editor {
             self.draw_gui_selection_overlay(&painter, rect);
             self.draw_gui_quick_actions_bar(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
+            if self.ui.ribbon_collapsed {
+                let toolbar_rects = self.collapsed_viewport_toolbar(&ctx, rect, joystick_zone, native_view_selector);
+                self.game.touch.zones.ui.extend_from_slice(&toolbar_rects);
+                self.ui.collapsed_toolbar_rects = toolbar_rects;
+            } else {
+                self.ui.collapsed_toolbar_rects.clear();
+            }
+        } else {
+            self.ui.collapsed_toolbar_rects.clear();
         }
         // Draw floating left-side virtual joystick AFTER StarterGui, 2D GUI selection
         // overlay, and drag hotkeys so StarterGui elements never paint over it.
@@ -2619,6 +2656,7 @@ impl Editor {
         if self.ui.anim.anim_open {
             self.draw_rig_skeleton_overlay(painter, rect);
         }
+        self.draw_smart_bones_overlay(painter, rect);
     }
 
     /// Releasing the box keeps what it held (with Shift / Ctrl, added to
@@ -2729,7 +2767,18 @@ impl Editor {
             let text = format!("{}: {:+.2}{unit}", drag.handle.tool.label(), drag.amount);
             let galley = p.layout_no_wrap(text, egui::FontId::proportional(13.0), pal.text);
             let pad = Vec2::new(8.0, 4.0);
-            let pill = Rect::from_min_size(rect.min + Vec2::splat(10.0), galley.size() + pad * 2.0);
+            let pill_pos = if self.ui.ribbon_collapsed {
+                let top_y = self
+                    .ui
+                    .collapsed_toolbar_rects
+                    .first()
+                    .map(|r| r.max.y + 8.0)
+                    .unwrap_or(rect.min.y + 52.0);
+                egui::pos2(rect.min.x + 58.0, top_y)
+            } else {
+                rect.min + Vec2::splat(10.0)
+            };
+            let pill = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
             p.rect_filled(
                 pill,
                 4.0,

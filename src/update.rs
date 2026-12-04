@@ -891,9 +891,30 @@ fn check() -> Result<Option<Release>, String> {
         })
         .unwrap_or_default();
     let matched = if cfg!(target_os = "android") {
+        let abi_tag = match std::env::consts::ARCH {
+            "aarch64" => "arm64-v8a",
+            "arm" => "armeabi-v7a",
+            "x86_64" => "x86_64",
+            "x86" => "x86",
+            _ => "universal",
+        };
         assets
             .iter()
-            .find(|(n, _, _)| n.to_ascii_lowercase().ends_with(".apk"))
+            .find(|(n, _, _)| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".apk") && low.contains(abi_tag)
+            })
+            .or_else(|| {
+                assets.iter().find(|(n, _, _)| {
+                    let low = n.to_ascii_lowercase();
+                    low.ends_with(".apk") && low.contains("universal")
+                })
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|(n, _, _)| n.to_ascii_lowercase().ends_with(".apk"))
+            })
             .cloned()
     } else {
         asset_suffix().and_then(|suf| assets.iter().find(|(n, _, _)| n.ends_with(suf)).cloned())
@@ -906,7 +927,14 @@ fn check() -> Result<Option<Release>, String> {
         .as_str()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let sums = assets.iter().find(|(n, _, _)| n == "SHA256SUMS").map(|(_, u, _)| u.clone());
+    let sums = if cfg!(target_os = "android") {
+        assets
+            .iter()
+            .find(|(n, _, _)| n == "SHA256SUMS-android.txt" || n == "SHA256SUMS")
+            .map(|(_, u, _)| u.clone())
+    } else {
+        assets.iter().find(|(n, _, _)| n == "SHA256SUMS").map(|(_, u, _)| u.clone())
+    };
     Ok(Some(Release {
         version: tag.trim_start_matches('v').to_string(),
         page: feed["html_url"].as_str().unwrap_or("https://github.com/GoyDevv/Rustudio-Android/releases").to_string(),
@@ -980,10 +1008,36 @@ fn remove_leftovers() {
 
 #[cfg(target_os = "android")]
 fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
-    let (_name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
+    let (name, url) = r.asset.as_ref().ok_or("No Android APK asset found in this release")?;
     let bytes = download(url, progress)?;
     let cache = crate::android::cache_dir();
     let _ = std::fs::create_dir_all(&cache);
+    if bytes.len() < 4 || &bytes[..4] != b"PK\x03\x04" {
+        return Err("Downloaded APK is incomplete or corrupted (invalid ZIP header). Please try again.".into());
+    }
+    if let Some(expected_sz) = r.asset_size {
+        if (bytes.len() as u64) != expected_sz {
+            return Err(format!(
+                "Downloaded APK was truncated ({} of {} bytes). Please try again.",
+                bytes.len(),
+                expected_sz
+            ));
+        }
+    }
+    if let Some(sums_url) = r.sums.as_deref() {
+        if let Ok(sums_bytes) = get(sums_url) {
+            let sums = String::from_utf8_lossy(&sums_bytes);
+            if let Some(want) = sums.lines().find_map(|l| {
+                let (h, f) = l.split_once(char::is_whitespace)?;
+                (f.trim().trim_start_matches('*') == name.as_str()).then(|| h.to_ascii_lowercase())
+            }) {
+                let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+                if got != want {
+                    return Err(format!("{name}: SHA-256 mismatch (corrupted download). Please try again."));
+                }
+            }
+        }
+    }
     let apk_path = cache.join("rustudio-update.apk");
     std::fs::write(&apk_path, &bytes).map_err(|e| format!("Failed to write update APK: {e}"))?;
     let status = crate::android::jni::install_apk(&apk_path)

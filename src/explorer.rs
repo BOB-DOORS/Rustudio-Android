@@ -545,7 +545,7 @@ impl Editor {
             // Dragging near the top or bottom edge scrolls the list.
             if dragging {
                 let clip = ui.clip_rect();
-                if let Some(p) = ui.ctx().pointer_hover_pos() {
+                if let Some(p) = ui.ctx().pointer_latest_pos() {
                     if clip.x_range().contains(p.x) {
                         if p.y < clip.min.y + AUTO_SCROLL_EDGE && p.y > clip.min.y - AUTO_SCROLL_EDGE {
                             ui.scroll_with_delta(Vec2::new(0.0, 6.0));
@@ -998,7 +998,7 @@ impl Editor {
                     actions.push(RowAction::Insert("Part", r));
                     ui.close();
                 }
-                if item(ui, "Insert Object…", true) {
+                if item(ui, "Insert Object...", true) {
                     let at = resp
                         .interact_pointer_pos()
                         .or_else(|| ui.ctx().pointer_latest_pos())
@@ -1040,20 +1040,20 @@ impl Editor {
                 self.explorer.multi_select,
             );
             ui.menu_button("Save / Export", |ui| {
-                if item(ui, "Save to Roblox…", true) {
+                if item(ui, "Save to Roblox...", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
-                if item(ui, "Save to File…", true) {
+                if item(ui, "Save to File...", true) {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
                 }
                 ui.separator();
-                if item(ui, "Export Selection as .obj…", can_export_selection) {
+                if item(ui, "Export Selection as .obj...", can_export_selection) {
                     actions.push(RowAction::ExportSelectionObj);
                     ui.close();
                 }
-                if item(ui, "Export Selection as .glb…", can_export_selection) {
+                if item(ui, "Export Selection as .glb...", can_export_selection) {
                     actions.push(RowAction::ExportSelectionGlb);
                     ui.close();
                 }
@@ -1153,7 +1153,9 @@ impl Editor {
                         .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| "Model".to_string());
                     let asset_type = if refs.len() == 1
-                        && first_inst.is_some_and(|i| i.class.as_str() == "KeyframeSequence")
+                        && first_inst.is_some_and(|i| {
+                            matches!(i.class.as_str(), "KeyframeSequence" | "CurveAnimation")
+                        })
                     {
                         "Animation"
                     } else {

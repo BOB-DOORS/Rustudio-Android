@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.1.1 (2026-12-03)
+
+A stabilization, Android UX, Team Create, Model Import, Plugin/Animator, and AI/Animation tooling release built cleanly on the unmodified `v1.1.0` graphics & rendering pipeline (`versionCode 16842772`), packaged as 16 KB-aligned v1+v2+v3 signed APKs (`arm64-v8a`, `x86_64`, and `universal`).
+
+### UI Layout, Modals & Studio Settings
+- **Global Popup Z-Order Fix**: Updated vendored `egui` `Areas::end_pass` and `Popup::show` so non-tooltip popups, dropdowns, ComboBoxes, and context menus always sort strictly above same-`Order` windows (fixing dropdowns opening behind `Studio Settings`) while preserving nested submenu order and staying below `Order::Tooltip`.
+- **Tab-Aware Collapsed Top Bar & Floating Viewport Rails**: Fixed top ribbon overlap (`Plugins` / `File Sync`) with a measured 3-zone flex layout, added a bottom-center collapsible toolbar chevron, replaced static collapsed buttons with context-aware actions for the active tab (`Home`, `Model`, `Avatar`, `Ui`, `Script`, `Plugins`), and deduplicated the Left Rail (7 gizmos, zero scroll clipping), Right Rail, and Bottom Pill (`Duplicate`/`Delete`/`Focus`).
+- **Studio Settings**: Fixed collapsible section clicks breaking options via stable `egui::Id`s and `Order::Foreground` dropdown promotion.
+- **Modal & SAF Error Handling**: Eliminated dark-scrim modal soft-locks on outside clicks across Android File Picker (`Choose Folder`), Crash Dialog, and Experience Settings, with explicit SAF `ERR:` error surfacing.
+
+### Team Create & Property Replication
+- Fixed collaborator camera spheres not updating in real time by matching both 32-bit `Int` and 64-bit `Int64` wire payloads for `Player.UserId`, `Collaborator.CurScriptLineNumber`, and `LiveEvent::Ready` DOM fallback.
+- Fixed `LocalScript` draft commits timing out after 60 seconds (`SendAtomicUpdateResponse` `Int`/`Int64` matching, empty `ScriptGuid` guard, automatic `ScriptGuid` generation on newly inserted scripts).
+- Fixed `LinearVelocity` and physics constraint properties not updating in Team Create by preserving explicit constraint properties during `create_props`, reporting unbound `Mark::Prop` edits, and adding safe `Int`<->`Float` wire coercions.
+- Hardened Properties panel editing (`active_edit_rendered_this_frame` preventing same-frame clobber, selection-change auto-commit including `CustomPhysicalProperties`, `UDim`/`UDim2`, and `Attachment.WorldPosition`/`WorldOrientation` routing to `CFrame`).
+- Added `0x8d` terrain replication, `0x101` pre-ready retry handling, Cloud v2 permissions, and pre-publish asset upload fixes.
+
+### Model Import, New Features & Plugins
+- **3D & Model Import Fixes**: Fixed silent `.rbxm`/`.rbxmx` model import failures with binary chunk salvage (`SIGN`/`HASH`/unsupported `PROP` types, BOM stripping, referent deduplication), XML `ReadUnknown` fallback, extensionless SAF magic-byte sniffing, visible import-error modal, Start Page dismissal, camera-relative placement, and FBX/glTF bone scale/rest-pose import fixes.
+- **RuAI, Smart Bones & RuANIMATOR**: Added `RuAI` assistant tooling, `Smart Bones` animation workflow, `RuANIMATOR` Save/Export dropdown (**Save to Roblox...**, **Save to File (.rbxm)...**, **Save to AnimSaves**) with Creator (Me / Group) picker, `CurveAnimation` Explorer detection, and Experience Settings `Enable Studio Access to API Services` support.
+- **Playtest, Plugins & Eclipse Animator**: Fixed equipped `Tool` child values during Playtest, auto-wrapped standalone Workspace lights in an anchored `Part`, fixed RuANIMATOR/plugin clicks & dragging (`EditorJoystick` restricted to `zones.joystick`, draggable `MobileWindowManager` windows), implemented `KeyframeSequenceProvider:GetKeyframeSequenceAsync`, stateless CoreGui hit-testing, `StudioService:GizmoRaycast`, `WeldConstraint` edit sync, and Luau 200-register-safe `ADORN_H` helpers.
+
+### Android Packaging & In-App Updater
+- Upgraded `.github/workflows/android-apk.yml` to `build-tools;35.0.0`, added `curl` retry flags, 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`) and `zipalign -P 16`, enabled v1+v2+v3 signing & strict verification across `arm64-v8a`, `x86_64`, and `universal` APKs plus `SHA256SUMS-android.txt`, and hardened `src/update.rs` with ABI matching, ZIP-header/size checks, and SHA-256 verification.
+
 ## v1.1.0 (2026-12-03)
 
 A major **Studio Overhaul, Luau Scripting, Dynamic Themes, RuANIMATOR, 3D Import/Export, Team Create Recovery, Plugin Persistence & 24/7 Discord RPC** release over `v1.0.9r4`, packaged as a single signed **Universal Release APK (`arm64-v8a` + `x86_64`)** (`versionCode 16842771`) for seamless in-place upgrades.

@@ -132,6 +132,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("call_stack", "Call Stack", Bottom, &[TabWith("breakpoints"), TabWith("watch")], 0.22),
     row("material_manager", "Material Manager", Bottom, &[], 0.22),
     row("clip_editor", "Animation Editor", Bottom, &[], 0.25),
+    row("ru_animator", "RuANIMATOR", Bottom, &[], 0.32),
     row("scene_analysis", "Scene Analysis", Bottom, &[], 0.22),
     // A narrow full-width strip under all the panes.
     row("command_bar", "Command Bar", BottomFull, &[], 0.05),
@@ -458,7 +459,7 @@ impl Tab {
             Tab::Output => "output",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
-            Tab::AnimEditor => "clip_editor",
+            Tab::AnimEditor => "ru_animator",
             Tab::Toolbox => "toolbox",
             Tab::AssetManager => "asset_manager",
             Tab::FileSync => "file_sync",

@@ -380,12 +380,13 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
     let body_sz = Vec2::new(total_sz.x, (total_sz.y - title_h).max(216.0));
     let tex = d.field_texture(ctx);
 
-    egui::Area::new(egui::Id::new("cseq_dialog_block"))
+    let backdrop = egui::Area::new(egui::Id::new("cseq_dialog_block"))
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| {
             let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag());
         });
+    let backdrop_layer = backdrop.response.layer_id;
 
     egui::Area::new(egui::Id::new("cseq_dialog"))
         .order(egui::Order::Foreground)
@@ -393,7 +394,8 @@ pub fn color_sequence_dialog_ui(ctx: &egui::Context, d: &mut ColorSequenceDialog
         .fixed_pos(init_pos)
         .show(ctx, |ui| {
             let pal = crate::studio_ui::theme::current();
-            ui.ctx().move_to_top(ui.layer_id());
+            let dialog_layer = ui.layer_id();
+            ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, dialog_layer));
             let (full, _) = ui.allocate_exact_size(total_sz, Sense::click_and_drag());
             let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();
@@ -859,12 +861,13 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
     let (compact, title_h, total_sz, init_pos) = responsive_modal_layout(ctx, NUMBER_SEQ_DIALOG_SIZE);
     let body_sz = Vec2::new(total_sz.x, (total_sz.y - title_h).max(210.0));
 
-    egui::Area::new(egui::Id::new("nseq_dialog_block"))
+    let backdrop = egui::Area::new(egui::Id::new("nseq_dialog_block"))
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| {
             let (_, _) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click_and_drag());
         });
+    let backdrop_layer = backdrop.response.layer_id;
 
     egui::Area::new(egui::Id::new("nseq_dialog"))
         .order(egui::Order::Foreground)
@@ -872,7 +875,8 @@ pub fn number_sequence_dialog_ui(ctx: &egui::Context, d: &mut NumberSequenceDial
         .fixed_pos(init_pos)
         .show(ctx, |ui| {
             let pal = crate::studio_ui::theme::current();
-            ui.ctx().move_to_top(ui.layer_id());
+            let dialog_layer = ui.layer_id();
+            ui.ctx().memory_mut(|m| m.areas_mut().set_sublayer(backdrop_layer, dialog_layer));
             let (full, _) = ui.allocate_exact_size(total_sz, Sense::click_and_drag());
             let o = full.min + Vec2::new(0.0, title_h);
             let p = ui.painter().clone();

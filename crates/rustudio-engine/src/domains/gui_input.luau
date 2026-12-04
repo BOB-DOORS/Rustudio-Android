@@ -1470,8 +1470,11 @@ end
 function ADORN_H.world_slop(o, p)
     local _, vh = G.view()
     if not vh or vh < 1 then vh = 720 end
+    local cam = workspace.CurrentCamera
+    local fov = (cam and cam.FieldOfView) or 70
+    local half_h = 2 * math.tan(math.rad(fov) * 0.5)
     local dist = (p - o).Magnitude
-    return math.max(0.12, dist * (26 / vh))
+    return math.max(0.14, dist * half_h * (32 / vh))
 end
 function ADORN_H.ray_point_perp(o, d, c)
     local along = math.max(0, (c - o):Dot(d))
@@ -1724,48 +1727,72 @@ local function step_adorns()
     end
     local o, d = G.mouse_ray()
     if d.Magnitude < 0.5 then return end
-    local best, best_err, ba, bp
-    for a in tracked.Adorn do
-        if a.Parent then
-            local ok, t, part, err = pcall(adorn_hit, a, o, d)
-            err = err or 0
-            if ok and t and ADORN_H.better_hit(t, err, best, best_err) then
-                local hidden = false
-                if not ADORN_H.is_always_on_top(a) then
-                    local params = RaycastParams.new()
-                    params.FilterType = Enum.RaycastFilterType.Exclude
-                    local ex = {}
-                    local p = local_player()
-                    if p and p.Character then table.insert(ex, p.Character) end
-                    local ad = a.Adornee or a.Parent
-                    if ad and ad ~= workspace then table.insert(ex, ad) end
-                    params.FilterDescendantsInstances = ex
-                    local r = workspace:Raycast(o, d * t, params)
-                    hidden = r ~= nil and r.Distance < t - 0.01
+    if not press then
+        local best, best_err, ba, bp
+        for a in tracked.Adorn do
+            if a.Parent then
+                local ok, t, part, err = pcall(adorn_hit, a, o, d)
+                err = err or 0
+                if ok and t and ADORN_H.better_hit(t, err, best, best_err) then
+                    local hidden = false
+                    if not ADORN_H.is_always_on_top(a) then
+                        local params = RaycastParams.new()
+                        params.FilterType = Enum.RaycastFilterType.Exclude
+                        local ex = {}
+                        local p = local_player()
+                        if p and p.Character then table.insert(ex, p.Character) end
+                        local ad = a.Adornee or a.Parent
+                        if ad and ad ~= workspace then table.insert(ex, ad) end
+                        params.FilterDescendantsInstances = ex
+                        local r = workspace:Raycast(o, d * t, params)
+                        hidden = r ~= nil and r.Distance < t - 0.01
+                    end
+                    if not hidden then best, best_err, ba, bp = t, err, a, part end
                 end
-                if not hidden then best, best_err, ba, bp = t, err, a, part end
             end
         end
+        if ba ~= hover_a or bp ~= hover_part then
+            if hover_a and hover_a.Parent then adorn_fire(hover_a, "MouseLeave", hover_part) end
+            hover_a, hover_part = ba, bp
+            if ba then adorn_fire(ba, "MouseEnter", bp) end
+        end
     end
-    if ba ~= hover_a or bp ~= hover_part then
-        if hover_a and hover_a.Parent then adorn_fire(hover_a, "MouseLeave", hover_part) end
-        hover_a, hover_part = ba, bp
-        if ba then adorn_fire(ba, "MouseEnter", bp) end
+    local function project_ring_vec(ro, rd, c, n)
+        local dn = rd:Dot(n)
+        if math.abs(dn) >= 0.12 then
+            local q = ADORN_H.ring_point(ro, rd, c, n)
+            if q then
+                local v = q - c
+                if v.Magnitude > 1e-4 then return v end
+            end
+        end
+        local along = math.max(0, (c - ro):Dot(rd))
+        local closest = ro + rd * along
+        local v = closest - c
+        v = v - n * v:Dot(n)
+        if v.Magnitude > 1e-4 then return v end
+        return nil
     end
     local function begin()
         local a, part = hover_a, hover_part
         press = { a = a, part = part }
         local cf, size = adornee_cf(a)
         if cf and a:IsA("Handles") then
-            local n = cf:VectorToWorldSpace(FACES[part])
+            local n = cf:VectorToWorldSpace(FACES[part]).Unit
             press.p, press.n = cf.Position, n
-            press.t0 = along_axis(o, d, cf.Position, n)
+            press.t0 = along_axis(o, d, cf.Position, n) or 0
         elseif cf and a:IsA("ArcHandles") then
-            local n = cf:VectorToWorldSpace(AXIS_VEC[part])
+            local n = cf:VectorToWorldSpace(AXIS_VEC[part]).Unit
             press.c, press.n = cf.Position, n
             press.radius = (size / 2).Magnitude + 2
-            local q = ADORN_H.ring_point(o, d, cf.Position, n)
-            press.v0 = q and (q - cf.Position)
+            local v0 = project_ring_vec(o, d, cf.Position, n)
+            if not v0 then
+                local fallback_axis = math.abs(n.Y) < 0.9 and Vector3.yAxis or Vector3.xAxis
+                v0 = n:Cross(fallback_axis).Unit * press.radius
+            end
+            press.v0 = v0
+            press.prev_v = v0
+            press.acc_ang = 0
         end
         adorn_fire(a, "MouseButton1Down", part)
     end
@@ -1789,14 +1816,16 @@ local function step_adorns()
                     adorn_fire(a, "MouseDrag", press.part, t - press.t0)
                 end
             elseif press.v0 then
-                local q = ADORN_H.ring_point(o, d, press.c, press.n)
-                if q then
-                    local v = q - press.c
+                local v = project_ring_vec(o, d, press.c, press.n)
+                if v then
                     local key = v.X .. "," .. v.Y .. "," .. v.Z
                     if key ~= press.last then
                         press.last = key
-                        local ang = math.atan2(press.v0:Cross(v):Dot(press.n), press.v0:Dot(v))
-                        adorn_fire(a, "MouseDrag", press.part, ang, v.Magnitude - press.radius)
+                        local prev = press.prev_v or press.v0
+                        local step = math.atan2(prev:Cross(v):Dot(press.n), prev:Dot(v))
+                        press.acc_ang = (press.acc_ang or 0) + step
+                        press.prev_v = v
+                        adorn_fire(a, "MouseDrag", press.part, press.acc_ang, v.Magnitude - press.radius)
                     end
                 end
             end

@@ -140,6 +140,7 @@ pub struct UiState {
     pub insert_popup: Option<InsertPopup>,
     pub tools: crate::studio_panels::studio_tools_panels::StudioToolsState,
     pub anim: crate::studio_panels::anim_editor::AnimEditorState,
+    pub smart_bones: crate::smart_bones::SmartBonesState,
     pub recent: Vec<PathBuf>,
 }
 
@@ -177,6 +178,7 @@ impl Default for UiState {
             insert_popup: None,
             tools: Default::default(),
             anim: Default::default(),
+            smart_bones: Default::default(),
             recent: load_recent(),
         }
     }

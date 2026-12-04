@@ -140,6 +140,7 @@ struct TopBarWidthCache {
     sync_compact_w: f32,
     sync_full_w: f32,
     mcp_base_w: f32,
+    ruai_base_w: f32,
     collab_w: f32,
     tab_widths: [f32; 6],
 }
@@ -182,6 +183,11 @@ fn top_bar_cached_widths(ui: &mut egui::Ui, pal: &theme::ThemePalette) -> TopBar
             .size()
             .x
             + 26.0;
+        let ruai_base_w = f
+            .layout_no_wrap("RuAI".into(), egui::FontId::proportional(13.0), pal.text)
+            .size()
+            .x
+            + 26.0;
         let collab_w = f
             .layout_no_wrap("Collaborate".into(), egui::FontId::proportional(12.5), pal.text)
             .size()
@@ -197,6 +203,7 @@ fn top_bar_cached_widths(ui: &mut egui::Ui, pal: &theme::ThemePalette) -> TopBar
             sync_compact_w,
             sync_full_w,
             mcp_base_w,
+            ruai_base_w,
             collab_w,
             tab_widths,
         }
@@ -283,10 +290,11 @@ impl Editor {
             }) + 26.0
         };
 
+        let ruai_w = width_cache.ruai_base_w;
         let collab_w = if compact_right { 28.0 } else { width_cache.collab_w };
 
-        // 3 icon buttons (share, users-group, bell: 28 each) + avatar (24) + 6 gaps + 4px margin.
-        let raw_right_w = sync_w + mcp_w + collab_w + 28.0 * 3.0 + 24.0 + right_spacing * 6.0 + 4.0;
+        // 3 icon buttons (share, users-group, bell: 28 each) + avatar (24) + 7 gaps + 4px margin.
+        let raw_right_w = sync_w + ruai_w + mcp_w + collab_w + 28.0 * 3.0 + 24.0 + right_spacing * 7.0 + 4.0;
         let (left_max_rect, right_rect) = top_bar_right_and_left_bounds(full, raw_right_w, 8.0);
         let left_limit_x = left_max_rect.max.x;
 
@@ -540,6 +548,7 @@ impl Editor {
                                 top_act(ui, ed, "hanger", "Accessory", "accessory_editor");
                                 top_act(ui, ed, "shirt", "Adaptive", "adaptive");
                                 top_act(ui, ed, "checklist", "UGC Validation", "ugc_validation");
+                                top_act(ui, ed, "link", "Smart Bones", "smart_bones");
                             }
                             RibbonTab::Ui => {
                                 top_act(ui, ed, "app-window", "Insert ScreenGui", "gui");
@@ -564,6 +573,7 @@ impl Editor {
                                 {
                                     ed.plugin_mode = !ed.plugin_mode;
                                 }
+                                top_act(ui, ed, "link", "Smart Bones", "smart_bones");
                                 top_act(ui, ed, "settings", "Manage Plugins", "manage_plugins");
                             }
                         }
@@ -733,9 +743,10 @@ impl Editor {
                         self.cloud.live_collaborators_open = true;
                     }
                 }
-                // (right to left: the MCP button sits left of Collaborate)
+                // (right to left: the MCP button sits left of Collaborate, RuAI beside MCP)
                 self.mcp_top_button(ui);
-                // (and File Sync left of MCP)
+                self.ruai_top_button(ui);
+                // (and File Sync left of RuAI)
                 if compact_right {
                     self.compact_file_sync_top_button(ui);
                 } else {
@@ -861,6 +872,8 @@ impl Editor {
                     self.rb(ui, "shirt", "Adaptive…", "adaptive", adap_on, a);
                     let ugc_on = self.action_state("ugc_validation").1 == Some(true);
                     self.rb(ui, "checklist", "UGC Validati…", "ugc_validation", ugc_on, a);
+                    let sb_on = self.action_state("smart_bones").1 == Some(true);
+                    self.rb(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                     divider(ui);
                     let clip_on = self.action_state("clip_editor").1 == Some(true);
                     self.rb(ui, "movie", "Clip Editor", "clip_editor", clip_on, a);
@@ -927,6 +940,8 @@ impl Editor {
                     if pm_enabled && pm_resp.clicked() {
                         self.plugin_mode = !self.plugin_mode;
                     }
+                    let sb_on = self.action_state("smart_bones").1 == Some(true);
+                    self.rb(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                     divider(ui);
                     self.plugins_ribbon(ui);
                 }
@@ -2249,7 +2264,7 @@ impl Editor {
             let (right_icons, right_dividers) = match self.ui.tab {
                 RibbonTab::Home => (8, 1),
                 RibbonTab::Model => (7, 1),
-                RibbonTab::Avatar => (3, 0),
+                RibbonTab::Avatar => (4, 0),
                 RibbonTab::Ui => (4, 1),
                 RibbonTab::Script => (7, 1),
                 RibbonTab::Plugins => (3, 0),
@@ -2306,6 +2321,8 @@ impl Editor {
                                             ed.rail_action(ui, "chart-line", "Graph Editor", "graph_editor", graph_on, a);
                                             let ruanim_on = ed.action_state("ru_animator").1 == Some(true);
                                             ed.rail_action(ui, "sparkles", "RuANIMATOR", "ru_animator", ruanim_on, a);
+                                            let sb_on = ed.action_state("smart_bones").1 == Some(true);
+                                            ed.rail_action(ui, "link", "Smart Bones", "smart_bones", sb_on, a);
                                         }
                                         RibbonTab::Ui => {
                                             ed.rail_ui_anchor_button(ui);

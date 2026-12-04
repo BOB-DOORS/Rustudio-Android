@@ -1461,13 +1461,16 @@ impl Editor {
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
+        let exclusive = self.plugins.active_plugin_exclusive_mouse();
+        let sync_adorn_hit = pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p));
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
-            (s.adorn_hot, s.adorn_handles)
+            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_adorn_hit)
         };
         let mut took = gui_took
             || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
-            || (adorn_hot && pointer.is_some());
+            || (adorn_hot && pointer.is_some())
+            || (exclusive && pointer.is_some());
         let mut defer_b1_up = false;
         if active && pointer.is_some() && !over_gui {
             let q = &mut self.plugin_ui.queue;
@@ -1524,8 +1527,10 @@ impl Editor {
                     self.plugin_ui.queue.push(In::Mouse(ev, None));
                     ctx.request_repaint();
                 }
-                // exclusive mouse: the editor's selection tool leaves it
-                took = true;
+                if exclusive {
+                    // exclusive mouse: the editor's selection tool leaves it
+                    took = true;
+                }
             }
             let primary_down = ctx.input(|i| i.pointer.primary_down());
             self.plugin_ui
@@ -1547,7 +1552,7 @@ impl Editor {
                     self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
                 }
             }
-            if ctx.input(|i| i.pointer.primary_down()) {
+            if exclusive && ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
             }
         }
@@ -2470,6 +2475,7 @@ impl Editor {
                         | "PyramidHandleAdornment"
                         | "Handles"
                         | "ArcHandles"
+                        | "WireframeHandleAdornment"
                 ) {
                     let visible = match doc.prop(r, "Visible") {
                         Some(Variant::Bool(b)) => b,

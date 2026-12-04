@@ -1052,11 +1052,14 @@ impl PluginHost {
                 w.listening.contains(&rs).then_some(rs)
             });
         if let Some(rs) = rs_listening {
-            e.rt.fire(rs, "Heartbeat", vec![Value::Number(dt)]);
             if rendering {
-                e.rt.fire(rs, "RenderStepped", vec![Value::Number(dt)]);
                 e.rt.fire(rs, "PreRender", vec![Value::Number(dt)]);
+                e.rt.fire(rs, "RenderStepped", vec![Value::Number(dt)]);
             }
+            e.rt.fire(rs, "PreAnimation", vec![Value::Number(dt)]);
+            e.rt.fire(rs, "PreSimulation", vec![Value::Number(dt)]);
+            e.rt.fire(rs, "PostSimulation", vec![Value::Number(dt)]);
+            e.rt.fire(rs, "Heartbeat", vec![Value::Number(dt)]);
         }
         e.rt.step(dt);
         if !pending_triggers.is_empty() {

@@ -218,7 +218,7 @@ jobs:
           retention-days: 1
 
   universal-apk:
-    name: Universal Release APK (arm64 + x64 + arm32 + x86)
+    name: Package & Sign Release APKs (Universal + Per-ABI)
     needs: [android-checks, build-arch, build-32bit]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -317,7 +317,7 @@ jobs:
           cp /tmp/dex-out/classes*.dex dist/dex/
           ls -lh dist/dex/
 
-      - name: Merge arm64 + x64 + arm32 + x86 into Universal APK, 4KB align & sign
+      - name: Merge, split per-ABI, 16KB align & sign all 5 APKs
         id: pack
         env:
           SIGNING_PEM: ${{ secrets.ANDROID_SIGNING_PEM }}
@@ -331,7 +331,6 @@ jobs:
           ARM64="dist/raw-arm64.apk"
           X64="dist/raw-x64.apk"
           MERGED="dist/merged-universal.apk"
-          FINAL="dist/rustudio-v${VER}-universal-release.apk"
 
           # Patch AndroidManifest.xml with <queries> (CustomTabsService, IDiscordRpcService,
           # com.discord) and translucent theme on AuthenticationActivity, since xbuild e67b501
@@ -605,13 +604,51 @@ jobs:
           done
           echo "VERIFIED AndroidManifest.xml Discord OAuth2, queries, and SAF DocumentsProvider entries"
 
-      - name: Upload All Signed Release APKs (Universal + Per-ABI)
+      - name: Upload Signed APK (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v${{ steps.pack.outputs.version }}-android-apks
-          path: |
-            dist/out/rustudio-v${{ steps.pack.outputs.version }}-*-release.apk
-            dist/out/SHA256SUMS-android.txt
+          name: rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-armeabi-v7a-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-x86_64-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86_64-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (x86)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-x86-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-x86-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Signed APK (universal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-universal-release
+          path: dist/out/rustudio-v${{ steps.pack.outputs.version }}-universal-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Android SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v${{ steps.pack.outputs.version }}-android-sha256sums
+          path: dist/out/SHA256SUMS-android.txt
           if-no-files-found: error
           retention-days: 14
 
@@ -629,19 +666,22 @@ jobs:
         run: |
           VER=$(python3 -c 'import re, pathlib; print(re.search(r"version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-      - name: Download Signed Release APKs
+      - name: Download Signed Release APKs and SHA256SUMS
         uses: actions/download-artifact@v4
         with:
-          name: rustudio-v${{ steps.ver.outputs.version }}-android-apks
+          pattern: rustudio-v${{ steps.ver.outputs.version }}-*
+          merge-multiple: true
           path: dist
       - name: Upload APKs and SHA256SUMS to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           shopt -s nullglob
           FILES=(dist/rustudio-v${{ steps.ver.outputs.version }}-*-release.apk dist/SHA256SUMS-android.txt)
-          test "${#FILES[@]}" -ge 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; exit 1; }
+          test "${#FILES[@]}" -eq 6 || { echo "ERROR: expected 5 APKs + SHA256SUMS-android.txt, got ${#FILES[@]}"; ls -la dist; exit 1; }
+          (cd dist && sha256sum -c SHA256SUMS-android.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${FILES[@]}" --clobber
           else

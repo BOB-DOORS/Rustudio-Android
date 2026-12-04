@@ -88,7 +88,7 @@ impl Tab {
             Tab::Output => "Output",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
-            Tab::AnimEditor => "Animation Editor",
+            Tab::AnimEditor => "RuANIMATOR",
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
@@ -320,6 +320,7 @@ pub struct Editor {
     pub control: Option<crate::control::Control>,
     /// The built-in MCP server and its panel (src/mcp).
     pub mcp: crate::mcp::Mcp,
+    pub ruai: crate::ru_ai::RuAi,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -645,6 +646,7 @@ impl RustudioApp {
             #[cfg(unix)]
             control: None,
             mcp: Default::default(),
+            ruai: crate::ru_ai::RuAi::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -4515,6 +4517,8 @@ impl Editor {
             || self.import_3d_settings.pending_path.is_some()
             || self.game.starting_play_mode().is_some()
             || self.mcp.panel_open
+            || self.ruai.panel_open
+            || self.ui.smart_bones.open
             || !self.mcp.confirm.is_empty()
             || self.file_sync.popover
             || self.file_sync.never_confirm.is_some()
@@ -6066,10 +6070,12 @@ impl RustudioApp {
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
+            ed.ruai_windows(&ctx);
             ed.file_sync_popover_ui(&ctx);
             ed.graphics_settings_ui(&ctx);
             ed.studio_settings_ui(&ctx);
             ed.mcp_tick(&ctx);
+            ed.ruai_tick(&ctx);
             if ed.harness.run.screenshot.is_some() {
                 ed.harness_tick(&ctx);
                 ctx.request_repaint();
@@ -6131,7 +6137,9 @@ impl RustudioApp {
                     self.ed.maximized_script_ui(ui);
                 });
             self.ed.mcp_windows(&ctx);
+            self.ed.ruai_windows(&ctx);
             self.ed.mcp_tick(&ctx);
+            self.ed.ruai_tick(&ctx);
             self.ed.game.touch.zones.viewport = egui::Rect::NOTHING;
             self.ed.game.touch.zones.frame = self.ed.game.frame_no;
             #[cfg(target_os = "android")]
@@ -6762,20 +6770,25 @@ impl RustudioApp {
                 (None, true) => {
                     if self.panels.restore_window(&self.dock, tab) {
                         // Restored the hidden panel in its original OS window.
+                    } else if matches!(tab, Tab::Plugin(_))
+                        && (cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows())
+                    {
+                        // On Android/mobile, open ALL plugin DockWidgets directly in the draggable/resizable
+                        // MobileWindowManager right inside Normal Editor Mode so plugins work immediately
+                        // without requiring the user to toggle Plugin Mode.
+                        let raw = crate::plugin_host::widgets_ui::float_size(&tab)
+                            .unwrap_or([dock_rect.width() * 0.72, dock_rect.height() * 0.48]);
+                        let size = egui::vec2(raw[0].max(220.0), raw[1].max(160.0))
+                            .min(dock_rect.size() - egui::vec2(12.0, 12.0));
+                        let at = dock_rect.center() - size / 2.0;
+                        let title = self.ed.resolved_tab_title(&tab);
+                        self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
                     } else if let Some(size) = crate::plugin_host::widgets_ui::float_size(&tab) {
-                        // A plugin's Float widget: use touch-friendly MobileWindowManager on Android
-                        // (or when mobile_floating_windows is enabled) so it is draggable/resizable,
-                        // otherwise open as a centered egui_dock floating window.
                         let size = egui::vec2(size[0].max(60.0), size[1].max(40.0)).min(dock_rect.size() - egui::vec2(8.0, 8.0));
                         let at = dock_rect.center() - size / 2.0;
-                        if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_floating_windows() {
-                            let title = self.ed.resolved_tab_title(&tab);
-                            self.mobile_windows.open_or_focus_with_size(tab, title, dock_rect, Some(size), Some(at));
-                        } else {
-                            let surface = self.dock.add_window(vec![tab]);
-                            if let Some(w) = self.dock.get_window_state_mut(surface) {
-                                w.set_position(at).set_size(size);
-                            }
+                        let surface = self.dock.add_window(vec![tab]);
+                        if let Some(w) = self.dock.get_window_state_mut(surface) {
+                            w.set_position(at).set_size(size);
                         }
                     } else if tab == Tab::Profiler && std::env::var_os("RUSTUDIO_PROFILER_DOCKED").is_some() {
                         // (checks: docked under the 3D view so a window shot shows both)
@@ -6819,7 +6832,7 @@ impl RustudioApp {
             (Tab::Output, "Output"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
-            (Tab::AnimEditor, "Animation Editor"),
+            (Tab::AnimEditor, "RuANIMATOR"),
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
@@ -6875,6 +6888,9 @@ impl RustudioApp {
         if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
             ed.character_builder_window(&ctx);
         }
+        ed.smart_bones_window(&ctx);
+        let sb_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        ed.step_smart_bones_preview(&ctx, sb_dt);
         ed.cloud_windows(&ctx);
         ed.asset_picker_ui(&ctx);
         ed.autosave_recovery_modal(&ctx);
@@ -6888,6 +6904,7 @@ impl RustudioApp {
         ed.import_3d_settings_modal(&ctx);
         ed.import_error_modal(&ctx);
         ed.mcp_windows(&ctx);
+        ed.ruai_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
         let _ = ed;
         if !self.ed.game.play_game_input() && self.ed.ui.studio_settings.open {
@@ -6991,6 +7008,7 @@ impl RustudioApp {
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
+        ed.ruai_tick(&ctx);
         ed.edit_audio_tick();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -7128,6 +7146,7 @@ impl RustudioApp {
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
+        ed.ruai_windows(ctx);
         #[cfg(target_os = "android")]
         let vm_kb_open = self.keyboard.height(ctx) > 0.0;
         #[cfg(not(target_os = "android"))]
@@ -7293,7 +7312,7 @@ impl RustudioApp {
                 let margin = 10.0;
                 let total_w = (dock_rect.width() - 2.0 * margin).max(240.0);
                 let total_h = dock_rect.height().max(240.0);
-                let default_h = (total_h * 0.28).clamp(150.0, 280.0);
+                let default_h = (total_h * 0.38).clamp(220.0, 360.0);
                 let default_size = egui::vec2(total_w, default_h);
                 let default_pos = egui::pos2(dock_rect.min.x + margin, dock_rect.max.y - margin - default_h);
                 self.mobile_windows.open_or_focus_with_size(
@@ -7414,6 +7433,7 @@ impl RustudioApp {
         ed.account_window(ctx);
         ed.cloud_windows(ctx);
         ed.mcp_windows(ctx);
+        ed.ruai_windows(ctx);
         let _ = ed;
 
         let end_modal_open = self.is_modal_open(ctx);

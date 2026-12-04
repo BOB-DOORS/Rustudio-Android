@@ -1431,7 +1431,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -1468,7 +1468,7 @@ impl Editor {
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
-            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui {
+            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui && !self.plugins.active_plugin_exclusive_mouse() {
                 self.game.cam.orbit(delta.x, delta.y);
             }
         }
@@ -1672,7 +1672,13 @@ impl Editor {
                 .terrain_ed
                 .tool
                 .is_some_and(|t| t != crate::terrain_editor::Tool::Clear);
-        let handles = if !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
+        let plugin_owns_viewport = !driving && self.plugins.active_plugin_exclusive_mouse();
+        if plugin_owns_viewport {
+            self.marquee = None;
+            self.drag = None;
+            self.part_drag = None;
+        }
+        let handles = if !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
             self.handles(rect)
         } else {
             Vec::new()
@@ -1710,9 +1716,8 @@ impl Editor {
             if let Some(jr) = joystick_zone {
                 ui.push(jr);
             }
-            if driving {
-                ui.extend_from_slice(&self.mobile_window_rects);
-            } else {
+            ui.extend_from_slice(&self.mobile_window_rects);
+            if !driving {
                 ui.extend_from_slice(&self.ui.collapsed_toolbar_rects);
             }
             let mut direct_drag = std::mem::take(&mut self.game.touch.zones.direct_drag);
@@ -1773,8 +1778,7 @@ impl Editor {
                 joystick: joystick_zone,
                 joystick_touch: self.editor_joystick.active_touch(),
                 plugin_exclusive_mouse: !driving
-                    && self.plugins.active_plugin_exclusive_mouse()
-                    && pointer.is_some_and(|p| self.plugin_touch_hits_3d_target(rect, p)),
+                    && self.plugins.active_plugin_exclusive_mouse(),
                 virtual_mouse_pad: self.game.touch.zones.virtual_mouse_pad,
                 virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,
@@ -1997,8 +2001,8 @@ impl Editor {
         };
 
         // -------------------------------------------------- select & gizmo
-        let primary_drag = resp.dragged_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
-        if resp.drag_started_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        let primary_drag = resp.dragged_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && (!alt || self.drag.is_some() || self.part_drag.is_some()) && !in_game && !brushing && !gui_drag_took && (self.drag.is_some() || (!joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay));
+        if resp.drag_started_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
                 // A handle takes the press even with Alt held (Alt = scale all axes).
@@ -2064,7 +2068,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
+        if resp.clicked_by(PointerButton::Primary) && !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !ui_scrolling && self.tool != Tool::None && !in_game && !press_taken && !brushing && !gui_drag_took && !joystick_or_look_busy && !pointer_on_joystick && !press_started_on_joystick && !pointer_on_mobile_win && !pointer_on_overlay {
             if let Some(p) = pointer {
                 if hover_handle.is_none() && self.handle_at(rect, &handles, p).is_none() {
                     // A GUI object under the cursor is picked first, as in Studio.
@@ -2093,7 +2097,7 @@ impl Editor {
             }
         }
 
-        if !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
+        if !plugin_owns_viewport && !modal_open && !press_started_on_overlay && !pointer_on_overlay && !ui_scrolling && self.game.look_ended_frame != self.game.frame_no {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -2642,6 +2646,7 @@ impl Editor {
         if self.ui.anim.anim_open {
             self.draw_rig_skeleton_overlay(painter, rect);
         }
+        self.draw_smart_bones_overlay(painter, rect);
     }
 
     /// Releasing the box keeps what it held (with Shift / Ctrl, added to

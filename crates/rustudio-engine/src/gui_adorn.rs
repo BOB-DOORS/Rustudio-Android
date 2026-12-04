@@ -278,13 +278,16 @@ impl Gui {
                         if !axes.contains(flag) {
                             continue;
                         }
-                        let pts: Vec<Pos2> = (0..=64)
-                            .filter_map(|i| {
-                                let t = i as f32 / 64.0 * std::f32::consts::TAU;
-                                proj(cf.apply((u * t.cos() + v * t.sin()) * radius))
-                            })
-                            .collect();
-                        painter.add(Shape::line(pts, Stroke::new(1.0, c)));
+                        let ring_stroke = Stroke::new(2.5, c);
+                        let mut prev_pt: Option<Pos2> = None;
+                        for i in 0..=64 {
+                            let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                            let cur = proj(cf.apply((u * t.cos() + v * t.sin()) * radius));
+                            if let (Some(p0), Some(p1)) = (prev_pt, cur) {
+                                painter.line_segment([p0, p1], ring_stroke);
+                            }
+                            prev_pt = cur;
+                        }
                         let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
                         sphere(cf.apply(spot * radius), HANDLE_R, c);
                         sphere(cf.apply(-spot * radius), HANDLE_R, c);

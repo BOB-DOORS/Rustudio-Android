@@ -66,8 +66,42 @@ pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec
     if top.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
+    // Clone selected roots into a clean temporary DOM and strip `PackageLink`
+    // descendants so published kits/models upload as standard distributable
+    // Models rather than restricted Packages.
+    let mut temp = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    let temp_root = temp.root_ref();
+    fn copy_without_package_links(
+        src: &rbx_dom_weak::WeakDom,
+        r: Ref,
+        dst: &mut rbx_dom_weak::WeakDom,
+        parent: Ref,
+    ) -> Option<Ref> {
+        let inst = src.get_by_ref(r)?;
+        if inst.class.as_str() == "PackageLink" {
+            return None;
+        }
+        let mut builder = rbx_dom_weak::InstanceBuilder::new(inst.class).with_name(inst.name.clone());
+        for (&k, v) in &inst.properties {
+            builder = builder.with_property(k, v.clone());
+        }
+        let nr = dst.insert(parent, builder);
+        for &ch in inst.children() {
+            copy_without_package_links(src, ch, dst, nr);
+        }
+        Some(nr)
+    }
+    let mut out_roots = Vec::with_capacity(top.len());
+    for r in top {
+        if let Some(nr) = copy_without_package_links(&doc.dom, r, &mut temp, temp_root) {
+            out_roots.push(nr);
+        }
+    }
+    if out_roots.is_empty() {
+        return Err("No valid instances to serialize.".into());
+    }
     let mut bytes = Vec::new();
-    rbx_binary::to_writer(&mut bytes, &doc.dom, &top)
+    rbx_binary::to_writer(&mut bytes, &temp, &out_roots)
         .map_err(|e| format!("Serialization failed: {e}"))?;
     Ok(bytes)
 }
@@ -4209,7 +4243,7 @@ impl Editor {
         let is_mobile = cfg!(target_os = "android") || panel_w < 760.0;
         let is_narrow = panel_w < 580.0;
         // Compact ~24px toolbar rows (22px mobile / 20px desktop controls + 1px top/bottom margin).
-        let btn_h = if is_mobile { 22.0 } else { 20.0 };
+        let btn_h = if is_mobile { 30.0 } else { 20.0 };
         let sq = Vec2::new(if is_mobile { 26.0 } else { 22.0 }, btn_h);
         let rigs = self.anim_cached_rigs();
         let rig_r = self.ui.anim.rig_ref;
@@ -4227,7 +4261,7 @@ impl Editor {
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row1")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4608,7 +4642,7 @@ impl Editor {
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt("ruanim_toolbar_row2")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -6271,7 +6305,7 @@ impl Editor {
         // Compact single-line header bar: Joint selector + channel toggles
         egui::ScrollArea::horizontal()
             .id_salt("ruanim_graph_hdr_scroll")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {

@@ -166,6 +166,8 @@ struct ExperienceSettingsState {
     description: String,
     playable_devices: HashSet<String>,
     studio_access_to_apis: bool,
+    allow_third_party_sales: bool,
+    allow_third_party_teleports: bool,
     cloud_avatar_type: Option<u32>,
 }
 
@@ -1588,12 +1590,22 @@ impl CloudUi {
         self.conflict = None;
         self.save_pending = true;
         let avatar_type = doc_avatar_type(doc);
-        let (dom, roots) = doc.save_snapshot();
+        let (mut dom, roots) = doc.save_snapshot();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
+                // Upload any local imported `rbxtemp://rustudio/import/...` meshes,
+                // textures, and audio to Roblox before serializing so published
+                // MeshParts never render invisible in live Roblox games.
+                let uploaded_count = materialize_local_assets_for_publish(&api, None, &mut dom);
+                if uploaded_count > 0 {
+                    let _ = tx.send(Msg::Log(
+                        Level::Info,
+                        format!("Uploaded {uploaded_count} local imported asset(s) to Roblox before publishing"),
+                    ));
+                }
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
                 let mut bytes = Vec::new();
@@ -1975,6 +1987,18 @@ impl Editor {
                                 }
                                 s.studio_access_to_apis = cfg
                                     .get("studioAccessToApisAllowed")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.allow_third_party_sales = cfg
+                                    .pointer("/permissions/IsThirdPartyPurchaseAllowed")
+                                    .or_else(|| cfg.pointer("/permissions/isThirdPartyPurchaseAllowed"))
+                                    .or_else(|| cfg.get("allowThirdPartySales"))
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                s.allow_third_party_teleports = cfg
+                                    .pointer("/permissions/IsThirdPartyTeleportAllowed")
+                                    .or_else(|| cfg.pointer("/permissions/isThirdPartyTeleportAllowed"))
+                                    .or_else(|| cfg.get("allowThirdPartyTeleports"))
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
                                 s.cloud_avatar_type = cfg
@@ -5937,12 +5961,26 @@ impl Editor {
                                                                         .strong()
                                                                         .color(pal.text),
                                                                 );
+                                                                ui.add_space(4.0);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.allow_third_party_sales,
+                                                                    RichText::new("Allow Third Party Sales")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
+                                                                ui.add_space(4.0);
+                                                                ui.checkbox(
+                                                                    &mut self.cloud.exp_settings.allow_third_party_teleports,
+                                                                    RichText::new("Allow Third Party Teleports")
+                                                                        .strong()
+                                                                        .color(pal.text),
+                                                                );
                                                             });
                                                         });
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.label(
-                                                    RichText::new("Controls studioAccessToApisAllowed on Roblox for DataStore and API access in Studio.")
+                                                    RichText::new("Controls studioAccessToApisAllowed and permissions (IsThirdPartyPurchaseAllowed / IsThirdPartyTeleportAllowed) on Roblox.")
                                                         .small()
                                                         .color(theme::current().text_muted),
                                                 );
@@ -6303,8 +6341,14 @@ impl Editor {
         if save_security_api {
             if let Some(u) = effective_universe_id {
                 let allow = self.cloud.exp_settings.studio_access_to_apis;
+                let allow_sales = self.cloud.exp_settings.allow_third_party_sales;
+                let allow_tp = self.cloud.exp_settings.allow_third_party_teleports;
                 let patch = serde_json::json!({
                     "studioAccessToApisAllowed": allow,
+                    "permissions": {
+                        "IsThirdPartyPurchaseAllowed": allow_sales,
+                        "IsThirdPartyTeleportAllowed": allow_tp,
+                    },
                 });
                 self.cloud.exp_settings.saving = true;
                 self.cloud.exp_settings.error = None;
@@ -7449,4 +7493,127 @@ mod saved_terrain_tests {
         assert_eq!(saved.decoration, Some(true));
         assert_eq!(saved.use_2022_materials, Some(true));
     }
+}
+
+/// Uploads any local `rbxtemp://rustudio/import/...` meshes, textures, and audio
+/// referenced in `dom` to Roblox and rewrites their `Content`/`ContentId` properties
+/// to real `rbxassetid://<id>` URIs so imported MeshParts render visibly in live games.
+pub(crate) fn materialize_local_assets_for_publish(
+    api: &rustudio_account::cloud::CloudApi,
+    group_id: Option<u64>,
+    dom: &mut rbx_dom_weak::WeakDom,
+) -> usize {
+    use rbx_dom_weak::types::{Content, ContentId, Variant};
+    use std::collections::HashMap;
+
+    const LOCAL_PREFIX: &str = "rbxtemp://rustudio/import/";
+    const PROP_KINDS: &[(&str, &str)] = &[
+        ("MeshId", "Mesh"),
+        ("MeshContent", "Mesh"),
+        ("TextureID", "Image"),
+        ("TextureId", "Image"),
+        ("TextureContent", "Image"),
+        ("Texture", "Image"),
+        ("ColorMap", "Image"),
+        ("ColorMapContent", "Image"),
+        ("NormalMap", "Image"),
+        ("NormalMapContent", "Image"),
+        ("RoughnessMap", "Image"),
+        ("RoughnessMapContent", "Image"),
+        ("MetalnessMap", "Image"),
+        ("MetalnessMapContent", "Image"),
+        ("EmissiveMaskContent", "Image"),
+        ("Image", "Image"),
+        ("ImageContent", "Image"),
+        ("SoundId", "Audio"),
+        ("AudioContent", "Audio"),
+    ];
+
+    let mut targets: Vec<(rbx_dom_weak::types::Ref, &'static str, &'static str, String)> = Vec::new();
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(inst) = dom.get_by_ref(r) else { continue };
+        for &(prop, kind) in PROP_KINDS {
+            let Some(val) = inst.properties.get(&rbx_dom_weak::ustr(prop)) else { continue };
+            let uri_opt = match val {
+                Variant::ContentId(c) => Some(c.as_str()),
+                Variant::Content(c) => c.as_uri(),
+                Variant::String(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(uri) = uri_opt {
+                if uri.starts_with(LOCAL_PREFIX) {
+                    targets.push((r, prop, kind, uri.to_string()));
+                }
+            }
+        }
+        stack.extend_from_slice(inst.children());
+    }
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let mut uploaded: HashMap<String, String> = HashMap::new();
+    let mut count = 0usize;
+    for (_, _, kind, uri) in &targets {
+        if uploaded.contains_key(uri) {
+            continue;
+        }
+        let Some(bytes) = rustudio_core::assets::generated(uri) else {
+            continue;
+        };
+        let (filename, mime) = match *kind {
+            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data"),
+            "Image" => {
+                if bytes.starts_with(b"\xFF\xD8") {
+                    ("texture.jpg", "image/jpeg")
+                } else {
+                    ("texture.png", "image/png")
+                }
+            }
+            "Audio" => {
+                if bytes.starts_with(b"OggS") {
+                    ("audio.ogg", "audio/ogg")
+                } else if bytes.starts_with(b"RIFF") {
+                    ("audio.wav", "audio/wav")
+                } else {
+                    ("audio.mp3", "audio/mpeg")
+                }
+            }
+            _ => continue,
+        };
+        let display_name = uri
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ImportedAsset");
+        match api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &bytes) {
+            Ok(asset_id) => {
+                uploaded.insert(uri.clone(), format!("rbxassetid://{asset_id}"));
+                count += 1;
+            }
+            Err(err) => {
+                log::warn!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+            }
+        }
+    }
+
+    if uploaded.is_empty() {
+        return 0;
+    }
+    for (r, prop, _, uri) in targets {
+        let Some(new_uri) = uploaded.get(&uri) else { continue };
+        let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        let key = rbx_dom_weak::ustr(prop);
+        let new_val = match inst.properties.get(&key) {
+            Some(Variant::ContentId(_)) => Some(Variant::ContentId(ContentId::from(new_uri.clone()))),
+            Some(Variant::Content(_)) => Some(Variant::Content(Content::from_uri(new_uri.clone()))),
+            Some(Variant::String(_)) => Some(Variant::String(new_uri.clone())),
+            _ => None,
+        };
+        if let Some(v) = new_val {
+            inst.properties.insert(key, v);
+        }
+    }
+    count
 }

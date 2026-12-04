@@ -53,6 +53,7 @@ struct Equipped {
     /// Each tool part relative to the handle.
     offsets: Vec<(Ref, Xform)>,
     client_told: bool,
+    last_parts_rev: u64,
 }
 
 /// A Tool's handle: its child BasePart named "Handle" (Roblox's RequiresHandle part).
@@ -1463,6 +1464,7 @@ impl Game {
                 parts,
                 offsets,
                 client_told: false,
+            last_parts_rev: 0,
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
@@ -1511,7 +1513,7 @@ impl Game {
         };
         let in_hand = cd.dom.get_by_ref(tool).map(|i| i.parent()) == Some(model);
         s.client_sim.hold(&parts, true);
-        s.game.client_tool = Some(Equipped { tool, parts, offsets, client_told: true });
+        s.game.client_tool = Some(Equipped { tool, parts, offsets, client_told: true, last_parts_rev: 0 });
         let mouse = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.input.mouse);
         // In the hand before Equipped fires: Roblox has the grip made by then, so a script
         // that reads Handle.CFrame there (a hanging lantern's, building on it) gets the hand.
@@ -1633,7 +1635,10 @@ impl Game {
     /// preventing unanchored parts added during `Equipped` from falling below
     /// `FallenPartsDestroyHeight`.
     fn follow_server_tool_parts(&mut self) {
-        let Some(tool) = self.play.as_ref().and_then(|s| s.game.equipped.as_ref().map(|e| e.tool)) else {
+        let cur_rev = self.doc.revision;
+        let Some(tool) = self.play.as_ref().and_then(|s| {
+            s.game.equipped.as_ref().and_then(|e| (e.last_parts_rev != cur_rev).then_some(e.tool))
+        }) else {
             return;
         };
         let in_tool: HashSet<Ref> = self
@@ -1647,6 +1652,7 @@ impl Game {
         let hx = handle.and_then(|h| rustudio_render::scene::xform_of(&self.doc, h));
         let Some(s) = self.play.as_mut() else { return };
         let Some(e) = s.game.equipped.as_mut() else { return };
+        e.last_parts_rev = cur_rev;
         let mut added: Vec<Ref> = Vec::new();
         for &r in &in_tool {
             if !e.parts.contains(&r) {

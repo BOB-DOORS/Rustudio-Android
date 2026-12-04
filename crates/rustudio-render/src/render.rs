@@ -30,7 +30,6 @@ pub(crate) fn scene_hdr_format(caps: &crate::gpu_caps::GpuCaps) -> wgpu::Texture
     if !caps.hdr_float_rt {
         wgpu::TextureFormat::Rgba8Unorm
     } else if cfg!(target_os = "android")
-        && caps.backend != wgpu::Backend::Gl
         && caps.features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
     {
         wgpu::TextureFormat::Rg11b10Ufloat
@@ -7963,7 +7962,10 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &target.depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: if keep_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: None,

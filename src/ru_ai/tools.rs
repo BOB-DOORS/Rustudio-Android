@@ -754,15 +754,28 @@ pub fn find_tool(name: &str) -> Option<&'static RuAiTool> {
     catalog().iter().find(|t| t.name == name)
 }
 
+fn contains_ascii_icase(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if needle.len() > h.len() {
+        return false;
+    }
+    h.windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
 pub fn search_tools(domain: Option<Domain>, query: &str, limit: usize) -> Vec<&'static RuAiTool> {
     let q = query.trim().to_ascii_lowercase();
+    let qb = q.as_bytes();
     catalog()
         .iter()
         .filter(|t| domain.is_none_or(|d| t.domain == d))
         .filter(|t| {
-            q.is_empty()
-                || t.name.to_ascii_lowercase().contains(&q)
-                || t.summary.to_ascii_lowercase().contains(&q)
+            qb.is_empty()
+                || contains_ascii_icase(&t.name, qb)
+                || contains_ascii_icase(&t.summary, qb)
         })
         .take(limit.max(1))
         .collect()

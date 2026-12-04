@@ -1678,7 +1678,10 @@ impl Editor {
             self.drag = None;
             self.part_drag = None;
         }
-        let handles = if !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
+        let pre_interaction_rev = self.game.doc.revision;
+        let pre_interaction_cam = (self.game.cam.pos, self.game.cam.yaw, self.game.cam.pitch);
+        let handles_computed = !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary));
+        let handles = if handles_computed {
             self.handles(rect)
         } else {
             Vec::new()
@@ -2102,7 +2105,10 @@ impl Editor {
         }
 
         // ------------------------------------------------------- overlays
-        self.game.scene.sync(&mut self.game.doc);
+        if self.game.doc.revision != pre_interaction_rev {
+            self.game.scene.sync(&mut self.game.doc);
+            self.game.scene_synced_frame = self.game.frame_no;
+        }
         let _overlays = rustudio_core::bench::scope("viewport_overlays");
         // Comparison captures show the scene alone (clean_view).
         if !self.clean_view {
@@ -2126,7 +2132,16 @@ impl Editor {
             self.hover_outline_refs.1 = refs;
         }
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() { Vec::new() } else { self.handles(rect) };
+        let handles = if self.part_drag.is_some() {
+            Vec::new()
+        } else if handles_computed
+            && self.game.doc.revision == pre_interaction_rev
+            && (self.game.cam.pos, self.game.cam.yaw, self.game.cam.pitch) == pre_interaction_cam
+        {
+            handles
+        } else {
+            self.handles(rect)
+        };
         // A grab point per handle: arrow/handle tips, and 45° along each ring
         // (where no other ring crosses it).
         self.gizmo_points = handles

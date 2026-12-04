@@ -269,8 +269,7 @@ fn clamp_moments(m: vec4<f32>) -> vec4<f32> {
     );
 }
 
-fn moments(px: vec2<i32>) -> vec4<f32> {
-    let hi = i32(u.rect.x) - 1;
+fn moments(px: vec2<i32>, hi: i32, inv_dims: vec2<f32>) -> vec4<f32> {
     let clamped = clamp(px, vec2<i32>(0), vec2<i32>(hi));
     let raw_d = DEPTH_READ_EXPR;
     let d = clamp(select(1.0, raw_d, raw_d == raw_d), 0.0, 1.0);
@@ -284,11 +283,13 @@ fn moments(px: vec2<i32>) -> vec4<f32> {
 @fragment
 fn fs_h(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(floor(p.xy));
-    var sum = moments(px) * u.hw[0].x;
+    let hi = i32(u.rect.x) - 1;
+    let inv_dims = vec2<f32>(1.0) / max(vec2<f32>(textureDimensions(depth_tex)), vec2<f32>(1.0));
+    var sum = moments(px, hi, inv_dims) * u.hw[0].x;
     for (var i = 1; i < 9; i++) {
         let w = u.hw[i / 4][i % 4];
         if (w <= 0.0) { break; }
-        sum += (moments(px + vec2<i32>(i, 0)) + moments(px - vec2<i32>(i, 0))) * w;
+        sum += (moments(px + vec2<i32>(i, 0), hi, inv_dims) + moments(px - vec2<i32>(i, 0), hi, inv_dims)) * w;
     }
     return clamp_moments(sum);
 }
@@ -489,7 +490,7 @@ impl SunShadows {
         });
         let v_bgs: [Option<wgpu::BindGroup>; CASCADES] = [const { None }; CASCADES];
         let depth_read = if crate::gpu_caps::depth_loads_as_float(device) {
-            "textureSampleLevel(depth_tex, depth_sampler, (vec2<f32>(clamped) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions(depth_tex)), 0.0).x"
+            "textureSampleLevel(depth_tex, depth_sampler, (vec2<f32>(clamped) + vec2<f32>(0.5)) * inv_dims, 0.0).x"
         } else {
             "textureLoad(depth_tex, clamped, 0)"
         };
@@ -587,9 +588,6 @@ impl SunShadows {
     pub fn forget(&mut self) {
         self.drawn = [None; CASCADES];
         self.drawn_dyn = [u64::MAX; CASCADES];
-        self.temp_sizes = [0; CASCADES];
-        self.temp_views = [const { None }; CASCADES];
-        self.v_bgs = [const { None }; CASCADES];
     }
 
     /// Lazily allocates or resizes per-cascade horizontal EVSM scratch targets

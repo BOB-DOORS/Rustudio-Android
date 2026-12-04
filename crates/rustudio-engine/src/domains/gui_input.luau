@@ -1467,14 +1467,18 @@ function ADORN_H.ring_point(o, d, c, n)
     if t < 0 then return nil end
     return o + d * t
 end
-function ADORN_H.world_slop(o, p)
+local cached_slop_scale = nil
+function ADORN_H.update_slop_scale()
     local _, vh = G.view()
     if not vh or vh < 1 then vh = 720 end
     local cam = workspace.CurrentCamera
     local fov = (cam and cam.FieldOfView) or 70
-    local half_h = 2 * math.tan(math.rad(fov) * 0.5)
+    cached_slop_scale = 2 * math.tan(math.rad(fov) * 0.5) * (32 / vh)
+end
+function ADORN_H.world_slop(o, p)
+    if not cached_slop_scale then ADORN_H.update_slop_scale() end
     local dist = (p - o).Magnitude
-    return math.max(0.14, dist * half_h * (32 / vh))
+    return math.max(0.14, dist * cached_slop_scale)
 end
 function ADORN_H.ray_point_perp(o, d, c)
     local along = math.max(0, (c - o):Dot(d))
@@ -1720,6 +1724,7 @@ local function along_axis(o, d, p, n)
     return (w:Dot(n) - b * w:Dot(d)) / denom
 end
 local function step_adorns()
+    ADORN_H.update_slop_scale()
     if next(tracked.Adorn) == nil then
         if hover_a or press then G.set_adorn_hot(false) end
         hover_a = nil press = nil
@@ -4041,7 +4046,6 @@ local function step_all(dt)
         or press ~= nil
         or mouse_moved
         or focused ~= nil
-        or next(tracked.Adorn) ~= nil
 end
 
 -- The Play server's plugin widgets (plugin_host/widgets_ui.rs, GUI

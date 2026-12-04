@@ -416,10 +416,12 @@ impl Editor {
         );
         self.ui_rects.insert("ruai.button", r);
         if resp
-            .on_hover_text(format!(
-                "RuAI Autonomous Agent ({} tools — API Key / OpenCode)",
-                tools::catalog().len()
-            ))
+            .on_hover_ui(|ui| {
+                ui.label(format!(
+                    "RuAI Autonomous Agent ({} tools — API Key / OpenCode)",
+                    tools::catalog().len()
+                ));
+            })
             .clicked()
         {
             self.ruai.panel_open = !self.ruai.panel_open;

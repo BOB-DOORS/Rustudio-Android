@@ -522,7 +522,7 @@ pub fn is_missing(id: &str, fidelity: u32) -> bool {
     let s = store();
     let key = (id.to_string(), fidelity);
     let states = s.states.lock().unwrap_or_else(|e| e.into_inner());
-    matches!(states.get(&key), Some(State::Missing(..)))
+    matches!(states.get(&key), Some(State::Missing(t, _)) if t.elapsed().as_secs() < 15)
 }
 
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),

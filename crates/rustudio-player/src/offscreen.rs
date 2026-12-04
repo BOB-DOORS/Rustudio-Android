@@ -405,11 +405,11 @@ pub fn present_mode(no_vsync: bool) -> egui_wgpu::wgpu::PresentMode {
     #[cfg(target_os = "android")]
     {
         return match rustudio_core::rustudio_settings::performance_value("present") {
-            "novsync" => PresentMode::AutoNoVsync,
+            "fifo" | "vsync" => PresentMode::Fifo,
             "immediate" => PresentMode::Immediate,
             "mailbox" => PresentMode::Mailbox,
             "relaxed" => PresentMode::FifoRelaxed,
-            _ => PresentMode::Fifo,
+            _ => PresentMode::AutoNoVsync,
         };
     }
     match rustudio_core::rustudio_settings::performance_value("present") {

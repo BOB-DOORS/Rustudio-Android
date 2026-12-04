@@ -526,7 +526,7 @@ pub fn rig_changed() {
 
 /// Whether instances of this class change which Bones skin a part.
 pub fn rig_class(class: &str) -> bool {
-    matches!(class, "Bone" | "FaceControls" | "Attachment") || rustudio_core::body::is_rigid_joint(class)
+    matches!(class, "Bone" | "FaceControls") || rustudio_core::body::is_rigid_joint(class)
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same

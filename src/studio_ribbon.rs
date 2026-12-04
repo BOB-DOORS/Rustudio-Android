@@ -25,8 +25,10 @@ fn divider(ui: &mut egui::Ui) {
 pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, enabled: bool) -> egui::Response {
     let pal = theme::current();
     let font = egui::FontId::proportional(11.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), pal.text).size().x);
-    let w = (tw + 10.0).max(48.0);
+    let col = if !enabled { pal.text_dim } else { pal.text };
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, col);
+    let gsz = galley.size();
+    let w = (gsz.x + 10.0).max(48.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), sense);
     let p = ui.painter();
@@ -38,15 +40,10 @@ pub fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, e
     } else if enabled && resp.hovered() {
         p.rect_filled(pill_r, 6.0, pal.hover);
     }
-    let col = if !enabled {
-        pal.text_dim
-    } else {
-        pal.text
-    };
     let icon_color = ribbon_icon_color(icon, &pal);
     let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
     rustudio_engine::ti::paint(p, icon_r, icon, icon_color);
-    p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
+    p.galley(egui::pos2(r.center().x - gsz.x * 0.5, r.max.y - 7.0 - gsz.y * 0.5), galley, col);
     resp
 }
 

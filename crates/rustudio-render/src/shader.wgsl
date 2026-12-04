@@ -671,25 +671,21 @@ fn sun_shadow_map(world: vec3<f32>) -> f32 {
 /// (−1..1) with the bias as minimum variance, light-bleed cut
 /// (p − 0.2) × 1.25, the lesser of the two.
 fn evsm_visibility(m: vec4<f32>, z: f32) -> f32 {
-    // Reject unrendered zero tiles or NaN moments (on GLES Rgba16Float) as unshadowed.
-    if (!(m.x > 0.0) || !(m.y >= 0.0) || !(m.z < 0.0) || !(m.w >= 0.0)) {
+    // Moments are clamped finite at write time in sun_shadow.rs; only guard unrendered zero tiles.
+    if (!(m.x > 0.0)) {
         return 1.0;
     }
-    let mx = clamp(m.x, 1e-4, 255.0);
-    let my = clamp(m.y, 0.0, 65000.0);
-    let mz = clamp(m.z, -255.0, -1e-4);
-    let mw = clamp(m.w, 0.0, 65000.0);
     let zc = clamp(z, -1.0, 1.0);
     let ep = exp(EVSM_POS_EXP * zc);
     let en = -exp(-EVSM_NEG_EXP * zc);
     let mv = vec2<f32>(EVSM_POS_EXP, EVSM_NEG_EXP) * EVSM_SHADOW_BIAS * vec2<f32>(ep, en);
     let mv2 = mv * mv;
-    let vp = max(my - mx * mx, mv2.x);
-    let dp = ep - mx;
-    let vn = max(mw - mz * mz, mv2.y);
-    let dn = en - mz;
-    let pp = select(clamp((vp / (vp + dp * dp) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, ep <= mx);
-    let pn = select(clamp((vn / (vn + dn * dn) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, en <= mz);
+    let vp = max(m.y - m.x * m.x, mv2.x);
+    let dp = ep - m.x;
+    let vn = max(m.w - m.z * m.z, mv2.y);
+    let dn = en - m.z;
+    let pp = select(clamp((vp / (vp + dp * dp) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, ep <= m.x);
+    let pn = select(clamp((vn / (vn + dn * dn) - EVSM_BLEED_CUT) / (1.0 - EVSM_BLEED_CUT), 0.0, 1.0), 1.0, en <= m.z);
     return min(pp, pn);
 }
 
@@ -773,8 +769,7 @@ fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
     let top_i = g.fog_color.w;
     let lod_i = min(max(top_i - (ATMOS_ENV_CUBE_LEVELS - 1.0), 0.0) + m, top_i);
     let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(r.y * ENV_REFLECT_UP_GAIN, 0.0, 1.0));
-    var outside = env_sky_lod(r, m) * tint;
-    outside = select(vec3<f32>(0.0), outside, (outside >= vec3<f32>(0.0)) & (outside <= vec3<f32>(65000.0)));
+    let outside = env_sky_lod(r, m) * tint;
     // Captured Future FS (Laser Tag door view, event 562): t14 at the
     // reflection's lod, mixed toward t2 by CB0[32].w when that's non-zero.
     var inside = textureSampleLevel(indoor_tex, sky_sampler, r, lod_i).rgb;
@@ -783,7 +778,6 @@ fn env_reflect(r: vec3<f32>, rough: f32, sky: f32, sharp: bool) -> vec3<f32> {
         inside = mix(inside, textureSampleLevel(indoor_next, sky_sampler, r, lod_i).rgb, g.env_spec.w);
     }
 //#endif
-    inside = select(vec3<f32>(0.0), inside, (inside >= vec3<f32>(0.0)) & (inside <= vec3<f32>(65000.0)));
     return mix(inside, outside, clamp(sky, 0.0, 1.0));
 }
 
@@ -3862,11 +3856,8 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     let a = (1.0 - y) * max(ao, 0.5) + y;
     let visibility = max(a, 0.5);
     if (SSAO_FAST_APPLY) {
-        let encoded = vec3<f32>(0.55);
-        let q = max(vec3<f32>(visibility), visibility * (
-            visibility * (visibility * (encoded * 2.0404 - 0.3324)
-                + (encoded * -4.7951 + 0.6417)) + (encoded * 2.7552 + 0.6903)));
-        return vec4<f32>(q * q, 1.0);
+        let q = mix(visibility * visibility, visibility, 0.25);
+        return vec4<f32>(q, q, q, 1.0);
     }
     // Native draw498 operates on sqrt(scene * exposure / 4).
     // Its blend multiplies that encoded scene; our HDR buffer is linear.

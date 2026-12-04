@@ -5833,7 +5833,9 @@ impl RustudioApp {
         // a phone.)
         #[cfg(target_os = "android")]
         if let Some(cpu) = self.cpu_usage {
-            let hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
+            let uncapped = rustudio_core::rustudio_settings::performance_value("present") != "fifo";
+            let base_hz = if self.refresh_hz > 1.0 { self.refresh_hz } else { 60.0 };
+            let hz = if uncapped { base_hz.max(100.0) } else { base_hz };
             crate::android::perf_hint::frame(
                 std::time::Duration::from_secs_f32(cpu.max(0.0)),
                 std::time::Duration::from_secs_f32(1.0 / hz),
@@ -5876,7 +5878,7 @@ impl RustudioApp {
                     let rev_before = ed.game.doc.revision;
                     Self::tick_plugins(ed, &mut self.last_plugin_tick, now);
                     ed.edit_audio_tick();
-                    if ed.plugin_ui.has_queued_input() || (ed.game.doc.revision != rev_before && !ed.plugins.is_idle()) {
+                    if ed.plugin_ui.has_queued_input() || (ed.game.doc.revision != rev_before && ed.plugins.active_plugin().is_some()) {
                         ctx.request_repaint();
                     }
                 }

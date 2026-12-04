@@ -116,6 +116,7 @@ struct Job {
     src_ptr: usize,
     /// Last uploaded uniform params (bit-exact) to skip redundant uniform writes.
     last_params: Option<[[u32; 4]; 5]>,
+    last_palette_hash: Option<u64>,
 }
 
 pub struct SkinGpu {
@@ -248,7 +249,7 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, src_ptr, last_params: None });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, src_ptr, last_params: None, last_palette_hash: None });
         }
         self.scratch_rows.clear();
         self.scratch_rows.reserve(req.palette.len() * 3);
@@ -260,8 +261,17 @@ impl SkinGpu {
         }
         let job = self.jobs.get_mut(&slot).expect("skin job");
         let mut uploaded = 0u64;
-        if !self.scratch_rows.is_empty() {
+        let mut phash: u64 = 0xcbf2_9ce4_8422_2325;
+        for row in &self.scratch_rows {
+            for &f in row {
+                phash ^= f.to_bits() as u64;
+                phash = phash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let palette_changed = job.last_palette_hash != Some(phash);
+        if palette_changed && !self.scratch_rows.is_empty() {
             queue.write_buffer(&job.palette, 0, bytemuck::cast_slice(&self.scratch_rows));
+            job.last_palette_hash = Some(phash);
             uploaded += (self.scratch_rows.len() * 16) as u64;
         }
         let raw_to_part = req.base.extent * req.scale;
@@ -278,14 +288,15 @@ impl SkinGpu {
             [o.x, o.y, o.z, 0.0],
         ];
         let params_bits: [[u32; 4]; 5] = params.map(|row| row.map(f32::to_bits));
-        if job.last_params != Some(params_bits) {
+        let params_changed = job.last_params != Some(params_bits);
+        if params_changed {
             queue.write_buffer(&job.params, 0, bytemuck::cast_slice(&params));
             job.last_params = Some(params_bits);
             uploaded += 80;
         }
         self.bytes += uploaded;
         rustudio_core::bench::add("skin_upload_bytes", 0.0, uploaded);
-        if !self.due.contains(&slot) {
+        if (palette_changed || params_changed) && !self.due.contains(&slot) {
             self.due.push(slot);
         }
     }

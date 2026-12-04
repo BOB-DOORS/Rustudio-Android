@@ -460,8 +460,10 @@ impl Editor {
         let max_rad = self.ui.smart_bones.cfg.max_angle_deg.to_radians() * 0.65;
         let decay = (-t * (0.6 + self.ui.smart_bones.cfg.damping * 2.0)).exp();
         let freq = 4.0 + self.ui.smart_bones.cfg.stiffness * 8.0;
-        let bones = self.ui.smart_bones.shake.bones.clone();
-        for (idx, b) in bones.iter().copied().enumerate() {
+        let transform_key = ustr("Transform");
+        let bone_count = self.ui.smart_bones.shake.bones.len();
+        for idx in 0..bone_count {
+            let b = self.ui.smart_bones.shake.bones[idx];
             if !self.game.doc.exists(b) {
                 continue;
             }
@@ -471,9 +473,9 @@ impl Editor {
             let q = Quat::from_euler(glam::EulerRot::XYZ, swing_x, 0.0, swing_z);
             let cf = cframe_from_pos_rot(Vec3::ZERO, q);
             if let Some(inst) = self.game.doc.dom.get_by_ref_mut(b) {
-                inst.properties.insert(ustr("Transform"), Variant::CFrame(cf));
+                inst.properties.insert(transform_key, Variant::CFrame(cf));
             }
-            self.game.doc.mark_prop(b, ustr("Transform"));
+            self.game.doc.mark_prop(b, transform_key);
         }
         if t >= 3.2 || decay < 0.015 {
             self.stop_smart_bones_preview();
@@ -534,7 +536,7 @@ impl Editor {
                 }
             }
         }
-        if !drawn_any {
+        if !drawn_any && self.ui.smart_bones.open {
             // Pre-generation planned preview along configured axis
             if let Some(part_xf) = self.game.scene.get(target).map(|p| p.xf) {
                 let size = part_size(&self.game.doc, target);

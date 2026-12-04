@@ -720,7 +720,8 @@ impl CloudsGpu {
             self.bsm_key = Some(key);
             pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &self.bsm_bg);
         }
-        let cover_due = self.last_cover_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250));
+        let cover_ms = if cfg!(target_os = "android") { 1500 } else { 250 };
+        let cover_due = self.last_cover_read.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(cover_ms));
         if self.readback == 0 && cover_due {
             self.last_cover_read = Some(std::time::Instant::now());
             pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &self.quarter_bg);

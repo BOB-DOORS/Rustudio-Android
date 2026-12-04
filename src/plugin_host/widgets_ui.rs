@@ -482,6 +482,7 @@ pub struct PluginUi {
     core_text_focus_visible: bool,
     /// Set centrally in `plugin_ui_note_open` when Android's soft keyboard
     /// releases a TextBox, consumed by `plugin_widget_ui` to surrender egui focus.
+    last_mouse_moved: bool,
     #[cfg(target_os = "android")]
     surrender_widget_focus: bool,
 }
@@ -1490,8 +1491,10 @@ impl Editor {
             let handle = adorn_handles;
             if moved || pos_changed {
                 q.push(In::Mouse("Move", None));
-            } else {
+                self.plugin_ui.last_mouse_moved = true;
+            } else if self.plugin_ui.last_mouse_moved {
                 q.push(In::Mouse("Idle", None));
+                self.plugin_ui.last_mouse_moved = false;
             }
             let mut saw_b1_down = false;
             for (b, down) in presses {
@@ -2456,13 +2459,13 @@ impl Editor {
                 sp.distance(pos) <= (screen_r + ADORN_TOUCH_PX * 0.5).max(ADORN_TOUCH_PX)
             })
         };
-        for container_name in ["Workspace", "CoreGui"] {
-            let Some(container) = doc.find_child(root, container_name) else {
-                continue;
-            };
-            let mut stack = vec![container];
-            while let Some(r) = stack.pop() {
-                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        let adorn_refs = self.plugin_ui.core.adorn_refs();
+        if adorn_refs.is_empty() {
+            return false;
+        }
+        let _ = root;
+        for &r in adorn_refs {
+            let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();
                 if matches!(
                     cls,
@@ -2615,8 +2618,6 @@ impl Editor {
                         }
                     }
                 }
-                stack.extend_from_slice(inst.children());
-            }
         }
         false
     }

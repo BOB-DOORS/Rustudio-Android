@@ -2289,12 +2289,14 @@ impl Gui {
                 );
             }
         }
-        let core_key = (self as *const Gui as usize, self.roots_doc);
-        if let Ok(mut map) = opaque_core_panels().lock() {
-            if map.len() > 32 && !map.contains_key(&core_key) {
-                map.clear();
+        if !opaque_core_set.is_empty() {
+            let core_key = (self as *const Gui as usize, self.roots_doc);
+            if let Ok(mut map) = opaque_core_panels().lock() {
+                if map.len() > 32 && !map.contains_key(&core_key) {
+                    map.clear();
+                }
+                map.insert(core_key, opaque_core_set);
             }
-            map.insert(core_key, opaque_core_set);
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
         {

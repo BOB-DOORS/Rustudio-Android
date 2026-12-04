@@ -2733,7 +2733,16 @@ impl Game {
             && !self.lighting.lightocc_dirty
             && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap && (p.blend <= 0.0 || p.blend >= 1.0))
             && self.renderer.as_ref().is_some_and(|r| !r.pipelines_compiling() && !r.has_stale_shadows());
-        let idle_key = can_idle_cache.then(|| {
+        let fast_match_possible = self.lighting.viewport_cache_key.as_ref().is_none_or(|prev| {
+            let r = self.renderer.as_ref().unwrap();
+            prev.doc_id == self.doc.id
+                && prev.doc_revision == self.doc.revision
+                && prev.size == size
+                && prev.static_gen == r.static_gen()
+                && prev.items_gen == r.items_generation()
+                && prev.asset_gen == self.asset_gen
+        });
+        let idle_key = (can_idle_cache && fast_match_possible).then(|| {
             let r = self.renderer.as_ref().unwrap();
             let aa_choice = rustudio_core::rustudio_settings::anti_aliasing_choice();
             let samples_key = match aa_choice {
@@ -2844,7 +2853,12 @@ impl Game {
                             lines: &lines,
                             sky: sky_on,
                             water: rustudio_render::water::WaterLook {
-                                time: std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32()),
+                                time: {
+                                    static CAPTURE_WATER_TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+                                    CAPTURE_WATER_TIME
+                                        .get_or_init(|| std::env::var("RUSTUDIO_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()))
+                                        .unwrap_or_else(|| rustudio_core::sim_clock::since(started).as_secs_f32())
+                                },
                                 ..self.water_waves
                             },
                             clouds,

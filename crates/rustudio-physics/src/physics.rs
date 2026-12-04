@@ -2423,7 +2423,8 @@ impl Physics {
         // Decompositions that finished since (or new mesh assets arrived): rebuild those parts.
         if !self.mesh_pending.is_empty() {
             let mesh_gen = rustudio_core::assets::mesh_generation();
-            let gen_advanced = mesh_gen != self.mesh_gen_seen;
+            let gen_advanced = mesh_gen != self.mesh_gen_seen
+                && self.mesh_checked.is_none_or(|t| t.elapsed().as_millis() >= 100);
             if gen_advanced
                 || self
                     .mesh_checked
@@ -2431,13 +2432,16 @@ impl Physics {
             {
                 self.mesh_gen_seen = mesh_gen;
                 self.mesh_checked = Some(std::time::Instant::now());
+                let mut seen: std::collections::HashMap<(&str, u32), bool> = std::collections::HashMap::new();
                 let done: Vec<Ref> = self
                     .mesh_pending
                     .iter()
                     .filter(|(_, (id, fid))| {
-                        let lk = crate::collision::hulls(id, *fid);
-                        !matches!(lk, crate::collision::Lookup::Pending)
-                            && !crate::collision::is_missing(id, *fid)
+                        *seen.entry((&**id, *fid)).or_insert_with(|| {
+                            let lk = crate::collision::hulls(id, *fid);
+                            !matches!(lk, crate::collision::Lookup::Pending)
+                                && !crate::collision::is_missing(id, *fid)
+                        })
                     })
                     .map(|(r, _)| *r)
                     .collect();

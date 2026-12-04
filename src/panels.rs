@@ -206,7 +206,7 @@ pub fn tab_icon_name(key: &str) -> &'static str {
         "asset_manager" => "folders",
         "terrain_editor" => "mountain",
         "output" => "terminal-2",
-        "clip_editor" | "anim_editor" => "movie",
+        "clip_editor" | "anim_editor" | "ru_animator" => "movie",
         "script" => "file-code",
         "file_sync" => "refresh-dot",
         "avatar_settings" | "character_builder" | "avatar_setup" | "accessory_editor" => "user-cog",

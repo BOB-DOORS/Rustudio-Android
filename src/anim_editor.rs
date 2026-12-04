@@ -175,6 +175,7 @@ struct GraphDragState {
 /// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
 pub struct AnimEditorState {
     pub anim_open: bool,
+    pub floating_moon_open: bool,
     pub plugin_popup_dismissed: bool,
     pub mode: AnimViewMode,
     pub setup_open: bool,
@@ -288,6 +289,7 @@ impl Default for AnimEditorState {
     fn default() -> Self {
         Self {
             anim_open: false,
+            floating_moon_open: false,
             plugin_popup_dismissed: false,
             mode: AnimViewMode::Clip,
             setup_open: false,
@@ -3859,6 +3861,10 @@ impl Editor {
             }
         }
 
+        if self.ui.anim.floating_moon_open {
+            self.floating_moon_animator_ui(ctx);
+        }
+
         // 3. Animation Editor is now hosted as a dockable Tab::AnimEditor (Bottom by default,
         // movable to Left/Right/Bottom or popped out as a floating window).
         if false && self.ui.anim.anim_open {
@@ -4231,6 +4237,241 @@ impl Editor {
         }
     }
 
+    /// Floating, touch-friendly Moon / Eclipse-style Animator window over the 3D viewport.
+    /// Keeps the default docked RuANIMATOR available while providing large touch targets,
+    /// floating timeline scrubbing, quick +Keyframe / -Delete / Copy / Paste / Reset Pose,
+    /// and a compact Rig + Clip + Joint picker that never covers the whole screen.
+    fn floating_moon_animator_ui(&mut self, ctx: &egui::Context) {
+        self.sync_anim_selection();
+        if self.ui.anim.playing {
+            ctx.request_repaint();
+        }
+        let mut open = self.ui.anim.floating_moon_open;
+        let screen = ctx.content_rect();
+        let w = (screen.width() * 0.78).clamp(320.0, 560.0);
+        let h = 236.0f32.min((screen.height() - 90.0).max(180.0));
+        let pal = anim_pal();
+
+        egui::Window::new("Animator · Floating")
+            .id(egui::Id::new("rustudio_floating_moon_animator"))
+            .open(&mut open)
+            .default_size(Vec2::new(w, h))
+            .default_pos(Pos2::new(
+                (screen.center().x - w * 0.5).max(screen.min.x + 8.0),
+                (screen.max.y - h - 36.0).max(screen.min.y + 44.0),
+            ))
+            .resizable(true)
+            .collapsible(true)
+            .show(ctx, |ui| {
+                let rigs = self.anim_cached_rigs();
+                let rig_r = self.ui.anim.rig_ref;
+                let clips = self.anim_cached_clips(rig_r);
+                let clip_r = self.ui.anim.clip_ref;
+
+                // Row 1: Rig + Clip + New Clip + Auto-Key
+                ui.horizontal_wrapped(|ui| {
+                    let rig_label = rig_r
+                        .and_then(|r| self.game.doc.dom.get_by_ref(r))
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "Select Rig".into());
+                    egui::ComboBox::from_id_salt("float_anim_rig")
+                        .selected_text(rig_label)
+                        .width(108.0)
+                        .show_ui(ui, |ui| {
+                            for (r, name) in rigs.iter() {
+                                if ui.selectable_label(self.ui.anim.rig_ref == Some(*r), name).clicked() {
+                                    self.stop_anim_preview();
+                                    self.ui.anim.rig_ref = Some(*r);
+                                    self.ui.anim.clip_ref = None;
+                                    self.ui.anim.selected_joint = None;
+                                }
+                            }
+                        });
+
+                    let clip_label = clip_r
+                        .and_then(|c| self.game.doc.dom.get_by_ref(c))
+                        .map(|i| i.name.clone())
+                        .unwrap_or_else(|| "Select Clip".into());
+                    egui::ComboBox::from_id_salt("float_anim_clip")
+                        .selected_text(clip_label)
+                        .width(118.0)
+                        .show_ui(ui, |ui| {
+                            for (c, name) in clips.iter() {
+                                if ui.selectable_label(self.ui.anim.clip_ref == Some(*c), name).clicked() {
+                                    self.ui.anim.clip_ref = Some(*c);
+                                    self.ui.anim.time = 0.0;
+                                    self.ui.anim.ping_pong_reverse = false;
+                                    self.sync_timeline_to_clip(*c);
+                                    if let Some(Variant::Bool(l)) = self.game.doc.prop(*c, "Loop") {
+                                        self.ui.anim.looping = l;
+                                    }
+                                    if let Some(rr) = rig_r {
+                                        self.apply_live_pose(rr, *c);
+                                    }
+                                }
+                            }
+                        });
+
+                    if let Some(rr) = rig_r {
+                        if ui.add_sized([74.0, 32.0], egui::Button::new("+ Clip")).clicked() {
+                            self.create_new_clip(rr);
+                        }
+                    }
+
+                    let auto_btn = egui::Button::new(if self.ui.anim.auto_key { "AutoKey: ON" } else { "AutoKey" })
+                        .fill(if self.ui.anim.auto_key { pal.anim_accent } else { pal.panel });
+                    if ui.add_sized([82.0, 32.0], auto_btn).clicked() {
+                        self.ui.anim.auto_key = !self.ui.anim.auto_key;
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Row 2: Touch-friendly transport & keyframe actions (36px height)
+                let kfs = clip_r.map(|cr| read_keyframes(&self.game.doc, cr)).unwrap_or_default();
+                let dur = kfs
+                    .iter()
+                    .map(|k| k.time)
+                    .fold(0.0f32, f32::max)
+                    .max(self.ui.anim.timeline_length)
+                    .max(0.1);
+
+                ui.horizontal_wrapped(|ui| {
+                    if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                        if ui.add_sized([38.0, 36.0], egui::Button::new("|<")).on_hover_text("Previous keyframe").clicked() {
+                            self.jump_prev_keyframe(rr, cr, &kfs);
+                        }
+                        let play_lbl = if self.ui.anim.playing { "Pause" } else { "Play" };
+                        let play_btn = egui::Button::new(play_lbl)
+                            .fill(if self.ui.anim.playing { pal.anim_accent } else { pal.panel });
+                        if ui.add_sized([58.0, 36.0], play_btn).clicked() {
+                            self.ui.anim.playing = !self.ui.anim.playing;
+                            self.ui.anim.last_tick = if self.ui.anim.playing { Some(Instant::now()) } else { None };
+                        }
+                        if ui.add_sized([48.0, 36.0], egui::Button::new("Stop")).clicked() {
+                            self.stop_anim_preview();
+                            self.ui.anim.time = 0.0;
+                            self.apply_live_pose(rr, cr);
+                        }
+                        if ui.add_sized([38.0, 36.0], egui::Button::new(">|")).on_hover_text("Next keyframe").clicked() {
+                            self.jump_next_keyframe(rr, cr, &kfs);
+                        }
+
+                        let add_btn = egui::Button::new("+ Keyframe").fill(pal.anim_accent);
+                        if ui.add_sized([92.0, 36.0], add_btn).clicked() {
+                            let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
+                            let _ = self.ensure_keyframe_at(cr, t);
+                            if let Some(jname) = self.ui.anim.selected_joint.clone() {
+                                let xf = evaluate_clip(&kfs, t).get(&jname).copied().unwrap_or(Xform {
+                                    pos: Vec3::ZERO,
+                                    rot: Mat3::IDENTITY,
+                                });
+                                self.write_joint_pose_inner(cr, t, &jname, xf, false);
+                            }
+                            self.ui.anim.selected_kf_time = Some(t);
+                            self.apply_live_pose(rr, cr);
+                        }
+
+                        if ui.add_sized([68.0, 36.0], egui::Button::new("- Key")).on_hover_text("Delete keyframe at playhead").clicked() {
+                            let t = self.ui.anim.selected_kf_time.unwrap_or(self.ui.anim.time);
+                            if let Some(kf) = kfs.iter().find(|k| (k.time - t).abs() < 0.015) {
+                                let _ = self.game.doc.remove(&[kf.kf_ref]);
+                                self.ui.anim.selected_kf_time = None;
+                                self.apply_live_pose(rr, cr);
+                            }
+                        }
+
+                        if ui.add_sized([54.0, 36.0], egui::Button::new("Copy")).clicked() {
+                            self.copy_current_keyframe(&kfs);
+                        }
+                        if ui.add_sized([58.0, 36.0], egui::Button::new("Paste")).clicked() {
+                            let t = self.ui.anim.time;
+                            self.paste_keyframe_at_time(rr, cr, t);
+                        }
+                        if ui.add_sized([74.0, 36.0], egui::Button::new("Reset Pose")).clicked() {
+                            self.reset_all_joints_at_playhead(rr, cr);
+                        }
+                    } else {
+                        ui.label("Select a Rig and Clip to animate.");
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Row 3: Joint picker + Loop + Length + Scrubbable Touch Timeline with Keyframe Diamonds
+                if let (Some(rr), Some(cr)) = (rig_r, clip_r) {
+                    let joints = rig_joints(&self.game.doc, rr);
+                    ui.horizontal(|ui| {
+                        let j_lbl = self.ui.anim.selected_joint.clone().unwrap_or_else(|| "All Joints".into());
+                        egui::ComboBox::from_id_salt("float_anim_joint")
+                            .selected_text(j_lbl)
+                            .width(130.0)
+                            .show_ui(ui, |ui| {
+                                for j in &joints {
+                                    if ui.selectable_label(self.ui.anim.selected_joint.as_deref() == Some(j.part1_name.as_str()), &j.part1_name).clicked() {
+                                        self.ui.anim.selected_joint = Some(j.part1_name.clone());
+                                        self.select(vec![j.motor]);
+                                    }
+                                }
+                            });
+                        let fps = self.ui.anim.fps.max(1);
+                        let frame = (self.ui.anim.time * fps as f32).round() as u32;
+                        ui.monospace(format!("{:.2}s (f{frame})", self.ui.anim.time));
+                        if ui.checkbox(&mut self.ui.anim.looping, "Loop").changed() {
+                            self.game.doc.set_props("Toggle Loop", vec![(cr, ustr("Loop"), Variant::Bool(self.ui.anim.looping))], None);
+                        }
+                    });
+
+                    // Custom touch-friendly scrub bar with keyframe diamonds
+                    let avail = ui.available_width().max(180.0);
+                    let (track_rect, resp) = ui.allocate_exact_size(Vec2::new(avail, 36.0), egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(track_rect);
+                    painter.rect_filled(track_rect, 6.0, pal.panel);
+                    painter.rect_stroke(track_rect, 6.0, egui::Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+
+                    let pad = 10.0;
+                    let inner_w = (track_rect.width() - pad * 2.0).max(1.0);
+                    for kf in &kfs {
+                        let kx = track_rect.min.x + pad + (kf.time / dur).clamp(0.0, 1.0) * inner_w;
+                        let cy = track_rect.center().y;
+                        let sel = self.ui.anim.selected_kf_time.is_some_and(|st| (st - kf.time).abs() < 0.015);
+                        let col = if sel { Color32::WHITE } else { pal.anim_accent };
+                        let r = 6.0;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(kx, cy - r),
+                                Pos2::new(kx + r, cy),
+                                Pos2::new(kx, cy + r),
+                                Pos2::new(kx - r, cy),
+                            ],
+                            col,
+                            egui::Stroke::new(1.0, Color32::BLACK),
+                        ));
+                    }
+                    let px = track_rect.min.x + pad + (self.ui.anim.time / dur).clamp(0.0, 1.0) * inner_w;
+                    painter.line_segment(
+                        [Pos2::new(px, track_rect.min.y + 3.0), Pos2::new(px, track_rect.max.y - 3.0)],
+                        egui::Stroke::new(2.5, Color32::from_rgb(255, 195, 70)),
+                    );
+
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let u = ((pos.x - (track_rect.min.x + pad)) / inner_w).clamp(0.0, 1.0);
+                            let mut t = u * dur;
+                            t = snap_time_to_fps(t, self.ui.anim.fps, self.ui.anim.snap_frames);
+                            self.ui.anim.time = t;
+                            self.ui.anim.selected_kf_time = kfs.iter().find(|k| (k.time - t).abs() < 0.015).map(|k| k.time);
+                            self.ui.anim.playing = false;
+                            self.ui.anim.last_tick = None;
+                            self.apply_live_pose(rr, cr);
+                        }
+                    }
+                }
+            });
+
+        self.ui.anim.floating_moon_open = open;
+    }
+
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
         if self.ui.anim.playing {
@@ -4439,6 +4680,23 @@ impl Editor {
                                         self.save_clip_to_anim_saves(rr, cr);
                                     }
                                 }
+                            }
+
+                            ui.separator();
+
+                            if icon_label_btn(
+                                ui,
+                                "layers",
+                                "Float UI",
+                                self.ui.anim.floating_moon_open,
+                                anim_pal().anim_accent,
+                                true,
+                                btn_h,
+                            )
+                            .on_hover_text("Open floating touch-friendly Moon/Eclipse-style Animator over the viewport")
+                            .clicked()
+                            {
+                                self.ui.anim.floating_moon_open = !self.ui.anim.floating_moon_open;
                             }
 
                             ui.separator();

@@ -113,7 +113,7 @@ public class StudioActivity extends NativeActivity {
     static {
         // Register libStudio_android.so with this ClassLoader so ART resolves
         // our nativeIme* JNI methods (NativeActivity's internal dlopen does not).
-        System.loadLibrary("Studio_android");
+        System.loadLibrary("studio_android");
     }
 
     // Implemented in Rust (libStudio_android.so)

@@ -375,6 +375,8 @@ pub struct PostFx {
     ubo_capacity_slots: usize,
     ubo: wgpu::Buffer,
     ubo_scratch: Vec<u8>,
+    /// Last uploaded UBO bytes to skip redundant per-frame `write_buffer` calls on static frames.
+    last_ubo: Vec<u8>,
     uniform_layout: wgpu::BindGroupLayout,
     samp_lin: wgpu::Sampler,
     samp_near: wgpu::Sampler,
@@ -681,6 +683,7 @@ impl PostFx {
             ubo_capacity_slots: INITIAL_UBO_SLOTS,
             ubo,
             ubo_scratch: Vec::with_capacity((ubo_stride as usize) * INITIAL_UBO_SLOTS),
+            last_ubo: Vec::new(),
             uniform_layout,
             samp_lin,
             samp_near,
@@ -753,6 +756,7 @@ impl PostFx {
             return;
         }
         self.ubo_capacity_slots = needed_slots.next_power_of_two();
+        self.last_ubo.clear();
         self.ubo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("postfx ubo"),
             size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
@@ -2184,7 +2188,11 @@ impl PostFx {
         if needed_slots > self.ubo_capacity_slots {
             self.ensure_ubo_capacity(device, needed_slots);
         }
-        queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+        if self.last_ubo != self.ubo_scratch {
+            queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
+            self.last_ubo.clear();
+            self.last_ubo.extend_from_slice(&self.ubo_scratch);
+        }
     }
 }
 

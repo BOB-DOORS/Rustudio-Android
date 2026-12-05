@@ -490,6 +490,10 @@ pub struct PlaySession {
     scratch_skip: rustc_hash::FxHashSet<Ref>,
     scratch_state_names: HashMap<Ref, &'static str>,
     scratch_map_s2c: rustudio_core::RefMap,
+    scratch_velocities: rustc_hash::FxHashMap<Ref, Vec3>,
+    scratch_part_touches: Vec<(Ref, Ref, bool)>,
+    scratch_client_only: HashSet<Ref>,
+    scratch_transient: rustc_hash::FxHashMap<(Ref, Ref), bool>,
 }
 
 impl PlaySession {
@@ -509,6 +513,10 @@ impl PlaySession {
             scratch_skip: Default::default(),
             scratch_state_names: Default::default(),
             scratch_map_s2c: Default::default(),
+            scratch_velocities: Default::default(),
+            scratch_part_touches: Vec::new(),
+            scratch_client_only: HashSet::new(),
+            scratch_transient: Default::default(),
             mode,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
@@ -4119,8 +4127,24 @@ impl Game {
         drop(sc);
         // Touch events (CanTouch parts only).
         let sc = rustudio_core::bench::scope("p3b_touch_prep");
-        // (A part only the client has, met by its character (physics_client_link.rs),
-        // is read from the client's document.)
+        // The local character's solver can regenerate several manifolds for
+        // the same part pair inside a frame. Its pair snapshot also includes
+        // contacts with client-only stand-ins. Use it for persistent edges,
+        // while the rest of the world keeps its solver events.
+        let (mut part_touches, mut transient, mut client_only) = self
+            .play
+            .as_mut()
+            .map(|s| {
+                (
+                    std::mem::take(&mut s.scratch_part_touches),
+                    std::mem::take(&mut s.scratch_transient),
+                    std::mem::take(&mut s.scratch_client_only),
+                )
+            })
+            .unwrap_or_default();
+        part_touches.clear();
+        transient.clear();
+        client_only.clear();
         let client_doc = self.play.as_ref().and_then(|s| s.other_doc.as_ref());
         let can_touch = |doc: &Document, r: Ref| {
             let v = doc.prop(r, "CanTouch").or_else(|| {
@@ -4128,14 +4152,8 @@ impl Game {
             });
             !matches!(v, Some(Variant::Bool(false)))
         };
-        // The local character's solver can regenerate several manifolds for
-        // the same part pair inside a frame. Its pair snapshot also includes
-        // contacts with client-only stand-ins. Use it for persistent edges,
-        // while the rest of the world keeps its solver events.
         let player = self.play.as_ref().and_then(|s| s.character.as_ref().map(|c| (s, c.model)));
         let is_character_part = |r| player.is_some_and(|(s, model)| s.physics.hums.of_part.get(&r) == Some(&model));
-        let mut part_touches = Vec::new();
-        let mut transient = rustc_hash::FxHashMap::default();
         for (a, b, began) in result.touches {
             if !can_touch(&self.doc, a) || !can_touch(&self.doc, b) {
                 continue;
@@ -4160,7 +4178,6 @@ impl Game {
             }
         }
         let character_touch_start = part_touches.len();
-        let mut client_only = HashSet::new();
         if let Some(mut now) = char_touches {
             now.retain(|(a, b)| can_touch(&self.doc, *a) && can_touch(&self.doc, *b));
             if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
@@ -4168,25 +4185,35 @@ impl Game {
                 part_touches.extend(ch.touch_pairs.difference(&now).map(|&(a, b)| (a, b, false)));
                 // A fast crossing can begin and end between snapshots.
                 // Keep one complete solver event pair for that crossing.
-                for (pair @ (a, b), ended) in transient {
+                for (pair @ (a, b), ended) in transient.drain() {
                     if ended && !now.contains(&pair) && !ch.touch_pairs.contains(&pair) {
                         part_touches.extend([(a, b, true), (a, b, false)]);
                     }
                 }
                 client_only.extend(part_touches[character_touch_start..].iter().map(|&(_, b, _)| b)
                     .filter(|&r| self.doc.dom.get_by_ref(r).is_none()));
-                ch.touching = now.iter().map(|&(_, b)| b).collect();
+                ch.touching.clear();
+                ch.touching.extend(now.iter().map(|&(_, b)| b));
                 ch.touching.extend(ch.dynamic.floor_part.filter(|r| {
                     !matches!(self.doc.prop(*r, "CanTouch"), Some(Variant::Bool(false)))
                 }));
                 ch.touch_pairs = now;
             }
         }
-        let velocities = self
+        transient.clear();
+        if let Some(s) = self.play.as_mut() {
+            s.scratch_transient = transient;
+        }
+        let mut velocities = self
             .play
-            .as_ref()
-            .map(|s| s.physics.velocities())
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.scratch_velocities))
             .unwrap_or_default();
+        if let Some(s) = self.play.as_ref() {
+            s.physics.velocities_into(&mut velocities);
+        } else {
+            velocities.clear();
+        }
         let time = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
         let mut state_names: HashMap<Ref, &'static str> = self
             .play
@@ -4276,7 +4303,7 @@ impl Game {
         let ended = std::mem::take(ended);
         let (mode, dt, realtime) = (phase.mode, phase.dt, phase.realtime);
         let (humanoid_server, seat_server) = (phase.humanoid_server, phase.seat_server);
-        let velocities = std::mem::take(&mut phase.velocities);
+        let mut velocities = std::mem::take(&mut phase.velocities);
         let mut state_names = std::mem::take(&mut phase.state_names);
         let sc = rustudio_core::bench::scope("p6_client_lua");
         if mode == RunMode::Play {
@@ -4856,6 +4883,12 @@ impl Game {
                 s.scratch_map_s2c = map_s2c;
                 state_names.clear();
                 s.scratch_state_names = state_names;
+                velocities.clear();
+                s.scratch_velocities = velocities;
+                phase.part_touches.clear();
+                s.scratch_part_touches = std::mem::take(&mut phase.part_touches);
+                phase.client_only.clear();
+                s.scratch_client_only = std::mem::take(&mut phase.client_only);
             }
             if let Some((seat, ti, tf, si, sf)) = vehicle_changed {
                 self.with_side(Side::Server, |rt, _, _| {
@@ -4916,17 +4949,17 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 // Velocities client scripts gave parts (the character's own
                 // stay for client_root_movers).
-                let own: HashSet<Ref> =
-                    s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
                 let vel: Vec<(Ref, glam::Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
-                    Some(mut w) => {
+                    Some(w) if !w.velocity_requests.is_empty() => {
+                        let own: HashSet<Ref> =
+                            s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
                         let (keep, take) = std::mem::take(&mut w.velocity_requests)
                             .into_iter()
                             .partition(|(r, _)| own.contains(r));
                         w.velocity_requests = keep;
                         take
                     }
-                    None => Vec::new(),
+                    _ => Vec::new(),
                 };
                 // … and the assemblies this player owns besides its character
                 // (SetNetworkOwner(player)): in Studio the owning client simulates
@@ -4943,8 +4976,14 @@ impl Game {
                 } else {
                     Vec::new()
                 };
-                let owned = s.physics.owned_bodies(&roots);
-                s.physics.client_owned = owned.clone();
+                let owned = if roots.is_empty() {
+                    s.physics.client_owned.clear();
+                    Default::default()
+                } else {
+                    let owned = s.physics.owned_bodies(&roots);
+                    s.physics.client_owned.clone_from(&owned);
+                    owned
+                };
                 let vel: Vec<(Ref, glam::Vec3)> = if owned.is_empty() {
                     vel
                 } else {

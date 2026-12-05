@@ -1501,6 +1501,12 @@ impl Editor {
     }
 
     pub fn save(&mut self) {
+        if self.game.play.is_some() {
+            if let Some(r) = self.active_script_tab() {
+                self.save_playtest_script_to_edit(r);
+                return;
+            }
+        }
         if self.project.is_some() {
             return self.save_project();
         }

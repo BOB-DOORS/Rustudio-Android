@@ -338,6 +338,8 @@ pub struct SunShadows {
     last_dyn_gen: u64,
     dyn_idle_frames: u8,
     frame: u64,
+    /// Last cascade array uploaded into `pass_buf`, to skip redundant uniform writes.
+    last_uploaded: Option<[Cascade; CASCADES]>,
 }
 
 impl SunShadows {
@@ -496,7 +498,7 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0 }
+        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], drawn_dyn: [0; CASCADES], last_dyn_gen: 0, dyn_idle_frames: 0, frame: 0, last_uploaded: None }
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -548,6 +550,16 @@ impl SunShadows {
     pub fn forget(&mut self) {
         self.drawn = [None; CASCADES];
         self.drawn_dyn = [u64::MAX; CASCADES];
+        self.last_uploaded = None;
+    }
+
+    /// Uploads the passes' constants only when they changed since the last upload.
+    pub fn upload_if_changed(&mut self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
+        if self.last_uploaded.as_ref() == Some(cascades) {
+            return;
+        }
+        self.upload(queue, cascades);
+        self.last_uploaded = Some(*cascades);
     }
 
     /// Uploads the passes' constants; before any of them is encoded.

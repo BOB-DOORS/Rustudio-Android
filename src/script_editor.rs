@@ -1141,6 +1141,8 @@ pub struct ScriptTabs {
     pub portrait_bar_keep_kb: bool,
     /// Multi-frame hold counter keeping Gboard & editor focus alive across tap-release frames.
     pub portrait_bar_keep_kb_frames: u8,
+    /// Brief status toast shown in the Script Editor toolbar: `(message, is_warning, created_at)`.
+    pub save_toast: Option<(String, bool, Instant)>,
 }
 
 impl ScriptTabs {
@@ -1328,7 +1330,85 @@ impl Editor {
         }
     }
 
+    /// Saves the current buffer/source of script `r` from Playtest mode back
+    /// into the Edit DataModel (`play_saved_doc`), matching by `Ref` or
+    /// hierarchical path (including StarterPlayerScripts / StarterGui /
+    /// StarterPack / StarterCharacterScripts runtime clones).
+    pub fn save_playtest_script_to_edit(&mut self, r: Ref) -> bool {
+        if self.game.play.is_none() {
+            return false;
+        }
+        let text = self
+            .scripts
+            .bufs
+            .get(&r)
+            .map(|b| b.text.clone())
+            .or_else(|| match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            })
+            .or_else(|| {
+                self.game.play_saved_doc().and_then(|d| match d.prop(r, "Source") {
+                    Some(Variant::String(s)) => Some(s),
+                    _ => None,
+                })
+            });
+        let Some(text) = text else {
+            let msg = "Could not read script source to save to Edit mode".to_string();
+            self.scripts.save_toast = Some((msg.clone(), true, Instant::now()));
+            self.warn(msg);
+            return false;
+        };
+
+        // Keep live Playtest doc in sync with buffer if present.
+        if self.game.doc.dom.get_by_ref(r).is_some() {
+            let cur_live = match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => Some(s),
+                _ => None,
+            };
+            if cur_live.as_deref() != Some(text.as_str()) {
+                self.game.doc.set_props(
+                    "Edit script",
+                    vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(text.clone()))],
+                    Some(format!("source:{r:?}")),
+                );
+                if let Some(b) = self.scripts.bufs.get_mut(&r) {
+                    b.last_doc_source = text.clone();
+                }
+            }
+        }
+
+        let lookup = ScriptLookupInfo::from_doc(&self.game.doc, r);
+        let res = match self.game.play_saved_doc_mut() {
+            Some(edit_doc) => save_script_source_with_lookup(edit_doc, &lookup, &text),
+            None => Err("Edit DataModel is unavailable".to_string()),
+        };
+        match res {
+            Ok((_edit_ref, script_name)) => {
+                let msg = format!("Saved {script_name} to Edit mode");
+                self.scripts.save_toast = Some((msg.clone(), false, Instant::now()));
+                self.info(msg);
+                true
+            }
+            Err(err_msg) => {
+                self.scripts.save_toast = Some((err_msg.clone(), true, Instant::now()));
+                self.warn(err_msg);
+                false
+            }
+        }
+    }
+
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
+        // If a script tab was opened in Edit mode before starting Playtest,
+        // seamlessly resolve it to its live Playtest counterpart by path.
+        let r = if self.game.doc.dom.get_by_ref(r).is_none() {
+            self.game
+                .play_saved_doc()
+                .and_then(|edit_doc| find_matching_script_in_edit_doc(edit_doc, &self.game.doc, r))
+                .unwrap_or(r)
+        } else {
+            r
+        };
         self.live_draft_toolbar(ui, r);
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             ui.add_space(12.0);
@@ -1411,10 +1491,23 @@ impl Editor {
             }
         }
 
+        let is_playing = self.game.play.is_some();
         let is_maximized = self.scripts.maximized == Some(r);
         let is_portrait = self.scripts.script_portrait;
         let mut toggle_maximize = false;
         let mut toggle_portrait = false;
+        let mut save_to_edit = false;
+        let active_toast = self
+            .scripts
+            .save_toast
+            .as_ref()
+            .filter(|(_, _, t)| t.elapsed() < Duration::from_secs(4))
+            .map(|(m, is_warn, _)| (m.clone(), *is_warn));
+        if active_toast.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        } else if self.scripts.save_toast.is_some() {
+            self.scripts.save_toast = None;
+        }
 
         let pal = crate::studio_ui::theme::current();
         let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
@@ -1441,6 +1534,11 @@ impl Editor {
                     ui.label(rustudio_engine::ti::text("check", 12.0).color(color));
                     ui.label(RichText::new("no syntax errors").small().color(color));
                 }
+            }
+            if let Some((ref toast_msg, is_warn)) = active_toast {
+                let col = if is_warn { pal.warning } else { pal.success };
+                ui.separator();
+                ui.label(RichText::new(toast_msg).small().strong().color(col));
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1510,6 +1608,21 @@ impl Editor {
                     }
                 }
 
+                if is_playing {
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save to Edit").size(13.0).strong().color(pal.text_on_accent),
+                    )
+                    .fill(pal.accent)
+                    .min_size(egui::vec2(92.0, btn_h));
+                    if ui
+                        .add(save_btn)
+                        .on_hover_text("Save script edits back to Edit mode (Ctrl+S)")
+                        .clicked()
+                    {
+                        save_to_edit = true;
+                    }
+                }
+
             });
         });
         });
@@ -1532,6 +1645,7 @@ impl Editor {
             let sc_replace = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::H);
             let sc_goto = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::G);
             let sc_comment = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Slash);
+            let sc_save = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
 
             let prefill_selection = |ctx: &egui::Context, buf: &mut ScriptBuf| {
                 if let Some(st) = egui::TextEdit::load_state(ctx, editor_id) {
@@ -1574,6 +1688,8 @@ impl Editor {
                 buf.goto_bar.input.clear();
                 buf.goto_bar.focus_input = true;
                 buf.ac.open = false;
+            } else if is_playing && ui.input_mut(|i| i.consume_shortcut(&sc_save)) {
+                save_to_edit = true;
             } else if ui.input_mut(|i| i.consume_shortcut(&sc_comment)) {
                 do_toggle_comment = true;
             } else if !buf.ac.open
@@ -3075,6 +3191,9 @@ impl Editor {
         }
 
         // Apply toolbar button actions after mutable borrows of `buf` are done.
+        if save_to_edit {
+            self.save_playtest_script_to_edit(r);
+        }
         if toggle_maximize {
             if is_maximized {
                 self.scripts.maximized = None;
@@ -3144,6 +3263,155 @@ impl Editor {
         parts.reverse();
         parts.join(".")
     }
+}
+
+pub(crate) fn is_script_class(class: &str) -> bool {
+    matches!(class, "Script" | "LocalScript" | "ModuleScript")
+}
+
+/// Returns the dot-separated DataModel path of `r` (e.g. `ServerScriptService.MyScript`).
+pub(crate) fn instance_path_in_doc(doc: &rustudio_core::doc::Document, r: Ref) -> Option<String> {
+    doc.dom.get_by_ref(r)?;
+    let root = doc.dom.root_ref();
+    let mut parts = Vec::new();
+    let mut cur = r;
+    while let Some(i) = doc.dom.get_by_ref(cur) {
+        if cur == root {
+            break;
+        }
+        parts.push(i.name.clone());
+        cur = i.parent();
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+/// Maps a Playtest script path to candidate Edit DataModel paths, handling
+/// exact paths as well as runtime clones under `Players.<Name>` and `Workspace.<Name>`.
+pub(crate) fn candidate_edit_paths(play_path: &str) -> Vec<String> {
+    let mut out = vec![play_path.to_string()];
+    let parts: Vec<&str> = play_path.split('.').collect();
+    if parts.len() >= 4 && parts[0] == "Players" {
+        let rest = parts[3..].join(".");
+        match parts[2] {
+            "PlayerScripts" => out.push(format!("StarterPlayer.StarterPlayerScripts.{rest}")),
+            "PlayerGui" => out.push(format!("StarterGui.{rest}")),
+            "Backpack" => out.push(format!("StarterPack.{rest}")),
+            _ => {}
+        }
+    } else if parts.len() >= 3 && parts[0] == "Workspace" {
+        let rest = parts[2..].join(".");
+        out.push(format!("StarterPlayer.StarterCharacterScripts.{rest}"));
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct ScriptLookupInfo {
+    r: Ref,
+    path: Option<String>,
+    class: Option<String>,
+    name: Option<String>,
+}
+
+impl ScriptLookupInfo {
+    fn from_doc(doc: &rustudio_core::doc::Document, r: Ref) -> Self {
+        let inst = doc.dom.get_by_ref(r);
+        Self {
+            r,
+            path: instance_path_in_doc(doc, r),
+            class: inst.map(|i| i.class.to_string()),
+            name: inst.map(|i| i.name.clone()),
+        }
+    }
+}
+
+fn find_matching_script_by_lookup(
+    edit_doc: &rustudio_core::doc::Document,
+    lookup: &ScriptLookupInfo,
+) -> Option<Ref> {
+    // 1. Direct Ref match (preserved Refs or Edit-mode tab Refs).
+    if let Some(inst) = edit_doc.dom.get_by_ref(lookup.r) {
+        if is_script_class(inst.class.as_str()) {
+            let class_ok = lookup.class.as_deref().is_none_or(|c| c == inst.class.as_str());
+            let name_ok = lookup.name.as_deref().is_none_or(|n| n == inst.name.as_str());
+            if class_ok && name_ok {
+                return Some(lookup.r);
+            }
+        }
+    }
+    // 2. Hierarchical path match (including Starter* runtime clone remappings).
+    let play_path = lookup.path.as_deref()?;
+    for cand in candidate_edit_paths(play_path) {
+        let mut fallback: Option<Ref> = None;
+        for inst in edit_doc.dom.descendants() {
+            if !is_script_class(inst.class.as_str()) {
+                continue;
+            }
+            let cand_ref = inst.referent();
+            if instance_path_in_doc(edit_doc, cand_ref).as_deref() == Some(cand.as_str()) {
+                if lookup.class.as_deref() == Some(inst.class.as_str()) {
+                    return Some(cand_ref);
+                }
+                if fallback.is_none() {
+                    fallback = Some(cand_ref);
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+    None
+}
+
+/// Finds the script in `edit_doc` corresponding to `play_ref` in `play_doc`.
+pub(crate) fn find_matching_script_in_edit_doc(
+    play_doc: &rustudio_core::doc::Document,
+    edit_doc: &rustudio_core::doc::Document,
+    play_ref: Ref,
+) -> Option<Ref> {
+    let lookup = ScriptLookupInfo::from_doc(play_doc, play_ref);
+    find_matching_script_by_lookup(edit_doc, &lookup)
+}
+
+fn save_script_source_with_lookup(
+    edit_doc: &mut rustudio_core::doc::Document,
+    lookup: &ScriptLookupInfo,
+    source: &str,
+) -> Result<(Ref, String), String> {
+    let Some(edit_ref) = find_matching_script_by_lookup(edit_doc, lookup) else {
+        let label = lookup
+            .name
+            .clone()
+            .or_else(|| lookup.path.clone())
+            .unwrap_or_else(|| "Script".to_string());
+        return Err(format!("Could not find {label} in Edit mode"));
+    };
+    let script_name = edit_doc
+        .dom
+        .get_by_ref(edit_ref)
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "Script".to_string());
+    edit_doc.set_props(
+        "Save script from Playtest",
+        vec![(edit_ref, rbx_dom_weak::ustr("Source"), Variant::String(source.to_string()))],
+        None,
+    );
+    Ok((edit_ref, script_name))
+}
+
+/// Saves `source` from a Playtest script `play_ref` back into `edit_doc`,
+/// returning `(edit_ref, script_name)` on success.
+#[cfg(test)]
+pub(crate) fn save_script_source_to_edit_doc(
+    play_doc: &rustudio_core::doc::Document,
+    edit_doc: &mut rustudio_core::doc::Document,
+    play_ref: Ref,
+    source: &str,
+) -> Result<(Ref, String), String> {
+    let lookup = ScriptLookupInfo::from_doc(play_doc, play_ref);
+    save_script_source_with_lookup(edit_doc, &lookup, source)
 }
 
 fn buf_needs_repaint(b: Option<&ScriptBuf>) -> bool {
@@ -3409,5 +3677,100 @@ end";
 
         // Backspace landing right after an existing newline must NOT trigger auto-indent
         assert!(apply_newline_auto_indent("if x then\nx", "if x then\n", 10).is_none());
+    }
+
+    #[test]
+    fn playtest_script_save_matches_by_path_and_marks_edit_doc_dirty() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let service_or_insert = |doc: &mut Document, name: &str| -> Ref {
+            let root = doc.dom.root_ref();
+            doc.dom
+                .get_by_ref(root)
+                .unwrap()
+                .children()
+                .iter()
+                .copied()
+                .find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.name == name))
+                .unwrap_or_else(|| doc.insert(root, InstanceBuilder::new(name).with_name(name)))
+        };
+
+        let mut edit_doc = Document::new_place();
+        let edit_sss = service_or_insert(&mut edit_doc, "ServerScriptService");
+        let edit_script = edit_doc.insert(
+            edit_sss,
+            InstanceBuilder::new("Script")
+                .with_name("MainLoop")
+                .with_property("Source", Variant::String("print('old')".into())),
+        );
+        let edit_sp = service_or_insert(&mut edit_doc, "StarterPlayer");
+        let edit_sps = edit_doc.insert(edit_sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts"));
+        let edit_local = edit_doc.insert(
+            edit_sps,
+            InstanceBuilder::new("LocalScript")
+                .with_name("ClientHud")
+                .with_property("Source", Variant::String("print('hud old')".into())),
+        );
+        edit_doc.mark_saved_at(edit_doc.revision);
+        assert!(!edit_doc.dirty());
+
+        // Separate Playtest DataModel with distinct Refs (simulating cloned server/client DOM).
+        let mut play_doc = Document::new_place();
+        let play_sss = service_or_insert(&mut play_doc, "ServerScriptService");
+        let play_script = play_doc.insert(
+            play_sss,
+            InstanceBuilder::new("Script")
+                .with_name("MainLoop")
+                .with_property("Source", Variant::String("print('new from playtest')".into())),
+        );
+        assert_ne!(play_script, edit_script);
+
+        // Save by exact hierarchical path: ServerScriptService.MainLoop
+        let (saved_ref, saved_name) = save_script_source_to_edit_doc(
+            &play_doc,
+            &mut edit_doc,
+            play_script,
+            "print('new from playtest')",
+        )
+        .expect("should match ServerScriptService.MainLoop");
+        assert_eq!(saved_ref, edit_script);
+        assert_eq!(saved_name, "MainLoop");
+        assert_eq!(
+            edit_doc.prop(edit_script, "Source"),
+            Some(Variant::String("print('new from playtest')".into()))
+        );
+        assert!(edit_doc.dirty(), "Edit document must be marked dirty after saving script from Playtest");
+
+        // Save by runtime-cloned path: Players.Player1.PlayerScripts.ClientHud -> StarterPlayer.StarterPlayerScripts.ClientHud
+        let play_players = service_or_insert(&mut play_doc, "Players");
+        let player1 = play_doc.insert(play_players, InstanceBuilder::new("Player").with_name("Player1"));
+        let ps = play_doc.insert(player1, InstanceBuilder::new("PlayerScripts").with_name("PlayerScripts"));
+        let play_local = play_doc.insert(
+            ps,
+            InstanceBuilder::new("LocalScript")
+                .with_name("ClientHud")
+                .with_property("Source", Variant::String("print('hud updated')".into())),
+        );
+        let (saved_local_ref, saved_local_name) = save_script_source_to_edit_doc(
+            &play_doc,
+            &mut edit_doc,
+            play_local,
+            "print('hud updated')",
+        )
+        .expect("should remap Players.Player1.PlayerScripts.ClientHud to StarterPlayerScripts");
+        assert_eq!(saved_local_ref, edit_local);
+        assert_eq!(saved_local_name, "ClientHud");
+        assert_eq!(
+            edit_doc.prop(edit_local, "Source"),
+            Some(Variant::String("print('hud updated')".into()))
+        );
+
+        // Dynamically created script absent from Edit mode returns an error cleanly.
+        let runtime_only = play_doc.insert(
+            play_sss,
+            InstanceBuilder::new("Script").with_name("RuntimeOnly"),
+        );
+        assert!(save_script_source_to_edit_doc(&play_doc, &mut edit_doc, runtime_only, "-- test").is_err());
     }
 }

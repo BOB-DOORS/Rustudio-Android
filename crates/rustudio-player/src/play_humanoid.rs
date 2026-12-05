@@ -78,6 +78,11 @@ pub(crate) struct HumDyn {
     /// Part-local offset computed when MoveTo(world_pos, part) is called, so
     /// world-space WalkToPoint is not double-transformed while tracking moving parts.
     pub(super) walk_to_local: Option<Vec3>,
+    /// Reusable per-frame scratch maps for `hum_sync_collide` and `hum_pose`.
+    scratch_collide: HashMap<Ref, bool>,
+    scratch_local: HashMap<Ref, Xform>,
+    scratch_rest: HashMap<Ref, Xform>,
+    empty_transforms: HashMap<Ref, Xform>,
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -92,7 +97,7 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, last_walk_to_part: None, walk_to_local: None }
+        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), swim_vy: None, seat_wait: None, seat_left: None, roots_seen: None, script_root: None, deferred_server_root: None, last_walk_to_part: None, walk_to_local: None, scratch_collide: HashMap::new(), scratch_local: HashMap::new(), scratch_rest: HashMap::new(), empty_transforms: HashMap::new() }
     }
 }
 
@@ -1037,7 +1042,12 @@ impl Game {
     /// The colliders follow each part's CanCollide (the owning client's copy).
     fn hum_sync_collide(&mut self, model: Ref) {
         let Some(s) = self.play.as_mut() else { return };
-        let mut collide: HashMap<Ref, bool> = HashMap::new();
+        let mut collide = s
+            .character
+            .as_mut()
+            .map(|ch| std::mem::take(&mut ch.dynamic.scratch_collide))
+            .unwrap_or_default();
+        collide.clear();
         for i in self.doc.dom.descendants_of(model) {
             if !doc::is_a(&i.class, "BasePart") {
                 continue;
@@ -1048,6 +1058,10 @@ impl Game {
             collide.insert(r, !matches!(v, Some(Variant::Bool(false))));
         }
         s.physics.sync_humanoid_collide(model, &collide);
+        collide.clear();
+        if let Some(ch) = s.character.as_mut() {
+            ch.dynamic.scratch_collide = collide;
+        }
     }
 
     /// Where the SeatWeld holds the root: seat · C0 · C1⁻¹.
@@ -1172,17 +1186,31 @@ impl Game {
         // colliders follow it relative to the root like the rig's, at rest too,
         // so the assembly's mass and centre of mass count the tool where it is
         // held, not where its parts were before it was equipped.
-        let (local, rest) = {
+        let (mut local_map, mut rest_map) = match self.play.as_mut().and_then(|s| s.character.as_mut()) {
+            Some(ch) => (
+                std::mem::take(&mut ch.dynamic.scratch_local),
+                std::mem::take(&mut ch.dynamic.scratch_rest),
+            ),
+            None => return,
+        };
+        local_map.clear();
+        rest_map.clear();
+        {
             let Some(ch) = self.play.as_ref().and_then(|s| s.character.as_ref()) else { return };
             let mut local = ch.rig.solve(ident, &transforms);
-            let mut rest = ch.rig.solve(ident, &HashMap::new());
+            let mut rest = ch.rig.solve(ident, &ch.dynamic.empty_transforms);
             local.extend(self.tool_pose(&local));
             rest.extend(self.tool_pose(&rest));
-            (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
-        };
+            local_map.extend(local);
+            rest_map.extend(rest);
+        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
-        s.physics.set_humanoid_pose(ch.model, &local, &rest);
+        s.physics.set_humanoid_pose(ch.model, &local_map, &rest_map);
+        local_map.clear();
+        rest_map.clear();
+        ch.dynamic.scratch_local = local_map;
+        ch.dynamic.scratch_rest = rest_map;
         ch.dynamic.transforms = transforms;
     }
 

@@ -423,7 +423,7 @@ impl Game {
                     .collect()
             });
             // The open menu takes the keys (R, L); the game hears none.
-            if core_scripts || !USE_NATIVE_CORE_UI_FALLBACK || !self.game_menu_keys(&taps) {
+            if core_scripts || !self.game_menu_keys(&taps) {
                 // (A focused TextBox has them: game-processed, Enter included.)
                 let processed = self.gui.focus.is_some();
                 if let Some(s) = self.play.as_mut() {

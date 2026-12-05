@@ -1271,7 +1271,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     }
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&partial, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    write_marker_atomic(&dest.join(CORE_MODELS_MARKER), &format!("{version}\n"))?;
+    write_marker_atomic(&dest.join(CORE_CONTENT_MARKER), &format!("{version}\n"))?;
     progress(&format!("installed in {}", dest.display()));
     // Play has what it needs from here (character, player scripts, fonts,
     // textures). What follows is the editor's finish, which may take a

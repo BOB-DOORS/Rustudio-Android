@@ -422,23 +422,14 @@ impl Game {
                     })
                     .collect()
             });
-            // The open menu takes the keys (R, L); the game hears none.
-            if core_scripts || !self.game_menu_keys(&taps) {
-                // (A focused TextBox has them: game-processed, Enter included.)
-                let processed = self.gui.focus.is_some();
-                if let Some(s) = self.play.as_mut() {
-                    if !processed && !core_scripts {
-                        s.game.hotbar_taps.extend(taps.iter().copied());
-                    }
-                    s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed)));
+            // The app-drawn game menu is disabled; pass keys to the game.
+            // A focused TextBox receives them as processed, including Enter.
+            let processed = self.gui.focus.is_some();
+            if let Some(s) = self.play.as_mut() {
+                if !processed && !core_scripts {
+                    s.game.hotbar_taps.extend(taps.iter().copied());
                 }
-            }
-            // With no native menu, no-ui mode marks Escape processed only
-            // when Roblox's CoreScripts are active and can handle it.
-            if esc && no_ui && core_scripts && !textbox_focused {
-                if let Some(s) = self.play.as_mut() {
-                    s.game.key_taps.push((Key::Escape, true));
-                }
+                s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed)));
             }
             ctx.input_mut(|i| {
                 i.events.retain(

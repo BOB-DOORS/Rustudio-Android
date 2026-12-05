@@ -1,29 +1,32 @@
 # Changelog
 
-## v1.1.1 (2026-12-03)
+## v1.1.1 (2026-12-05)
 
-A stabilization, Android UX, Team Create, Model Import, Plugin/Animator, and AI/Animation tooling release built cleanly on the unmodified `v1.1.0` graphics & rendering pipeline (`versionCode 16842772`), packaged as 16 KB-aligned v1+v2+v3 signed APKs (`arm64-v8a`, `x86_64`, and `universal`).
+A major stabilization, performance, 32-bit Android support, MCP automation, RuANIMATOR, Plugin Mode, Team Create, and APK reliability release (`versionCode 16842772`), now shipping 5 v1+v2+v3 signed APKs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, and `universal`) plus `SHA256SUMS-android.txt`.
 
-### UI Layout, Modals & Studio Settings
-- **Global Popup Z-Order Fix**: Updated vendored `egui` `Areas::end_pass` and `Popup::show` so non-tooltip popups, dropdowns, ComboBoxes, and context menus always sort strictly above same-`Order` windows (fixing dropdowns opening behind `Studio Settings`) while preserving nested submenu order and staying below `Order::Tooltip`.
-- **Tab-Aware Collapsed Top Bar & Floating Viewport Rails**: Fixed top ribbon overlap (`Plugins` / `File Sync`) with a measured 3-zone flex layout, added a bottom-center collapsible toolbar chevron, replaced static collapsed buttons with context-aware actions for the active tab (`Home`, `Model`, `Avatar`, `Ui`, `Script`, `Plugins`), and deduplicated the Left Rail (7 gizmos, zero scroll clipping), Right Rail, and Bottom Pill (`Duplicate`/`Delete`/`Focus`).
-- **Studio Settings**: Fixed collapsible section clicks breaking options via stable `egui::Id`s and `Order::Foreground` dropdown promotion.
-- **Modal & SAF Error Handling**: Eliminated dark-scrim modal soft-locks on outside clicks across Android File Picker (`Choose Folder`), Crash Dialog, and Experience Settings, with explicit SAF `ERR:` error surfacing.
+### Android APK Reliability & 32-Bit Support
+- **Fixed "Invalid Package / Broken Download" Errors**: Enabled `android:extractNativeLibs="true"`, compressed native `.so` libraries (`ZIP_DEFLATED` level 9) to cut APK download sizes by ~60–70% and guarantee compatibility across both 4 KB and 16 KB page-size Android 14/15/16 devices, copied `AndroidManifest.xml`, `resources.arsc`, and `res/*` together from `apktool b --use-aapt2`, kept `.arsc` and `.dex` uncompressed with `zipalign -f 4`, and gated every signed APK with `aapt2 dump badging`.
+- **Full 32-Bit Android Support**: Added `armeabi-v7a` and `x86` native builds alongside `arm64-v8a` and `x86_64`, plus hardened `src/update.rs` with resumable HTTP `Range` downloads, ABI auto-matching, ZIP-header/size checks, and SHA-256 verification.
 
-### Team Create & Property Replication
-- Fixed collaborator camera spheres not updating in real time by matching both 32-bit `Int` and 64-bit `Int64` wire payloads for `Player.UserId`, `Collaborator.CurScriptLineNumber`, and `LiveEvent::Ready` DOM fallback.
-- Fixed `LocalScript` draft commits timing out after 60 seconds (`SendAtomicUpdateResponse` `Int`/`Int64` matching, empty `ScriptGuid` guard, automatic `ScriptGuid` generation on newly inserted scripts).
-- Fixed `LinearVelocity` and physics constraint properties not updating in Team Create by preserving explicit constraint properties during `create_props`, reporting unbound `Mark::Prop` edits, and adding safe `Int`<->`Float` wire coercions.
-- Hardened Properties panel editing (`active_edit_rendered_this_frame` preventing same-frame clobber, selection-change auto-commit including `CustomPhysicalProperties`, `UDim`/`UDim2`, and `Attachment.WorldPosition`/`WorldOrientation` routing to `CFrame`).
-- Added `0x8d` terrain replication, `0x101` pre-ready retry handling, Cloud v2 permissions, and pre-publish asset upload fixes.
+### Performance, Low-RAM Stability & Crashes
+- **True Low-RAM Device Optimization (Baseplate / Playtest OOM Fix)**: Added proactive idle cache & heap reclamation (`trim_memory`) on `set_document`, `start_play`, and `stop_play` so 3–4 GB RAM Android devices don't get LMK-killed when opening Baseplate or launching Playtest.
+- **Android FPS Boost**: Quarter-resolution SSAO, `CanvasGroup` zero-alpha draw skip, Wave 5 structural GPU/CPU optimizations, and GLES3 stability fixes.
+- **Fixed Team Create `descendants_of` Crash**: Guarded stale Team Create collaborator selection refs in `cloud_ui.rs` and `app.rs` and made `WeakDom::descendants_of` safely return an empty iterator instead of panicking on deleted refs.
 
-### Model Import, New Features & Plugins
-- **3D & Model Import Fixes**: Fixed silent `.rbxm`/`.rbxmx` model import failures with binary chunk salvage (`SIGN`/`HASH`/unsupported `PROP` types, BOM stripping, referent deduplication), XML `ReadUnknown` fallback, extensionless SAF magic-byte sniffing, visible import-error modal, Start Page dismissal, camera-relative placement, and FBX/glTF bone scale/rest-pose import fixes.
-- **RuAI, Smart Bones & RuANIMATOR**: Added `RuAI` assistant tooling, `Smart Bones` animation workflow, `RuANIMATOR` Save/Export dropdown (**Save to Roblox...**, **Save to File (.rbxm)...**, **Save to AnimSaves**) with Creator (Me / Group) picker, `CurveAnimation` Explorer detection, and Experience Settings `Enable Studio Access to API Services` support.
-- **Playtest, Plugins & Eclipse Animator**: Fixed equipped `Tool` child values during Playtest, auto-wrapped standalone Workspace lights in an anchored `Part`, fixed RuANIMATOR/plugin clicks & dragging (`EditorJoystick` restricted to `zones.joystick`, draggable `MobileWindowManager` windows), implemented `KeyframeSequenceProvider:GetKeyframeSequenceAsync`, stateless CoreGui hit-testing, `StudioService:GizmoRaycast`, `WeldConstraint` edit sync, and Luau 200-register-safe `ADORN_H` helpers.
+### Plugins, Plugin Mode & Camera Shakify
+- **Fixed CoreGui & Plugin Mode Touch Input (`Moon Animator`, `Eclipse Animator`, `Rig Tools`)**: Added CoreGui direct-drag and `ScrollingFrame` touch zones so dragging plugin title bars/sliders/timelines emits Primary drags and swiping track lists scrolls smoothly instead of orbiting the 3D camera; expanded `Active`/`UIDragDetector`/`ScrollingFrame` CoreGui hit-testing; preserved quick-tap `PointerButton` coordinates; added immediate `ctx.request_repaint()` on CoreGui events; kept CoreGui rendered without flickering while overlays are pressed.
+- **RuANIMATOR in Plugin Mode**: Wired `RuANIMATOR` and its avatar/rig dialogs directly into fullscreen Plugin Mode with a 1-tap toggle in the floating pill.
+- **Clean-Room Procedural `Camera Shakify` Plugin & GitHub Plugin Importer**: Added a real-time multi-octave 6-DOF procedural `CameraShakify.luau` plugin (using `RunService.Heartbeat`) and an **Import Plugin** dialog supporting **From File**, **From GitHub Link**, and 1-click **Camera Shakify** install.
 
-### Android Packaging & In-App Updater
-- Upgraded `.github/workflows/android-apk.yml` to `build-tools;35.0.0`, added `curl` retry flags, 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`) and `zipalign -P 16`, enabled v1+v2+v3 signing & strict verification across `arm64-v8a`, `x86_64`, and `universal` APKs plus `SHA256SUMS-android.txt`, and hardened `src/update.rs` with ABI matching, ZIP-header/size checks, and SHA-256 verification.
+### RuANIMATOR & 3D Model Import
+- **Camera Track & VFX Track**: Added dedicated Camera animation and VFX editing tracks inside RuANIMATOR, plus cached rig joints (`anim_cached_joints`) to eliminate lag when dragging rig hands/limbs.
+- **GLB / glTF / FBX Rig & Animation Fixes**: Fixed multi-mesh GLB shared-skin `ibm_scale_fix` alignment, added automatic scale normalization for microscopic glTF/GLB rigs (`< 0.25` studs), added batch GLTF/RBXM animation import, and hardened `.rbxm`/`.rbxmx` binary/XML import with visible error modals.
+
+### Studio UI, Experience Settings, Output & MCP
+- **547 MCP Tools & Built-In Public Tunnel**: Removed legacy RuAI and expanded MCP to 547 wired tools (including RuANIMATOR rig animation, publishing, Experience Settings, and asset/cloud workflows) with a built-in public MCP tunnel.
+- **Full Roblox Studio Experience Settings & Working HTTP Toggle**: Fixed `HttpService.HttpEnabled` lookup/styling and expanded Experience Settings to all 9 Roblox Studio tabs (including **Events**).
+- **UI Polish**: Fixed `Test` top-bar dropdown row height, removed redundant `−` dock tab button, added smooth `0.14s` active/inactive dock tab fade & compact animation, ensured `Camera.FieldOfView` is always visible and live-synced in Properties, and added **Output / Info / Warn / Error** filter checkboxes to the Output console.
+- **Team Create & Property Replication**: Fixed collaborator camera spheres (`Int`/`Int64` wire payloads), `LocalScript` draft commit timeouts, `LinearVelocity` / constraint replication, `0x8d` terrain replication, and Properties same-frame edit clobbering.
 
 ## v1.1.0 (2026-12-03)
 

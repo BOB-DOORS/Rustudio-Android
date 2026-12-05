@@ -387,17 +387,9 @@ impl Game {
     /// the editor and the no-UI mode (`--no-ui`), where Escape also reaches
     /// the game's scripts (gameProcessedEvent true) as well as opening the
     /// menu, and no editor shortcut (F5, Shift+F5, F8) comes first.
-    pub fn game_keys(&mut self, ctx: &egui::Context, no_ui: bool) {
+    pub fn game_keys(&mut self, ctx: &egui::Context, _no_ui: bool) {
         if self.play_game_input() {
             let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
-            let esc = ctx.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. }
-                    )
-                })
-            });
             // The app no longer draws a substitute in-game menu. When Roblox's
             // CoreScripts are unavailable, Escape is passed to the experience.
             // Presses this frame: a tap pressed and released within one frame

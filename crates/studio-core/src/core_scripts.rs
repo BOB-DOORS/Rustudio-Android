@@ -93,10 +93,22 @@ fn intern_bytecode_in(map: &mut BytecodeInternMap, bytes: &[u8]) -> Bytecode {
 }
 
 /// The patch file of the Studio install default_scripts reads, when there.
-pub fn patch_path() -> Option<PathBuf> {
-    crate::default_scripts::studio_dir()
+fn patch_in_roots(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    roots
+        .into_iter()
         .map(|d| d.join(PATCH))
-        .filter(|p| p.is_file())
+        .find(|p| p.is_file())
+}
+
+/// Finds the patch in the preferred Studio install, then in the content
+/// bundle downloaded by the app. A partial custom Studio directory must not
+/// hide the complete CDN copy (especially on Android, which uses that copy).
+pub fn patch_path() -> Option<PathBuf> {
+    patch_in_roots(
+        crate::default_scripts::studio_dir()
+            .into_iter()
+            .chain(crate::studio_content::installed()),
+    )
 }
 
 /// Studio's BuiltInPlugins/Optimized_Embedded_Signature directory, when present
@@ -597,6 +609,26 @@ mod tests {
                 return out;
             }
         }
+    }
+
+    #[test]
+    fn patch_lookup_falls_back_to_downloaded_content() {
+        let root = std::env::temp_dir().join(format!(
+            "studio-core-patch-path-{}",
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let preferred = root.join("preferred");
+        let downloaded = root.join("downloaded");
+        let path = downloaded.join(PATCH);
+        std::fs::create_dir_all(preferred.join("ExtraContent/scripts/PlayerScripts")).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, []).unwrap();
+
+        assert_eq!(patch_in_roots([preferred, downloaded]), Some(path));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

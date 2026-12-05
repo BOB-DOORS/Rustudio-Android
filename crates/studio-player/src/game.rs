@@ -398,12 +398,8 @@ impl Game {
                     )
                 })
             });
-            // When a TextBox is focused, Escape blurs the TextBox instead of
-            // toggling the Roblox in-game menu.
-            let textbox_focused = self.gui.focus.is_some();
-            if esc && !core_scripts && !textbox_focused {
-                self.toggle_game_menu();
-            }
+            // The app no longer draws a substitute in-game menu. When Roblox's
+            // CoreScripts are unavailable, Escape is passed to the experience.
             // Presses this frame: a tap pressed and released within one frame
             // never shows in keys_down, yet scripts must see it. The key
             // positions are physical, like Roblox's KeyCodes (src/keys.rs).
@@ -419,7 +415,7 @@ impl Game {
                             pressed: true,
                             repeat: false,
                             ..
-                        } if (core_scripts && !textbox_focused) || physical_key.unwrap_or(*key) != Key::Escape => {
+                        } if !core_scripts || !textbox_focused || physical_key.unwrap_or(*key) != Key::Escape => {
                             Some(physical_key.unwrap_or(*key))
                         }
                         _ => None,
@@ -427,7 +423,7 @@ impl Game {
                     .collect()
             });
             // The open menu takes the keys (R, L); the game hears none.
-            if core_scripts || !self.game_menu_keys(&taps) {
+            if core_scripts || !USE_NATIVE_CORE_UI_FALLBACK || !self.game_menu_keys(&taps) {
                 // (A focused TextBox has them: game-processed, Enter included.)
                 let processed = self.gui.focus.is_some();
                 if let Some(s) = self.play.as_mut() {
@@ -437,9 +433,9 @@ impl Game {
                     s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed)));
                 }
             }
-            // No UI: the menu has Escape first, and UserInputService hears it
-            // too, as processed (play_tick lets it past the open menu).
-            if esc && no_ui && !core_scripts {
+            // With no native menu, no-ui mode marks Escape processed only
+            // when Roblox's CoreScripts are active and can handle it.
+            if esc && no_ui && core_scripts && !textbox_focused {
                 if let Some(s) = self.play.as_mut() {
                     s.game.key_taps.push((Key::Escape, true));
                 }

@@ -2625,7 +2625,27 @@ impl Editor {
                         self.show_import_error(format!("{fmt_label} Import Failed"), format!("{fmt_label} file {} contains no finite triangle geometry", path.display()));
                         return;
                     }
-                    let offset = placement_offset(min_all, max_all);
+                    // Sketchfab FBX->GLB exports sometimes bake double 0.01 cm->m scale
+                    // (e.g. a full character at 0.04 studs). Auto-normalize microscopic imports
+                    // at default scale=1.0 so meshes, Bones, and animations stay 1:1 with zero
+                    // 0.001-clamp or manual Scale-tool distortion.
+                    let raw_extent = (max_all - min_all).max_element();
+                    let import_scale = if (import_scale - 1.0).abs() < 1e-4 && raw_extent > 1e-6 && raw_extent < 0.25 {
+                        (6.0 / raw_extent).clamp(1.0, 200.0)
+                    } else {
+                        import_scale
+                    };
+                    let offset = if !insert_at_camera {
+                        Vec3::ZERO
+                    } else {
+                        let extent = ((max_all - min_all) * import_scale).max(Vec3::splat(0.001));
+                        let radius = (extent.length() * 0.5).max(0.5);
+                        let dist = (radius * 3.0).clamp(6.0, 60.0);
+                        let target = cam_pos + cam_fwd * dist;
+                        let min_center_y = extent.y * 0.5 + 0.5;
+                        let target_center = Vec3::new(target.x, target.y.max(min_center_y), target.z);
+                        target_center - ((min_all + max_all) * 0.5 * import_scale)
+                    };
                     let container = if meshes.len() > 1 || any_skinned {
                         Some(self.game.doc.insert(parent, InstanceBuilder::new("Model").with_name(&stem)))
                     } else {

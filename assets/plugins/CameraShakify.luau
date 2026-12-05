@@ -1,4 +1,3 @@
---!strict
 -- Camera Shakify for RuStudio (Clean-Room Procedural 6-DOF Camera Shake Plugin)
 -- True real-time multi-octave procedural camera shake (never prerecorded loops).
 -- Compatible with RuStudio & Roblox Studio Plugin API.
@@ -28,22 +27,22 @@ local widget = plugin:CreateDockWidgetPluginGui("RuStudio_CameraShakify", widget
 widget.Title = "Camera Shakify (Procedural)"
 
 -- Deterministic hash + smooth 1D value noise + fBm for organic handheld motion
-local function hash1(n: number): number
+local function hash1(n)
 	local x = math.sin(n * 127.1 + 311.7) * 43758.5453123
 	return (x - math.floor(x)) * 2.0 - 1.0
 end
 
-local function smoothstep(t: number): number
+local function smoothstep(t)
 	return t * t * (3.0 - 2.0 * t)
 end
 
-local function noise1D(x: number): number
+local function noise1D(x)
 	local i = math.floor(x)
 	local f = smoothstep(x - i)
 	return hash1(i) * (1.0 - f) + hash1(i + 1) * f
 end
 
-local function fbm(t: number, seed: number, octaves: number, roughness: number): number
+local function fbm(t, seed, octaves, roughness)
 	local sum = 0.0
 	local amp = 1.0
 	local freq = 1.0
@@ -54,21 +53,10 @@ local function fbm(t: number, seed: number, octaves: number, roughness: number):
 		amp *= roughness
 		freq *= 2.07
 	end
-	return if norm > 0 then sum / norm else 0.0
+	if norm > 0 then return sum / norm else return 0.0 end
 end
 
-type Preset = {
-	name: string,
-	intensity: number,
-	speed: number,
-	octaves: number,
-	roughness: number,
-	posScale: number,
-	rotScale: number,
-	fovKick: number,
-}
-
-local PRESETS: { Preset } = {
+local PRESETS = {
 	{ name = "Handheld Subtle",      intensity = 0.45, speed = 1.15, octaves = 3, roughness = 0.50, posScale = 0.08, rotScale = 0.85, fovKick = 0.0 },
 	{ name = "Handheld Documentary", intensity = 0.85, speed = 1.65, octaves = 3, roughness = 0.55, posScale = 0.14, rotScale = 1.45, fovKick = 0.0 },
 	{ name = "Handheld Action",      intensity = 1.35, speed = 2.80, octaves = 4, roughness = 0.62, posScale = 0.22, rotScale = 2.40, fovKick = 0.4 },
@@ -94,7 +82,7 @@ local state = {
 	bakeFps = 30,
 }
 
-local function evaluateShake(t: number): (CFrame, number)
+local function evaluateShake(t)
 	local st = t * state.speed
 	local s = state.seed
 	local oct = state.octaves
@@ -145,7 +133,7 @@ statusLbl.Text = "Preset: Handheld Subtle"
 statusLbl.LayoutOrder = 1
 statusLbl.Parent = root
 
-local function makeBtn(text: string, order: number, color: Color3, onClick: () -> ()): TextButton
+local function makeBtn(text, order, color, onClick)
 	local b = Instance.new("TextButton")
 	b.Size = UDim2.new(1, 0, 0, 30)
 	b.BackgroundColor3 = color
@@ -163,11 +151,11 @@ local function makeBtn(text: string, order: number, color: Color3, onClick: () -
 	return b
 end
 
-local previewBtn: TextButton
+local previewBtn
 local lastOffset = CFrame.identity
 local lastFovDelta = 0.0
 local elapsed = 0.0
-local renderConn: RBXScriptConnection? = nil
+local renderConn = nil
 
 local function stopPreview()
 	state.preview = false
@@ -194,7 +182,7 @@ local function startPreview()
 	elapsed = 0.0
 	previewBtn.Text = "Stop Live Preview"
 	previewBtn.BackgroundColor3 = Color3.fromRGB(210, 68, 68)
-	renderConn = RunService.RenderStepped:Connect(function(dt: number)
+	renderConn = RunService.Heartbeat:Connect(function(dt)
 		local cam = workspace.CurrentCamera
 		if not cam then
 			return
@@ -220,9 +208,9 @@ previewBtn = makeBtn("Start Live Procedural Preview", 2, Color3.fromRGB(46, 125,
 	end
 end)
 
-local valueLabels: { [string]: TextLabel } = {}
+local valueLabels = {}
 
-local function addStepper(label: string, key: string, step: number, minV: number, maxV: number, order: number)
+local function addStepper(label, key, step, minV, maxV, order)
 	local row = Instance.new("Frame")
 	row.Size = UDim2.new(1, 0, 0, 26)
 	row.BackgroundColor3 = Color3.fromRGB(38, 41, 50)
@@ -241,7 +229,7 @@ local function addStepper(label: string, key: string, step: number, minV: number
 	lbl.Font = Enum.Font.SourceSans
 	lbl.TextSize = 13
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.Text = string.format("%s: %.2f", label, (state :: any)[key])
+	lbl.Text = string.format("%s: %.2f", label, state[key])
 	lbl.Parent = row
 	valueLabels[key] = lbl
 
@@ -255,8 +243,8 @@ local function addStepper(label: string, key: string, step: number, minV: number
 	minus.TextSize = 15
 	minus.Parent = row
 	minus.MouseButton1Click:Connect(function()
-		local v = math.clamp((state :: any)[key] - step, minV, maxV)
-		;(state :: any)[key] = v
+		local v = math.clamp(state[key] - step, minV, maxV)
+		state[key] = v
 		lbl.Text = string.format("%s: %.2f", label, v)
 	end)
 
@@ -270,8 +258,8 @@ local function addStepper(label: string, key: string, step: number, minV: number
 	plus.TextSize = 15
 	plus.Parent = row
 	plus.MouseButton1Click:Connect(function()
-		local v = math.clamp((state :: any)[key] + step, minV, maxV)
-		;(state :: any)[key] = v
+		local v = math.clamp(state[key] + step, minV, maxV)
+		state[key] = v
 		lbl.Text = string.format("%s: %.2f", label, v)
 	end)
 end

@@ -310,6 +310,16 @@ impl AnimEditorState {
     pub fn has_active_rig(&self) -> bool {
         self.rig_ref.is_some()
     }
+
+    /// Releases transient timeline/rig UI caches to reduce peak RAM during Playtest startup.
+    pub fn clear_transient_caches(&mut self) {
+        self.cached_rigs = None;
+        self.cached_clips = None;
+        self.cached_joints = None;
+        self.cached_kfs = None;
+        self.cached_tree = None;
+        self.cached_sel_rig = None;
+    }
 }
 
 impl Default for AnimEditorState {
@@ -3248,8 +3258,8 @@ impl Editor {
         if self.ui.anim.active_pose_rig == Some(rig_r) || !self.game.doc.exists(rig_r) {
             return;
         }
-        let rig = Rig::read(&self.game.doc, rig_r);
-        if parts.iter().any(|p| rig.joints.iter().any(|j| j.part1 == *p)) {
+        let joints = self.anim_cached_joints(rig_r);
+        if parts.iter().any(|p| joints.iter().any(|j| j.part1 == *p)) {
             self.ensure_pose_snapshot(rig_r);
         }
     }

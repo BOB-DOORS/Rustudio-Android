@@ -2,8 +2,9 @@
 //! `ExtraContent/models/DataModelPatch/DataModelPatch.rbxm` (also in the CDN
 //! package `extracontent-models.zip` that studio_content.rs downloads).
 //!
-//! The patch is one binary model (version-8d7a1009c17e4ff8: 17 MB, 4082
-//! Folders, 47181 ModuleScripts, 2 LocalizationTables, 5 StringValues):
+//! The observed 2026-12-04 model (Studio 0.749.0.7491426,
+//! version-7f4fdf0456f844a4) contains 55,034 instances: 4,224 Folders,
+//! 50,803 ModuleScripts, 2 LocalizationTables and 5 StringValues.
 //!
 //! - `PatchRoot.DataModelInstances.CoreGui.RobloxGui.Modules`: the CoreGui
 //!   modules (TopBar, Settings, PlayerList, Chrome, Flags…),
@@ -145,7 +146,7 @@ pub struct Installed {
 }
 
 /// Cached decoded patch keyed by (path, mtime, file size) so repeated Play
-/// sessions skip reading and decoding the 17 MB DataModelPatch.rbxm.
+/// sessions skip reading and decoding the DataModelPatch.rbxm.
 struct CachedPatch {
     path: PathBuf,
     mtime: Option<SystemTime>,
@@ -290,7 +291,7 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
                     b.take(1)?;
                     let n = counts.get(&type_id).copied().ok_or("PROP chunk before its INST chunk")?;
                     // Encode the source index as a Roblox Int32 array (zig-zag + byte-interleaved)
-                    // to avoid 49k heap String allocations and UTF-8 parsing in rbx_binary.
+                    // to avoid about 51k heap String allocations and UTF-8 parsing in rbx_binary.
                     let base = sources.len();
                     sources.reserve(n);
                     {
@@ -411,7 +412,7 @@ pub fn install(doc: &mut Document, mut patch: Patch) -> Result<Installed, String
         }
         let target = service(doc, &name);
         merge(&mut patch.dom, top, doc, target);
-        // CorePackages holds ~45k pure ModuleScripts/Folders with no render/physics/GUI nodes.
+        // CorePackages holds many thousands of pure ModuleScripts/Folders with no render/physics/GUI nodes.
         if name != "CorePackages" {
             touched.push(target);
         }

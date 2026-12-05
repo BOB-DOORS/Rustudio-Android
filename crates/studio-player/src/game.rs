@@ -397,6 +397,7 @@ impl Game {
             // positions are physical, like Roblox's KeyCodes (src/keys.rs).
             // (When CoreScripts run and no TextBox is focused, Escape goes to
             // the client runtime so SettingsHub's ContextActionService handles it.)
+            let textbox_focused = self.gui.focus.is_some();
             let taps: Vec<Key> = ctx.input(|i| {
                 i.events
                     .iter()

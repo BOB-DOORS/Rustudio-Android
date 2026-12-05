@@ -14,6 +14,9 @@ use crate::runtime::ext::SoundCmd;
 use crate::scene::vec3_of;
 use crate::theme;
 
+// The in-game CoreGui comes from Roblox's CoreScripts/CorePackages, not an app-drawn substitute.
+const USE_NATIVE_CORE_UI_FALLBACK: bool = false;
+
 #[path = "game_menu.rs"]
 pub mod game_menu;
 
@@ -2366,7 +2369,7 @@ impl Editor {
                     slots.push(n);
                 }
             }
-            if taps.contains(&Slash) {
+            if USE_NATIVE_CORE_UI_FALLBACK && taps.contains(&Slash) {
                 open_chat = true;
             }
             // "." opens the emote wheel (Roblox's Emotes menu key).
@@ -2469,7 +2472,7 @@ impl Editor {
             .play
             .as_ref()
             .and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
-        if backpack_on && !slot_tools.is_empty() {
+        if USE_NATIVE_CORE_UI_FALLBACK && backpack_on && !slot_tools.is_empty() {
             // (Slots hold server refs: viewing the client, the tool is in
             // the other DataModel.) Drawn as Roblox's Backpack CoreScript
             // does: gui.rs `draw_hotbar`.
@@ -2502,29 +2505,38 @@ impl Editor {
         // SetCoreGuiEnabled(Chat, false) hides only the window and bar.
         // (with_side needs the server's DataModel in front.)
         self.server_front();
-        let view = self
-            .with_side(Side::Client, |rt, _, _| {
+        let view = if USE_NATIVE_CORE_UI_FALLBACK {
+            self.with_side(Side::Client, |rt, _, _| {
                 crate::runtime::domains::players_chat::chat_view(&rt.lua)
             })
-            .flatten();
+            .flatten()
+        } else {
+            None
+        };
         self.shown_front();
         let chat_open_now = self.play.as_ref().is_some_and(|s| s.game.chat_open);
-        let input_rect = match &view {
-            Some(v) if v.tcs && chat_on => draw_text_chat(&painter, rect, v, chat_open_now, &self.cam),
-            _ => {
-                draw_legacy_chat(self, &painter, rect, chat_on);
-                if let Some(v) = &view {
-                    draw_chat_bubbles(&painter, rect, v, &self.cam);
+        let input_rect = if USE_NATIVE_CORE_UI_FALLBACK {
+            match &view {
+                Some(v) if v.tcs && chat_on => draw_text_chat(&painter, rect, v, chat_open_now, &self.cam),
+                _ => {
+                    draw_legacy_chat(self, &painter, rect, chat_on);
+                    if let Some(v) = &view {
+                        draw_chat_bubbles(&painter, rect, v, &self.cam);
+                    }
+                    None
                 }
-                None
             }
+        } else {
+            None
         };
         if let Some(s) = self.play.as_ref().and_then(|s| s.game.kicked.clone()) {
             draw_kicked(&painter, rect, &s);
         }
-        self.game_menu(ui, rect);
-        if !menu {
-            self.emote_wheel(ui, rect, &mut slots);
+        if USE_NATIVE_CORE_UI_FALLBACK {
+            self.game_menu(ui, rect);
+            if !menu {
+                self.emote_wheel(ui, rect, &mut slots);
+            }
         }
         // Roblox's top bar over the game (the CoreScripts' TopBar, drawn
         // after the menu: its button closes an open menu too).
@@ -2535,7 +2547,7 @@ impl Editor {
             .and_then(|c| c.world.as_ref())
             .is_none_or(|w| !w.topbar_off);
         let mut close_chat = false;
-        if topbar_on {
+        if USE_NATIVE_CORE_UI_FALLBACK && topbar_on {
             let (menu_tap, chat_tap) = self.top_bar(ui, rect, chat_on && !menu, chat_open_now, menu);
             if menu_tap {
                 self.toggle_game_menu();
@@ -2550,59 +2562,66 @@ impl Editor {
         }
         let mut sent: Option<String> = None;
         if let Some(s) = self.play.as_mut() {
-            if open_chat {
-                s.game.chat_open = true;
-            }
-            if close_chat {
-                s.game.chat_open = false;
-                s.game.chat_text.clear();
-            }
-            if std::mem::take(&mut s.game.chat_focus) {
-                open_chat = true;
-            }
-            let box_rect = input_rect.unwrap_or(Rect::from_min_size(
-                Pos2::new(rect.min.x + 10.0, rect.max.y - 38.0),
-                egui::vec2(320.0f32.min(rect.width() - 20.0), 26.0),
-            ));
-            if s.game.chat_open || input_rect.is_some() {
-                self.touch.zones.ui.push(box_rect);
-            }
-            if s.game.chat_open {
-                let hint = if input_rect.is_some() {
-                    "To chat click here or press \"/\" key"
-                } else {
-                    "Say something (Enter to send, Esc to close)"
-                };
-                let mut edit = egui::TextEdit::singleline(&mut s.game.chat_text)
-                    .hint_text(hint)
-                    .id(egui::Id::new("play_chat"));
-                if input_rect.is_some() {
-                    let pal = crate::studio_ui::theme::current();
-                    edit = edit.frame(egui::Frame::NONE).text_color(pal.text_on_accent);
-                }
-                let r = ui.put(box_rect, edit);
+            if USE_NATIVE_CORE_UI_FALLBACK {
                 if open_chat {
-                    r.request_focus();
+                    s.game.chat_open = true;
                 }
-                let (enter, esc) = ctx.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::Enter),
-                        i.key_pressed(egui::Key::Escape),
-                    )
-                });
-                if r.lost_focus() || esc {
-                    if enter && !s.game.chat_text.trim().is_empty() {
-                        sent = Some(std::mem::take(&mut s.game.chat_text));
-                    }
+                if close_chat {
                     s.game.chat_open = false;
+                    s.game.chat_text.clear();
                 }
-            } else if chat_on {
-                // Studio's playtest shows no "/ to chat" hint (the Studio
-                // an offline Studio runs); "/" still opens the chat box.
-                s.game.chat_ready_frames += 1;
-            }
-            if let Ok(mut l) = crate::runtime::domains::players_chat::CHAT_LAYOUT.lock() {
-                l.focused = s.game.chat_open;
+                if std::mem::take(&mut s.game.chat_focus) {
+                    open_chat = true;
+                }
+                let box_rect = input_rect.unwrap_or(Rect::from_min_size(
+                    Pos2::new(rect.min.x + 10.0, rect.max.y - 38.0),
+                    egui::vec2(320.0f32.min(rect.width() - 20.0), 26.0),
+                ));
+                if s.game.chat_open || input_rect.is_some() {
+                    self.touch.zones.ui.push(box_rect);
+                }
+                if s.game.chat_open {
+                    let hint = if input_rect.is_some() {
+                        "To chat click here or press \"/\" key"
+                    } else {
+                        "Say something (Enter to send, Esc to close)"
+                    };
+                    let mut edit = egui::TextEdit::singleline(&mut s.game.chat_text)
+                        .hint_text(hint)
+                        .id(egui::Id::new("play_chat"));
+                    if input_rect.is_some() {
+                        let pal = crate::studio_ui::theme::current();
+                        edit = edit.frame(egui::Frame::NONE).text_color(pal.text_on_accent);
+                    }
+                    let r = ui.put(box_rect, edit);
+                    if open_chat {
+                        r.request_focus();
+                    }
+                    let (enter, esc) = ctx.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::Enter),
+                            i.key_pressed(egui::Key::Escape),
+                        )
+                    });
+                    if r.lost_focus() || esc {
+                        if enter && !s.game.chat_text.trim().is_empty() {
+                            sent = Some(std::mem::take(&mut s.game.chat_text));
+                        }
+                        s.game.chat_open = false;
+                    }
+                } else if chat_on {
+                    s.game.chat_ready_frames += 1;
+                }
+                if let Ok(mut l) = crate::runtime::domains::players_chat::CHAT_LAYOUT.lock() {
+                    l.focused = s.game.chat_open;
+                }
+            } else {
+                s.game.chat_open = false;
+                s.game.chat_focus = false;
+                s.game.chat_text.clear();
+                if let Ok(mut l) = crate::runtime::domains::players_chat::CHAT_LAYOUT.lock() {
+                    l.focused = false;
+                }
             }
             if !menu {
                 s.game.input.pointer = pointer;

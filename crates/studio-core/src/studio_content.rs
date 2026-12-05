@@ -53,7 +53,7 @@ const SINGLE_FILES: &[(&str, &str)] = &[("RobloxStudio.zip", "ReflectionMetadata
 const VERSION_URL: &str = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64";
 const CDN: &str = "https://setup.rbxcdn.com";
 const MARKER: &str = ".rustudio-studio-version";
-const CORE_MODELS_MARKER: &str = ".rustudio-core-models-version";
+const CORE_CONTENT_MARKER: &str = ".rustudio-core-content-version";
 // Bump when the installed content layout changes, even within one CDN version.
 const CONTENT_REVISION: &str = "legacy-textures-1";
 
@@ -79,8 +79,8 @@ fn missing_packages(root: &Path) -> Vec<(&'static str, &'static str)> {
     PACKAGES.iter().copied().filter(|(_, sub)| !root.join(sub).is_dir()).collect()
 }
 
-/// Refreshes only the model package that contains CoreScripts and CorePackages.
-fn refresh_latest_core_models(
+/// Refreshes the two deployment packages used by the CoreScripts and CorePackages.
+fn refresh_latest_core_content(
     agent: &ureq::Agent,
     root: &Path,
     progress: &(dyn Fn(&str) + Sync),
@@ -93,21 +93,19 @@ fn refresh_latest_core_models(
         .and_then(studio_version)
         .ok_or("version answer has no clientVersionUpload")?
         .to_owned();
-    let marker = root.join(CORE_MODELS_MARKER);
+    let marker = root.join(CORE_CONTENT_MARKER);
     if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == version) {
         return Ok(None);
     }
     progress(&format!("Updating CoreScripts and CorePackages for Studio {version}"));
-    let done = root.join(".done-core-extracontent-models");
-    install_package(
-        agent,
-        &version,
-        "extracontent-models.zip",
-        &root.join("ExtraContent/models"),
-        &done,
-        progress,
-    )?;
-    let _ = std::fs::remove_file(done);
+    for (pkg, sub) in [
+        ("extracontent-scripts.zip", "ExtraContent/scripts"),
+        ("extracontent-models.zip", "ExtraContent/models"),
+    ] {
+        let done = root.join(format!(".done-core-{pkg}"));
+        install_package(agent, &version, pkg, &root.join(sub), &done, progress)?;
+        let _ = std::fs::remove_file(done);
+    }
     write_marker_atomic(&marker, &format!("{version}\n"))?;
     Ok(Some(version))
 }
@@ -314,7 +312,7 @@ pub fn spawn_background_install_if_missing() {
                         let upgrade_progress = |msg: &str| {
                             set_download_status(DownloadUiStatus::Downloading(msg.to_string()));
                         };
-                        match refresh_latest_core_models(&a, &root, &upgrade_progress) {
+                        match refresh_latest_core_content(&a, &root, &upgrade_progress) {
                             Ok(Some(version)) => {
                                 post(false, format!("CoreScripts and CorePackages updated to {version}"));
                             }

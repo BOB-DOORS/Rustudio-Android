@@ -1213,9 +1213,13 @@ impl Game {
                 Side::Client => (self.server_of(r), Some(r)),
             };
             if cmd == SoundCmd::PlayLocal {
-                // The client's own instance only (its copy of a server Sound
-                // plays the same asset there).
-                self.sound_command(None, Some(r), cmd);
+                // Play on the calling side's instance (supports both client
+                // LocalScripts and server/Run-mode scripts).
+                let (ls, lc) = match side {
+                    Side::Server => (Some(r), None),
+                    Side::Client => (None, Some(r)),
+                };
+                self.sound_command(ls, lc, cmd);
                 continue;
             }
             self.sound_command(server, client, cmd);
@@ -2085,12 +2089,15 @@ impl Game {
                 } else {
                     rustudio_engine::audio::Region::default()
                 };
-                let id = match d.prop(r, "SoundId") {
-                    Some(Variant::ContentId(c)) => c.as_str().to_string(),
-                    Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-                    Some(Variant::String(s)) => s,
-                    _ => String::new(),
-                };
+                let id = ["SoundId", "AudioContent"]
+                    .into_iter()
+                    .find_map(|k| match d.prop(r, k) {
+                        Some(Variant::ContentId(c)) if !c.as_str().trim().is_empty() => Some(c.as_str().to_string()),
+                        Some(Variant::Content(c)) => c.as_uri().filter(|u| !u.trim().is_empty()).map(str::to_string),
+                        Some(Variant::String(s)) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 (
                     id,
                     f32_prop(d, r, "Volume", 0.5),
@@ -2582,6 +2589,10 @@ impl Game {
             .map(|i| i.referent())
             .filter(|r| !queued.contains(r))
             .collect();
+        let player_gui = self
+            .play
+            .as_ref()
+            .and_then(|s| self.doc.find_child(s.player, "PlayerGui"));
         for r in sounds {
             if self
                 .doc
@@ -2591,6 +2602,7 @@ impl Game {
                     .doc
                     .find_child(self.doc.dom.root_ref(), "SoundService")
                     .is_some_and(|s| self.doc.is_ancestor(s, r))
+                || player_gui.is_some_and(|pg| self.doc.is_ancestor(pg, r))
             {
                 let client = self.client_of(r);
                 self.sound_command(Some(r), client, SoundCmd::Play);
@@ -2598,6 +2610,56 @@ impl Game {
                     inp.sound_playing.insert(x);
                 });
             }
+        }
+    }
+
+    /// Starts sounds saved with `Playing = true` inside newly cloned subtrees
+    /// (such as `StarterGui` children copied into `PlayerGui` on spawn).
+    pub(super) fn start_autoplay_sounds_in(&mut self, roots: &[Ref]) {
+        if roots.is_empty() {
+            return;
+        }
+        let queued: HashSet<Ref> = self
+            .play
+            .as_ref()
+            .map(|s| {
+                let server = s.server.as_ref().and_then(|server| server.world.as_ref()).map(|w| &w.requests.sounds);
+                let client = s
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .map(|w| &w.requests.sounds);
+                server
+                    .into_iter()
+                    .chain(client)
+                    .flatten()
+                    .map(|(r, _)| *r)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sounds = Vec::new();
+        let mut stack: Vec<Ref> = roots.to_vec();
+        while let Some(r) = stack.pop() {
+            if let Some(inst) = self.doc.dom.get_by_ref(r) {
+                if inst.class == "Sound"
+                    && matches!(inst.properties.get(&ustr("Playing")), Some(Variant::Bool(true)))
+                    && !queued.contains(&r)
+                {
+                    sounds.push(r);
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        for r in sounds {
+            let key = sound_key(r);
+            if self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key)) {
+                continue;
+            }
+            let client = self.client_of(r);
+            self.sound_command(Some(r), client, SoundCmd::Play);
+            self.set_sound_info(Some(r), client, |inp, x| {
+                inp.sound_playing.insert(x);
+            });
         }
     }
 

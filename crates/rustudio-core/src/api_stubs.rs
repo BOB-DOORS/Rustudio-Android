@@ -2159,7 +2159,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "Highlight", member: "OutlineColor", kind: Kind::Property, read_only: false, default: "Color3.new()" },
     Stub { class: "Highlight", member: "OutlineTransparency", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "HttpRbxApiService", member: "RequestLimitedAsync", kind: Kind::Function, read_only: false, default: "\"\"" },
-    Stub { class: "HttpService", member: "HttpEnabled", kind: Kind::Property, read_only: true, default: "false" },
+    Stub { class: "HttpService", member: "HttpEnabled", kind: Kind::Property, read_only: false, default: "false" },
     Stub { class: "HttpService", member: "CreateWebStreamClient", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "HttpService", member: "GenerateGUID", kind: Kind::Function, read_only: false, default: "\"\"" },
     Stub { class: "HttpService", member: "GetSecret", kind: Kind::Function, read_only: false, default: "nil" },

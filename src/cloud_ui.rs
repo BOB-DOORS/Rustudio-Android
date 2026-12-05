@@ -196,6 +196,10 @@ struct ExperienceSettingsState {
     allow_third_party_sales: bool,
     allow_third_party_teleports: bool,
     allow_mesh_texture_apis: bool,
+    /// True when a place-level Experience Setting (e.g. HttpService.HttpEnabled,
+    /// LoadStringEnabled, World/Localization/Avatar DataModel properties) was
+    /// modified in this dialog and needs a Roblox place publish on Save.
+    local_place_dirty: bool,
     // Avatar
     cloud_avatar_type: Option<u32>,
     avatar_collision_type: String,
@@ -5787,6 +5791,7 @@ impl Editor {
                 self.cloud.exp_settings.allow_third_party_sales = false;
                 self.cloud.exp_settings.allow_third_party_teleports = false;
                 self.cloud.exp_settings.cloud_avatar_type = None;
+                self.cloud.exp_settings.local_place_dirty = false;
                 self.fetch_universe_config(u, &fallback_name);
             }
         }
@@ -5892,6 +5897,7 @@ impl Editor {
         let mut save_permissions = false;
         let mut save_security_api = false;
         let mut save_monetization = false;
+        let mut publish_place_settings = false;
         let mut set_http_enabled: Option<bool> = None;
         let mut set_local_bool: Option<(&'static str, &'static str, &'static str, bool)> = None;
         let mut set_avatar: Option<u32> = None;
@@ -6311,7 +6317,11 @@ impl Editor {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new(if http_enabled {
-                                                    "HttpService.HttpEnabled is ON (saved with place, active in Play/Run)."
+                                                    if origin.is_some() || self.live_team_create_ids().is_some() {
+                                                        "HttpService.HttpEnabled is ON (click Save to publish to Roblox; active in Play/Run)."
+                                                    } else {
+                                                        "HttpService.HttpEnabled is ON (saved with place, active in Play/Run)."
+                                                    }
                                                 } else {
                                                     "HttpService.HttpEnabled is OFF (toggle above to allow HttpService:GetAsync / RequestAsync)."
                                                 })
@@ -6821,23 +6831,46 @@ impl Editor {
                                 SettingsTab::Permissions => save_permissions = true,
                                 SettingsTab::Monetization => save_monetization = true,
                                 SettingsTab::Security => {
-                                    if effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok {
+                                    let has_cloud_cfg = effective_universe_id.is_some() && self.cloud.exp_settings.loaded_ok;
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
+                                    if has_cloud_cfg {
                                         save_security_api = true;
-                                    } else {
+                                    }
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
+                                    } else if !has_cloud_cfg {
                                         close_requested = true;
                                     }
                                 }
                                 SettingsTab::Avatar => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
                                     if origin.is_some() {
                                         set_avatar = Some(cur_avatar);
+                                    }
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
+                                    } else if origin.is_none() {
+                                        close_requested = true;
+                                    }
+                                }
+                                SettingsTab::World | SettingsTab::Localization => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
+                                    if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
                                     } else {
                                         close_requested = true;
                                     }
                                 }
-                                SettingsTab::World | SettingsTab::Places | SettingsTab::Localization => close_requested = true,
+                                SettingsTab::Places => close_requested = true,
                                 SettingsTab::Events => {
+                                    let has_cloud_place = origin.is_some() || self.live_team_create_ids().is_some();
                                     if !self.cloud.exp_settings.new_event_title.trim().is_empty() {
                                         save_event_clicked = true;
+                                        if has_cloud_place {
+                                            publish_place_settings = true;
+                                        }
+                                    } else if has_cloud_place && self.cloud.exp_settings.local_place_dirty {
+                                        publish_place_settings = true;
                                     } else {
                                         close_requested = true;
                                     }
@@ -7025,9 +7058,16 @@ impl Editor {
                 )],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.error = None;
             self.cloud.exp_settings.status_msg = Some(if enabled {
-                "Allow HTTP Requests enabled (HttpService.HttpEnabled = true)".into()
+                if origin.is_some() || self.live_team_create_ids().is_some() {
+                    "Allow HTTP Requests enabled locally — click Save to publish to Roblox.".into()
+                } else {
+                    "Allow HTTP Requests enabled (HttpService.HttpEnabled = true)".into()
+                }
+            } else if origin.is_some() || self.live_team_create_ids().is_some() {
+                "Allow HTTP Requests disabled locally — click Save to publish to Roblox.".into()
             } else {
                 "Allow HTTP Requests disabled (HttpService.HttpEnabled = false)".into()
             });
@@ -7053,6 +7093,7 @@ impl Editor {
                 )],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.error = None;
             self.cloud.exp_settings.status_msg = Some(format!("Updated {label} = {val}"));
         }
@@ -7090,11 +7131,13 @@ impl Editor {
                 self.cloud.exp_settings.new_event_title.clear();
                 self.cloud.exp_settings.new_event_subtitle.clear();
                 self.cloud.exp_settings.new_event_desc.clear();
+                self.cloud.exp_settings.local_place_dirty = true;
                 self.cloud.exp_settings.status_msg = Some(format!("Added event \"{title}\""));
             }
         }
         if let Some(eref) = delete_event_ref {
             self.game.doc.remove(&[eref]);
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.status_msg = Some("Deleted experience event".into());
         }
         if let Some((eref, pub_flag)) = toggle_event_pub {
@@ -7108,6 +7151,7 @@ impl Editor {
                 vec![(eref, rbx_dom_weak::ustr("Attributes"), rbx_dom_weak::types::Variant::Attributes(attrs))],
                 None,
             );
+            self.cloud.exp_settings.local_place_dirty = true;
             self.cloud.exp_settings.status_msg = Some(if pub_flag { "Event published".into() } else { "Event set to Draft".into() });
         }
         if let Some(v) = set_avatar {
@@ -7145,6 +7189,20 @@ impl Editor {
                 )],
                 Some(format!("exp_settings_{prop_name}")),
             );
+            self.cloud.exp_settings.local_place_dirty = true;
+        }
+        if publish_place_settings {
+            match self.save_linked_cloud(VersionType::Published, false, false) {
+                Ok(()) => {
+                    self.cloud.exp_settings.local_place_dirty = false;
+                    self.cloud.exp_settings.error = None;
+                    self.cloud.exp_settings.status_msg =
+                        Some("Publishing place settings to Roblox…".into());
+                }
+                Err(err) => {
+                    self.cloud.exp_settings.error = Some(err);
+                }
+            }
         }
         if open_recovery_from_settings {
             self.cloud.settings_open = false;
@@ -7163,6 +7221,7 @@ impl Editor {
         if !open || close_requested {
             self.cloud.settings_open = false;
             self.cloud.exp_settings.loaded_universe = None;
+            self.cloud.exp_settings.local_place_dirty = false;
         }
     }
 

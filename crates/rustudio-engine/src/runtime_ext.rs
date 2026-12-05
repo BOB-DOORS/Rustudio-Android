@@ -3559,10 +3559,18 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
             SoundCmd::Pause => "Paused",
             SoundCmd::Resume | SoundCmd::PlayLocal => "Resumed",
         };
-        let sid = match world(lua)?.d().prop(r, "SoundId") {
-            Some(Variant::ContentId(c)) => c.as_str().to_string(),
-            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
-            _ => String::new(),
+        let sid = {
+            let w = world(lua)?;
+            let d = w.d();
+            ["SoundId", "AudioContent"]
+                .into_iter()
+                .find_map(|k| match d.prop(r, k) {
+                    Some(Variant::ContentId(c)) if !c.as_str().is_empty() => Some(c.as_str().to_string()),
+                    Some(Variant::Content(c)) => c.as_uri().filter(|u| !u.is_empty()).map(str::to_string),
+                    Some(Variant::String(s)) if !s.is_empty() => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_default()
         };
         let s = Value::String(lua.create_string(&sid)?);
         world(lua)?.fire(r, ev, vec![s]);

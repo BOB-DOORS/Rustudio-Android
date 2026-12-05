@@ -65,9 +65,10 @@ pub fn plan(
     if marks.is_empty() {
         return out;
     }
-    if marks.iter().any(|m| matches!(m, Mark::Tree(_))) {
-        bind_services(doc, model);
-    }
+    // Always bind local services (e.g. HttpService) before planning property
+    // edits so toggling HttpService.HttpEnabled replicates even when the
+    // service already existed locally without a Mark::Tree event.
+    bind_services(doc, model);
     let root = doc.dom.root_ref();
     let mut trees = Vec::new();
     let mut seen = HashSet::new();

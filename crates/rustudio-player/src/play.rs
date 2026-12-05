@@ -2555,6 +2555,7 @@ impl Game {
             }
             rt.dispatch();
         });
+        self.start_autoplay_sounds_in(&copies);
         copies
     }
 

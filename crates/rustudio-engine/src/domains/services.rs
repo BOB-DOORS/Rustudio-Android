@@ -1437,7 +1437,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         return Err(rt_err("URL must be http"));
     }
     http_enabled_check(lua, hs.0)?;
-    if http::is_roblox_domain(&url) {
+    if http::is_blocked_roblox_url(&url) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     // A plugin's request asks the store's permission check (the plugin
@@ -1628,7 +1628,7 @@ fn create_stream(lua: &Lua, hs: Ref, args: &MultiValue) -> mlua::Result<MultiVal
     }
     http_enabled_check(lua, hs)?;
     let purl = permission_url(&url);
-    if http::is_roblox_domain(&purl) {
+    if http::is_blocked_roblox_url(&purl) {
         return Err(rt_err("HttpService is not allowed to access that Roblox resource"));
     }
     if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE") {
@@ -3007,6 +3007,77 @@ mod offline_data_model_tests {
             "#).exec()
         }).unwrap();
         assert!(!crate::gui::share().core_menu_open);
+        runtime.leave();
+    }
+
+    #[test]
+    fn http_service_enabled_and_routing_rules() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let hs = doc
+            .find_child(root, "HttpService")
+            .unwrap_or_else(|| doc.insert(root, rbx_dom_weak::InstanceBuilder::new("HttpService").with_name("HttpService")));
+
+        // 1. Default HttpEnabled = false blocks GetAsync.
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("Play Off".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == false, "HttpEnabled should default to false")
+                local ok, err = pcall(function()
+                    return hs:GetAsync("https://example.com/")
+                end)
+                assert(not ok and string.find(tostring(err), "HTTP requests are not enabled", 1, true),
+                    "expected disabled error, got: " .. tostring(err))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+
+        // 2. Enabling HttpService.HttpEnabled on the Document persists across clone_for_play
+        //    and routes Open Cloud URLs past the Roblox domain block while still blocking
+        //    non-Open-Cloud *.roblox.com URLs and path traversal.
+        doc.set_props(
+            "HttpService.HttpEnabled",
+            vec![(hs, rbx_dom_weak::ustr("HttpEnabled"), rbx_dom_weak::types::Variant::Bool(true))],
+            None,
+        );
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("Play On".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local hs = game:GetService("HttpService")
+                assert(hs.HttpEnabled == true, "HttpEnabled=true must survive clone_for_play")
+
+                local ok_rbx, err_rbx = pcall(function()
+                    return hs:RequestAsync({ Url = "https://users.roblox.com/v1/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_rbx and string.find(tostring(err_rbx), "not allowed to access that Roblox resource", 1, true),
+                    "expected Roblox resource block, got: " .. tostring(err_rbx))
+
+                local ok_trav, err_trav = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/../secret", Method = "BADMETHOD" })
+                end)
+                assert(not ok_trav and string.find(tostring(err_trav), "not allowed to access that Roblox resource", 1, true),
+                    "expected traversal block, got: " .. tostring(err_trav))
+
+                local ok_oc, err_oc = pcall(function()
+                    return hs:RequestAsync({ Url = "https://apis.roblox.com/cloud/v2/users/1", Method = "BADMETHOD" })
+                end)
+                assert(not ok_oc and string.find(tostring(err_oc), "HttpError: Aborted", 1, true),
+                    "Open Cloud URL should pass domain check and reach method validation, got: " .. tostring(err_oc))
+                "#,
+            )
+            .exec()
+            .unwrap();
         runtime.leave();
     }
 }

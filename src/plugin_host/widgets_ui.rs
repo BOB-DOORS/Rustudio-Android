@@ -1313,12 +1313,11 @@ impl Editor {
         let typing = slot.gui.keyboard(&ctx, doc);
         let events = std::mem::take(&mut slot.gui.events);
         // Window focus: a press in the panel focuses it; elsewhere releases.
+        let interact_pos = ctx.input(|i| i.pointer.interact_pos());
         let in_rect = resp.hovered()
             || resp.is_pointer_button_down_on()
-            || ctx.input(|i| {
-                i.pointer.interact_pos().is_some_and(|p| {
-                    rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
-                })
+            || interact_pos.is_some_and(|p| {
+                rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
             });
         let any_pressed = ctx.input(|i| i.pointer.any_pressed());
         let pressed_in = in_rect && any_pressed;
@@ -3295,6 +3294,108 @@ mod tests {
         assert!(!ui.deferred_b1_up_pending);
         assert_eq!(ui.view_buttons, [false, false]);
         assert!(ui.next_frame_queue.is_empty());
+    }
+
+    #[test]
+    fn plugin_widget_in_rect_layer_check_does_not_deadlock_with_concurrent_repaint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(640.0, 480.0));
+        let panel_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::Vec2::new(300.0, 200.0));
+        let cover_rect = Rect::from_min_size(Pos2::new(100.0, 50.0), egui::Vec2::new(160.0, 120.0));
+        let covered_pos = Pos2::new(150.0, 100.0);
+        let uncovered_pos = Pos2::new(40.0, 40.0);
+
+        // Warm-up frame so egui populates layer areas for `ctx.layer_id_at`.
+        let warmup_input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(covered_pos)],
+            ..Default::default()
+        };
+        let mut warmup_out = ctx.run_ui(warmup_input, |ui| {
+            let ui_ctx = ui.ctx();
+            egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                .order(egui::Order::Middle)
+                .fixed_pos(panel_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(panel_rect, Sense::click_and_drag());
+                });
+            egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(cover_rect.min)
+                .show(ui_ctx, |area_ui| {
+                    area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                });
+        });
+        warmup_out.textures_delta.clear();
+
+        // Hammer `ctx.request_repaint()` (write-lock on `egui::Context`) from a background
+        // thread while the main thread repeatedly runs the `interact_pos` + `layer_id_at`
+        // sequence. A nested `ctx.layer_id_at` inside `ctx.input` deadlocks immediately
+        // under `parking_lot::RwLock`'s write-preferring fairness.
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        let bg_ctx = ctx.clone();
+        let repainter = std::thread::spawn(move || {
+            while !bg_stop.load(Ordering::Relaxed) {
+                bg_ctx.request_repaint();
+            }
+        });
+
+        let start = Instant::now();
+        for frame in 0..40 {
+            let covered = frame % 2 == 0;
+            let pos = if covered { covered_pos } else { uncovered_pos };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let mut frame_out = ctx.run_ui(input, |ui| {
+                let ui_ctx = ui.ctx();
+                let resp = egui::Area::new(egui::Id::new("plugin_widget_base_layer"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(panel_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(panel_rect, Sense::click_and_drag())
+                    })
+                    .inner;
+                egui::Area::new(egui::Id::new("plugin_widget_foreground_cover"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(cover_rect.min)
+                    .show(ui_ctx, |area_ui| {
+                        area_ui.allocate_rect(cover_rect, Sense::click_and_drag());
+                    });
+
+                for _ in 0..200 {
+                    let interact_pos = ui_ctx.input(|i| i.pointer.interact_pos());
+                    let layer_hit = interact_pos.is_some_and(|p| {
+                        panel_rect.contains(p)
+                            && ui_ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)
+                    });
+                    let in_rect =
+                        resp.hovered() || resp.is_pointer_button_down_on() || layer_hit;
+                    if covered {
+                        assert!(!layer_hit, "foreground layer must occlude covered pointer");
+                        assert!(!in_rect, "occluded pointer must not report in_rect");
+                    } else {
+                        assert!(layer_hit, "uncovered pointer in panel_rect must hit base layer");
+                        assert!(in_rect, "uncovered pointer must report in_rect");
+                    }
+                }
+            });
+            frame_out.textures_delta.clear();
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        repainter.join().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "expected non-deadlocking interact_pos + layer_id_at loop to finish quickly, took {:?}",
+            start.elapsed()
+        );
     }
 }
 

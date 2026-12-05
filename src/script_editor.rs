@@ -387,9 +387,144 @@ fn is_closing_pair_char(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '"' | '\'')
 }
 
+/// Checks if `raw_line` continues an existing block and should indent the next
+/// line without inserting a new closing keyword (`else`, `elseif ... then`).
+fn line_opens_indent(raw_line: &str) -> bool {
+    let trimmed = strip_line_comment(raw_line).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if ends_with_keyword(trimmed, "else") {
+        return true;
+    }
+    if trimmed.starts_with("elseif")
+        && trimmed
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        && ends_with_keyword(trimmed, "then")
+    {
+        return true;
+    }
+    false
+}
+
+/// Applies smart newline auto-indentation and Luau block/bracket auto-closing
+/// when a manual newline (`\n`) was just inserted ending at `new_cursor`.
+///
+/// Works for both single-char desktop `Key::Enter` and Android IME commits
+/// (e.g. composing word + `\n` or replacing a selection with `\n` in one frame)
+/// while rejecting multi-line pastes and backspaces.
+fn apply_newline_auto_indent(
+    prev_text: &str,
+    new_text: &str,
+    new_cursor: usize,
+) -> Option<(String, usize)> {
+    let prev_chars: Vec<char> = prev_text.chars().collect();
+    let mut new_chars: Vec<char> = new_text.chars().collect();
+
+    if new_cursor == 0 || new_cursor > new_chars.len() || new_chars[new_cursor - 1] != '\n' {
+        return None;
+    }
+
+    // Verify that the suffix after `new_cursor` is unchanged and that the edit
+    // inserted a short single-newline chunk ending right at `new_cursor`.
+    let tail_len = new_chars.len() - new_cursor;
+    if prev_chars.len() < tail_len
+        || prev_chars[prev_chars.len() - tail_len..] != new_chars[new_cursor..]
+    {
+        return None;
+    }
+    let max_prefix = new_cursor.min(prev_chars.len() - tail_len);
+    let prefix = prev_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take(max_prefix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix >= new_cursor {
+        // Nothing new was inserted before `new_cursor` (e.g. Backspace landed after `\n`).
+        return None;
+    }
+    let inserted = &new_chars[prefix..new_cursor];
+    // Reject multi-line pastes or large single-line pastes ending in `\n`.
+    if inserted.len() > 32 || inserted[..inserted.len() - 1].contains(&'\n') {
+        return None;
+    }
+
+    let line_end = new_cursor - 1;
+    let mut line_start = line_end;
+    while line_start > 0 && new_chars[line_start - 1] != '\n' {
+        line_start -= 1;
+    }
+    let prev_line: String = new_chars[line_start..line_end].iter().collect();
+    let parent_indent: String = prev_line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let indent_unit = if parent_indent.contains('\t') { "\t" } else { "    " };
+    let middle_indent = format!("{parent_indent}{indent_unit}");
+    let next_ch = new_chars.get(new_cursor).copied();
+
+    // 1. Opening bracket (`{`, `(`, `[`): split pair if closing bracket is right after cursor,
+    //    otherwise indent the new line one level deeper.
+    let last_code_char = strip_line_comment(&prev_line).trim_end().chars().last();
+    if let Some(open @ ('{' | '(' | '[')) = last_code_char {
+        if next_ch == matching_closer(open) {
+            let insert_str = format!("{middle_indent}\n{parent_indent}");
+            let cursor_offset = middle_indent.chars().count();
+            let insert_chars: Vec<char> = insert_str.chars().collect();
+            new_chars.splice(new_cursor..new_cursor, insert_chars);
+            return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+        }
+        let cursor_offset = middle_indent.chars().count();
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 2. Luau block opener (`then`, `do`, `function(...)`, `repeat`):
+    //    insert closer + indent when unbalanced, or indent one level deeper when already balanced.
+    if let Some(closer) = line_block_closer(&prev_line) {
+        let (end_bal, repeat_bal) = block_balance(new_text);
+        let unbalanced = match closer {
+            "until " => repeat_bal > 0,
+            _ => end_bal > 0,
+        };
+        let cursor_offset = middle_indent.chars().count();
+        if unbalanced {
+            let insert_str = format!("{middle_indent}\n{parent_indent}{closer}");
+            let insert_chars: Vec<char> = insert_str.chars().collect();
+            new_chars.splice(new_cursor..new_cursor, insert_chars);
+            return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+        }
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 3. Block continuation opener (`else`, `elseif ... then`): indent one level deeper.
+    if line_opens_indent(&prev_line) {
+        let cursor_offset = middle_indent.chars().count();
+        let insert_chars: Vec<char> = middle_indent.chars().collect();
+        new_chars.splice(new_cursor..new_cursor, insert_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
+    }
+
+    // 4. Preserve parent indentation on normal Enter if indented.
+    if !parent_indent.is_empty() {
+        let indent_chars: Vec<char> = parent_indent.chars().collect();
+        let len = indent_chars.len();
+        new_chars.splice(new_cursor..new_cursor, indent_chars);
+        return Some((new_chars.into_iter().collect(), new_cursor + len));
+    }
+
+    None
+}
+
 /// Applies auto-closing brackets/quotes, smart skip-over, smart backspace on
-/// empty pairs, and smart Luau block auto-close on Enter by diffing the text
-/// before and after a single `TextEdit` frame.
+/// empty pairs, and smart Luau block auto-close / auto-indent on Enter by
+/// diffing the text before and after a single `TextEdit` frame.
 ///
 /// Returns `Some((updated_text, new_cursor_char_index))` if a transform applied.
 fn apply_auto_edit(
@@ -433,43 +568,9 @@ fn apply_auto_edit(
             }
         }
 
-        // 1c. Smart Luau block auto-close on Enter (`\n`).
+        // 1c. Smart Luau block auto-close & auto-indent on Enter (`\n`).
         if ch == '\n' {
-            let line_end = new_cursor - 1;
-            let mut line_start = line_end;
-            while line_start > 0 && new_chars[line_start - 1] != '\n' {
-                line_start -= 1;
-            }
-            let prev_line: String = new_chars[line_start..line_end].iter().collect();
-            let parent_indent: String = prev_line
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect();
-            let indent_unit = if parent_indent.contains('\t') { "\t" } else { "    " };
-
-            if let Some(closer) = line_block_closer(&prev_line) {
-                let (end_bal, repeat_bal) = block_balance(new_text);
-                let unbalanced = match closer {
-                    "until " => repeat_bal > 0,
-                    _ => end_bal > 0,
-                };
-                if unbalanced {
-                    let middle_indent = format!("{parent_indent}{indent_unit}");
-                    let insert_str = format!("{middle_indent}\n{parent_indent}{closer}");
-                    let cursor_offset = middle_indent.chars().count();
-                    let insert_chars: Vec<char> = insert_str.chars().collect();
-                    new_chars.splice(new_cursor..new_cursor, insert_chars);
-                    return Some((new_chars.into_iter().collect(), new_cursor + cursor_offset));
-                }
-            }
-
-            // Preserve parent indentation on normal Enter if indented.
-            if !parent_indent.is_empty() {
-                let indent_chars: Vec<char> = parent_indent.chars().collect();
-                let len = indent_chars.len();
-                new_chars.splice(new_cursor..new_cursor, indent_chars);
-                return Some((new_chars.into_iter().collect(), new_cursor + len));
-            }
+            return apply_newline_auto_indent(prev_text, new_text, new_cursor);
         }
     }
 
@@ -485,6 +586,11 @@ fn apply_auto_edit(
                 return Some((new_chars.into_iter().collect(), new_cursor));
             }
         }
+    }
+
+    // Case 3: Multi-character / Android IME commit ending with a single newline (`\n`).
+    if new_cursor >= 1 && new_chars.get(new_cursor - 1) == Some(&'\n') {
+        return apply_newline_auto_indent(prev_text, new_text, new_cursor);
     }
 
     None
@@ -2623,11 +2729,16 @@ impl Editor {
         }
 
         // Apply auto-closing brackets/quotes, smart skip-over, smart backspace,
-        // and smart Luau block auto-close on Enter.
+        // and smart Luau block auto-close / auto-indent on Enter (including Android IME commits).
         let mut cursor_override: Option<usize> = None;
         if changed && !bar_acted && doc_undo_label.is_none() {
-            if let (Some(pc), Some(nc)) = (prev_cursor, post_edit_cursor) {
-                if let Some((updated, new_cur)) = apply_auto_edit(&prev_text, pc, &buf.text, nc) {
+            if let Some(nc) = post_edit_cursor {
+                let edited = if let Some(pc) = prev_cursor {
+                    apply_auto_edit(&prev_text, pc, &buf.text, nc)
+                } else {
+                    apply_newline_auto_indent(&prev_text, &buf.text, nc)
+                };
+                if let Some((updated, new_cur)) = edited {
                     buf.text = updated;
                     post_edit_cursor = Some(new_cur);
                     cursor_override = Some(new_cur);
@@ -3131,10 +3242,11 @@ mod tests {
         assert_eq!(t, "repeat\n    \nuntil ");
         assert_eq!(c, 11);
 
-        // Already balanced `if ... then ... end` should NOT insert another `end`
-        let balanced = "if x then\nend";
-        let res = apply_auto_edit("if x then\nend", 9, "if x then\n\nend", 10);
-        assert!(res.is_none(), "expected no duplicate end for balanced block: {balanced}");
+        // Already balanced `if ... then ... end` should indent without inserting another `end`
+        let (t, c) = apply_auto_edit("if x then\nend", 9, "if x then\n\nend", 10).unwrap();
+        assert_eq!(t, "if x then\n    \nend");
+        assert_eq!(c, 14);
+        assert_eq!(t.matches("end").count(), 1);
     }
 
     #[test]
@@ -3255,5 +3367,47 @@ end");
 if ok then
 end";
         assert_eq!(block_balance(expr_src), (0, 0));
+    }
+
+    #[test]
+    fn manual_newline_auto_indent_desktop_and_android_ime() {
+        // Android IME commits "then\n" in a single frame (multi-char insert)
+        let (t, c) = apply_auto_edit("if x ", 5, "if x then\n", 10).unwrap();
+        assert_eq!(t, "if x then\n    \nend");
+        assert_eq!(c, 14);
+
+        // Android IME with composing selection (`prev_cursor == None`)
+        let (t, c) = apply_newline_auto_indent("for i = 1, 10 ", "for i = 1, 10 do\n", 17).unwrap();
+        assert_eq!(t, "for i = 1, 10 do\n    \nend");
+        assert_eq!(c, 21);
+
+        // `else` and `elseif ... then` indent one level deeper without adding `end`
+        let (t, c) = apply_auto_edit("  else", 6, "  else\n", 7).unwrap();
+        assert_eq!(t, "  else\n      ");
+        assert_eq!(c, 13);
+
+        let (t, c) = apply_auto_edit("  elseif y then", 15, "  elseif y then\n", 16).unwrap();
+        assert_eq!(t, "  elseif y then\n      ");
+        assert_eq!(c, 22);
+
+        // Bracket pair `{|}` split on Enter
+        let (t, c) = apply_auto_edit("local t = {}", 11, "local t = {\n}", 12).unwrap();
+        assert_eq!(t, "local t = {\n    \n}");
+        assert_eq!(c, 16);
+
+        // Unclosed `{` or `(` indents one level deeper
+        let (t, c) = apply_auto_edit("local t = {", 11, "local t = {\n", 12).unwrap();
+        assert_eq!(t, "local t = {\n    ");
+        assert_eq!(c, 16);
+
+        let (t, c) = apply_auto_edit("call(", 5, "call(\n", 6).unwrap();
+        assert_eq!(t, "call(\n    ");
+        assert_eq!(c, 10);
+
+        // Multi-line paste must NOT trigger auto-indent
+        assert!(apply_newline_auto_indent("", "if x then\nprint(1)\n", 20).is_none());
+
+        // Backspace landing right after an existing newline must NOT trigger auto-indent
+        assert!(apply_newline_auto_indent("if x then\nx", "if x then\n", 10).is_none());
     }
 }

@@ -33,6 +33,7 @@ pub fn set_place_context(place_id: u64) {
 }
 
 pub const ASSET_V2_URL: &str = "https://assetdelivery.roblox.com/v2/assetId";
+pub const ASSET_V1_URL: &str = "https://assetdelivery.roblox.com/v1/asset/";
 
 const KEYRING_SERVICE: &str = "rustudio";
 const KEYRING_KEY: &str = "roblox-cookie";
@@ -787,6 +788,9 @@ impl Session {
             if place != 0 {
                 req = req.header("Roblox-Place-Id", &place.to_string());
             }
+        } else {
+            // CDN locations carry no session cookie; allow regional edge redirects.
+            req = req.config().max_redirects(5).build();
         }
         let r = req.call()?;
         if with_cookie {
@@ -1191,59 +1195,13 @@ impl Session {
         Ok(status == 200 && self.held().0 != before.0)
     }
 
-    /// One asset delivery attempt.
-    fn download_asset_at(
+    /// Downloads raw asset bytes from a CDN location URL (following CDN redirects,
+    /// never sending session cookies).
+    fn download_cdn_location(
         &self,
         asset_id: u64,
-        version: Option<u64>,
+        location: &str,
     ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
-        let url = match version {
-            Some(v) => format!("{ASSET_V2_URL}/{asset_id}/version/{v}"),
-            None => format!("{ASSET_V2_URL}/{asset_id}"),
-        };
-        // Studio asks asset delivery in the open place's context
-        // (`Roblox-Place-Id`): assets the place's creator owns (private
-        // animations, audio) are then served to its collaborators.
-        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
-        let (status, text, transient_err) = crate::http::retry_idempotent(
-            None,
-            |_| {
-                let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
-                if place != 0 {
-                    req = req.header("Roblox-Place-Id", &place.to_string());
-                }
-                let r = req.call()?;
-                self.apply_rotation(&r);
-                if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &r) {
-                    return Ok((r.status().as_u16(), String::new(), Some(error)));
-                }
-                let (status, text) = text_of_ureq(r)?;
-                Ok((status, text, None))
-            },
-            |_| None,
-        )
-        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery", e))?;
-        if let Some(error) = transient_err {
-            return Err(error);
-        }
-        let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-            Error(format!(
-                "asset {asset_id}: asset delivery returned HTTP {status}"
-            ))
-        })?;
-        let Some(location) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
-            let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-            // v2 answers 200 with the refusal in the body (see `public_asset_typed`).
-            let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-            let error = Error(format!(
-                "asset {asset_id}: asset delivery: {}{http}",
-                why.unwrap_or("no download location")
-            ));
-            return Err(match why {
-                Some(_) => AssetDownloadError::Refused(error),
-                None => AssetDownloadError::Other(error),
-            });
-        };
         let (status, bytes, transient_err) = crate::http::retry_idempotent(
             None,
             |_| {
@@ -1267,6 +1225,154 @@ impl Session {
             )).into());
         }
         Ok(bytes)
+    }
+
+    /// Authenticated v1 asset delivery fallback (`v1/asset/?id=...` with Cookie
+    /// and `Roblox-Place-Id`): handles v2 rate limits (HTTP 429) and regional
+    /// delivery differences while keeping cookies off the redirected CDN request.
+    fn download_asset_v1(
+        &self,
+        asset_id: u64,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let url = format!("{ASSET_V1_URL}?id={asset_id}");
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let r = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
+                if place != 0 {
+                    req = req.header("Roblox-Place-Id", &place.to_string());
+                }
+                let resp = req.call()?;
+                self.apply_rotation(&resp);
+                Ok(resp)
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery v1", e))?;
+        if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery v1", &r) {
+            return Err(error);
+        }
+        if r.status().is_redirection() {
+            if let Some(location) = r.headers().get("location").and_then(|l| l.to_str().ok()) {
+                return self.download_cdn_location(asset_id, location);
+            }
+        }
+        let status = r.status().as_u16();
+        let bytes = Self::read_bytes_ureq(r)
+            .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery v1", e))?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                if let Some(why) = v.pointer("/errors/0/message").and_then(|m| m.as_str()).filter(|m| !m.is_empty()) {
+                    return Err(AssetDownloadError::Refused(Error(format!(
+                        "asset {asset_id}: asset delivery v1: {why}"
+                    ))));
+                }
+            }
+        }
+        if (200..300).contains(&status) && !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        Err(Error(format!(
+            "asset {asset_id}: asset delivery v1 returned HTTP {status}"
+        )).into())
+    }
+
+    /// One asset delivery attempt.
+    fn download_asset_at(
+        &self,
+        asset_id: u64,
+        version: Option<u64>,
+    ) -> std::result::Result<Vec<u8>, AssetDownloadError> {
+        let url = match version {
+            Some(v) => format!("{ASSET_V2_URL}/{asset_id}/version/{v}"),
+            None => format!("{ASSET_V2_URL}/{asset_id}"),
+        };
+        // Studio asks asset delivery in the open place's context
+        // (`Roblox-Place-Id`): assets the place's creator owns (private
+        // animations, audio) are then served to its collaborators.
+        let place = PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed);
+        let v2_res = crate::http::retry_idempotent(
+            None,
+            |_| {
+                let mut req = self.agent.get(&url).header("Cookie", &self.held().header());
+                if place != 0 {
+                    req = req.header("Roblox-Place-Id", &place.to_string());
+                }
+                let r = req.call()?;
+                self.apply_rotation(&r);
+                if let Some(error) = AssetDownloadError::transient_response(asset_id, "asset delivery", &r) {
+                    return Ok((r.status().as_u16(), String::new(), Some(error)));
+                }
+                let (status, text) = text_of_ureq(r)?;
+                Ok((status, text, None))
+            },
+            |_| None,
+        )
+        .map_err(|e| AssetDownloadError::from_ureq(asset_id, "asset delivery", e));
+        let (status, text) = match v2_res {
+            Ok((status, text, None)) => (status, text),
+            Ok((_, _, Some(error))) | Err(error) => {
+                if version.is_none() {
+                    if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                        return Ok(bytes);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                if version.is_none() {
+                    if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                        return Ok(bytes);
+                    }
+                }
+                return Err(Error(format!(
+                    "asset {asset_id}: asset delivery returned HTTP {status}"
+                )).into());
+            }
+        };
+        let locations: Vec<&str> = v
+            .get("locations")
+            .and_then(|l| l.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("location").and_then(|l| l.as_str()))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if locations.is_empty() {
+            let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
+            if why.is_none() && version.is_none() {
+                if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                    return Ok(bytes);
+                }
+            }
+            // v2 answers 200 with the refusal in the body (see `public_asset_typed`).
+            let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
+            let error = Error(format!(
+                "asset {asset_id}: asset delivery: {}{http}",
+                why.unwrap_or("no download location")
+            ));
+            return Err(match why {
+                Some(_) => AssetDownloadError::Refused(error),
+                None => AssetDownloadError::Other(error),
+            });
+        }
+        let mut last_err = None;
+        for location in locations {
+            match self.download_cdn_location(asset_id, location) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if version.is_none() {
+            if let Ok(bytes) = self.download_asset_v1(asset_id) {
+                return Ok(bytes);
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error(format!("asset {asset_id}: no download location")).into()))
     }
 
     /// Experiences this account owns (develop.roblox.com/v1/user/universes;
@@ -1719,5 +1825,25 @@ mod rotation {
             s.cookie().cache_key(),
             Cookie::new("stale-value").unwrap().cache_key()
         );
+    }
+
+    #[test]
+    fn cdn_download_follows_redirects_without_sending_cookie() {
+        let edge = MockServer::start(Arc::new(|_: &MockRequest| {
+            MockReply::json(200, "OggS-audio-payload")
+        }))
+        .unwrap();
+        let edge_url = format!("{}/edge/audio.ogg", edge.base);
+        let origin = MockServer::start(Arc::new(move |_: &MockRequest| {
+            MockReply::json(302, "").with_header("Location", &edge_url)
+        }))
+        .unwrap();
+        let s = Session::unchecked(Cookie::new("secret-cookie-value").unwrap(), mock(""));
+        let bytes = s
+            .download_cdn_location(42, &format!("{}/cdn/42", origin.base))
+            .expect("CDN redirect must succeed");
+        assert_eq!(bytes, b"OggS-audio-payload");
+        assert!(origin.requests()[0].header("cookie").is_none());
+        assert!(edge.requests()[0].header("cookie").is_none());
     }
 }

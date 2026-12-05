@@ -1392,15 +1392,11 @@ impl Document {
             rbx_xml::DecodeOptions::new()
                 .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown)
         };
-        match rbx_xml::from_reader_default(Cursor::new(trimmed)) {
+        match rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
             Ok(dom) => Ok(dom),
             Err(first_err) => {
-                if let Ok(dom) = rbx_xml::from_reader(Cursor::new(trimmed), read_unknown_opts()) {
-                    return Ok(dom);
-                }
                 if let Some(fixed) = normalize_roblox_xml(trimmed) {
-                    rbx_xml::from_reader_default(Cursor::new(&fixed))
-                        .or_else(|_| rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts()))
+                    rbx_xml::from_reader(Cursor::new(&fixed), read_unknown_opts())
                         .map_err(|e| e.to_string())
                 } else {
                     Err(first_err.to_string())
@@ -1442,7 +1438,9 @@ impl Document {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        let kind_from_ext = Self::kind_for(path).map(|(k, _)| k);
+        let ext_info = Self::kind_for(path);
+        let kind_from_ext = ext_info.map(|(k, _)| k);
+        let is_rbxlx = ext_info == Some((DocKind::Place, true));
         if kind_from_ext.is_none() {
             use std::io::Read;
             let mut file = std::fs::File::open(path)
@@ -1455,9 +1453,46 @@ impl Document {
                 return Err("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)".into());
             }
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
-        let dom = Self::decode(&bytes)?;
+        let dom = if is_rbxlx {
+            use std::io::{BufRead, BufReader};
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut reader = BufReader::new(file);
+            if let Ok(buf) = reader.fill_buf() {
+                if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    reader.consume(3);
+                }
+            }
+            let opts = rbx_xml::DecodeOptions::new()
+                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
+            match rbx_xml::from_reader(reader, opts) {
+                Ok(dom) => {
+                    crate::load_trace::mark(&format!(
+                        "place streamed ({:.1} MB)",
+                        file_len as f64 / 1e6
+                    ));
+                    dom
+                }
+                Err(_) => {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    crate::load_trace::mark(&format!(
+                        "place read ({:.1} MB)",
+                        bytes.len() as f64 / 1e6
+                    ));
+                    if strip_bom_and_leading_ws(&bytes).starts_with(b"<roblox!") {
+                        Self::decode(&bytes)?
+                    } else {
+                        Self::decode_xml(&bytes)?
+                    }
+                }
+            }
+        } else {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
+            Self::decode(&bytes)?
+        };
         crate::load_trace::mark("place parsed");
         let kind = kind_from_ext.unwrap_or_else(|| infer_doc_kind(&dom));
         let title = path
@@ -6449,6 +6484,78 @@ mod studio_defaults_tests {
         let inst = doc.dom.get_by_ref(doc.dom.root().children()[0]).unwrap();
         assert_eq!(inst.class, "Part");
         assert_eq!(inst.name, "MagicSniffPart");
+    }
+
+    #[test]
+    fn rbxlx_open_streams_unknown_props_and_falls_back_on_malformed_xml() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let pid = std::process::id();
+
+        // 1. Valid .rbxlx with UTF-8 BOM and an unknown property (streaming ReadUnknown pass).
+        let mut bom_xml = vec![0xEF, 0xBB, 0xBF];
+        bom_xml.extend_from_slice(
+            br#"<roblox version="4">
+                <Item class="Workspace" referent="RBX0">
+                    <Properties><string name="Name">Workspace</string></Properties>
+                    <Item class="Part" referent="RBX1">
+                        <Properties>
+                            <string name="Name">StreamedPart</string>
+                            <int name="UnrecognizedFutureIntProp">42</int>
+                        </Properties>
+                    </Item>
+                </Item>
+            </roblox>"#,
+        );
+        let streamed_path =
+            std::env::temp_dir().join(format!("rustudio_streamed_{pid}_{nanos}.rbxlx"));
+        std::fs::write(&streamed_path, &bom_xml).expect("write streamed rbxlx");
+        let doc = Document::open(&streamed_path).expect("Document::open should stream .rbxlx");
+        let _ = std::fs::remove_file(&streamed_path);
+
+        assert_eq!(doc.kind, DocKind::Place);
+        let ws = doc.workspace().expect("Workspace present");
+        let part = doc.find_named(ws, "StreamedPart").expect("StreamedPart present");
+        assert_eq!(
+            doc.dom
+                .get_by_ref(part)
+                .unwrap()
+                .properties
+                .get(&ustr("UnrecognizedFutureIntProp")),
+            Some(&Variant::Int32(42))
+        );
+
+        // 2. Malformed .rbxlx (unescaped '&' + trailing junk) falls back to normalize_roblox_xml.
+        let malformed_xml = br#"<roblox version="4">
+            <Item class="Workspace" referent="RBX0">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Part" referent="RBX1">
+                    <Properties>
+                        <string name="Name">Tom & Jerry</string>
+                        <int name="UnrecognizedFutureIntProp">7</int>
+                    </Properties>
+                </Item>
+            </Item>
+        </roblox>TRAILING_JUNK"#;
+        let fallback_path =
+            std::env::temp_dir().join(format!("rustudio_fallback_{pid}_{nanos}.rbxlx"));
+        std::fs::write(&fallback_path, malformed_xml).expect("write malformed rbxlx");
+        let doc = Document::open(&fallback_path)
+            .expect("Document::open should fall back to decode_xml on malformed .rbxlx");
+        let _ = std::fs::remove_file(&fallback_path);
+
+        assert_eq!(doc.kind, DocKind::Place);
+        let ws = doc.workspace().expect("Workspace present");
+        let part = doc.find_named(ws, "Tom & Jerry").expect("sanitized part present");
+        assert_eq!(
+            doc.dom
+                .get_by_ref(part)
+                .unwrap()
+                .properties
+                .get(&ustr("UnrecognizedFutureIntProp")),
+            Some(&Variant::Int32(7))
+        );
     }
 
     #[test]

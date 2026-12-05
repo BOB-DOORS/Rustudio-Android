@@ -44,7 +44,7 @@ fn done() -> &'static Mutex<Done> {
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-/// Roblox's own web services are off limits to HttpService.
+/// Whether `url` targets `roblox.com` or any `*.roblox.com` subdomain.
 pub fn is_roblox_domain(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -52,6 +52,34 @@ pub fn is_roblox_domain(url: &str) -> bool {
     let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
     // (rbxcdn.com is reachable: Studio fetched tr.rbxcdn.com, 404.)
     host == "roblox.com" || host.ends_with(".roblox.com")
+}
+
+/// Roblox allows `HttpService` to call Open Cloud endpoints under
+/// `https://apis.roblox.com/cloud/...` (HTTPS only, without `..` traversal).
+pub fn is_open_cloud_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host != "apis.roblox.com" {
+        return false;
+    }
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    if !(path == "/cloud" || path.starts_with("/cloud/")) {
+        return false;
+    }
+    !path.split('/').any(|seg| seg == "..")
+}
+
+/// Roblox's own web services are off limits to `HttpService`, except for
+/// supported Open Cloud endpoints (`https://apis.roblox.com/cloud/...`).
+pub fn is_blocked_roblox_url(url: &str) -> bool {
+    is_roblox_domain(url) && !is_open_cloud_url(url)
 }
 
 /// Headers scripts may not set (Studio 0.746: 'Header "Host" is not
@@ -168,7 +196,9 @@ fn run(req: Request) -> Result<Response, String> {
     let agent: ureq::Agent = rustudio_account::http::agent(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(rustudio_account::http::CONNECT_TIMEOUT))
+            .max_idle_connections_per_host(rustudio_account::http::MAX_IDLE_CONNECTIONS_PER_HOST)
+            .max_idle_connections(rustudio_account::http::MAX_IDLE_CONNECTIONS)
             .http_status_as_error(false)
             .user_agent("RobloxStudio/WinInet RobloxApp/0.746.0.7461269 (GlobalDist; RobloxDirectDownload)")
             .build(),
@@ -237,6 +267,17 @@ mod tests {
         assert!(restricted_header("roblox-place-id") && restricted_header("Host") && !restricted_header("Cookie"));
         assert!(!is_roblox_domain("https://roproxy.com/x"));
         assert!(!is_roblox_domain("https://example.com/roblox.com"));
+        // Open Cloud under https://apis.roblox.com/cloud/... is allowed for HttpService;
+        // other roblox.com hosts, plain http, and `..` path traversal remain blocked.
+        assert!(is_open_cloud_url("https://apis.roblox.com/cloud/v2/users/1"));
+        assert!(!is_blocked_roblox_url("https://apis.roblox.com/cloud/v2/users/1"));
+        assert!(!is_open_cloud_url("http://apis.roblox.com/cloud/v2/users/1"));
+        assert!(is_blocked_roblox_url("http://apis.roblox.com/cloud/v2/users/1"));
+        assert!(!is_open_cloud_url("https://apis.roblox.com/cloud/v2/../secret"));
+        assert!(is_blocked_roblox_url("https://apis.roblox.com/cloud/v2/../secret"));
+        assert!(is_blocked_roblox_url("https://users.roblox.com/v1/users/1"));
+        assert!(is_blocked_roblox_url("https://www.ROBLOX.com"));
+        assert!(!is_blocked_roblox_url("https://example.com/api"));
     }
     #[test]
     fn studio_adds_its_headers() {

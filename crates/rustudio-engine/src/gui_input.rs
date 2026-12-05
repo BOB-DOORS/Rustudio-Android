@@ -3871,8 +3871,7 @@ impl Gui {
                 continue;
             }
             let is_slider_or_drag = h.drag || h.scrollbar.is_some();
-            let is_interactive = h.button || h.active;
-            if !is_slider_or_drag && !is_interactive {
+            if !is_slider_or_drag && !h.button {
                 continue;
             }
             let mut r = Rect::NOTHING;
@@ -4947,5 +4946,71 @@ mod device_emulator_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_drag_rects_tests {
+    use super::*;
+
+    fn mk_hit(r: Ref, rect: Rect) -> Hit {
+        Hit {
+            r,
+            quad: [
+                Pos2::new(rect.min.x, rect.min.y),
+                Pos2::new(rect.max.x, rect.min.y),
+                Pos2::new(rect.max.x, rect.max.y),
+                Pos2::new(rect.min.x, rect.max.y),
+            ],
+            clip: None,
+            button: false,
+            textbox: false,
+            sink: false,
+            active: false,
+            scrolling: false,
+            page_layout: None,
+            drag: false,
+            painted: true,
+            scrollbar: None,
+        }
+    }
+
+    #[test]
+    fn excludes_active_only_container_frames_and_keeps_buttons_scrollbars_draggables() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let container_rect = vp;
+        let btn_rect = Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(100.0, 40.0));
+        let drag_rect = Rect::from_min_size(Pos2::new(160.0, 20.0), egui::vec2(80.0, 80.0));
+        let sb_rect = Rect::from_min_size(Pos2::new(780.0, 50.0), egui::vec2(12.0, 120.0));
+
+        let mut container = mk_hit(Ref::new(), container_rect);
+        container.active = true;
+        container.sink = true;
+
+        let mut btn = mk_hit(Ref::new(), btn_rect);
+        btn.button = true;
+        btn.active = true;
+
+        let mut draggable = mk_hit(Ref::new(), drag_rect);
+        draggable.drag = true;
+
+        let mut scrollbar = mk_hit(Ref::new(), sb_rect);
+        scrollbar.scrollbar = Some(ScrollBarHit {
+            vertical: true,
+            max_scroll: 400.0,
+            track_travel: 200.0,
+            thumb_len: 120.0,
+            current_cp: 0.0,
+        });
+
+        let mut gui = Gui::default();
+        gui.hits.extend([container, btn, draggable, scrollbar]);
+
+        let rects = gui.direct_drag_rects(vp);
+        assert!(
+            !rects.contains(&container_rect),
+            "Active-only container Frame must not hijack direct_drag_rects"
+        );
+        assert_eq!(rects, vec![btn_rect, drag_rect, sb_rect]);
     }
 }

@@ -53,6 +53,7 @@ const SINGLE_FILES: &[(&str, &str)] = &[("RobloxStudio.zip", "ReflectionMetadata
 const VERSION_URL: &str = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64";
 const CDN: &str = "https://setup.rbxcdn.com";
 const MARKER: &str = ".rustudio-studio-version";
+const CORE_MODELS_MARKER: &str = ".rustudio-core-models-version";
 // Bump when the installed content layout changes, even within one CDN version.
 const CONTENT_REVISION: &str = "legacy-textures-1";
 
@@ -76,6 +77,39 @@ pub fn installed() -> Option<PathBuf> {
 /// listed): fetched into it as they are, nothing else touched.
 fn missing_packages(root: &Path) -> Vec<(&'static str, &'static str)> {
     PACKAGES.iter().copied().filter(|(_, sub)| !root.join(sub).is_dir()).collect()
+}
+
+/// Refreshes only the model package that contains CoreScripts and CorePackages.
+fn refresh_latest_core_models(
+    agent: &ureq::Agent,
+    root: &Path,
+    progress: &(dyn Fn(&str) + Sync),
+) -> Result<Option<String>, String> {
+    let meta = meta_agent();
+    let answer: serde_json::Value = serde_json::from_slice(&get(&meta, VERSION_URL, None)?)
+        .map_err(|e| format!("version answer: {e}"))?;
+    let version = answer["clientVersionUpload"]
+        .as_str()
+        .and_then(studio_version)
+        .ok_or("version answer has no clientVersionUpload")?
+        .to_owned();
+    let marker = root.join(CORE_MODELS_MARKER);
+    if std::fs::read_to_string(&marker).is_ok_and(|s| s.trim() == version) {
+        return Ok(None);
+    }
+    progress(&format!("Updating CoreScripts and CorePackages for Studio {version}"));
+    let done = root.join(".done-core-extracontent-models");
+    install_package(
+        agent,
+        &version,
+        "extracontent-models.zip",
+        &root.join("ExtraContent/models"),
+        &done,
+        progress,
+    )?;
+    let _ = std::fs::remove_file(done);
+    write_marker_atomic(&marker, &format!("{version}\n"))?;
+    Ok(Some(version))
 }
 
 /// Fetches `missing_packages` into an installed `root` of `version`.
@@ -253,7 +287,7 @@ pub fn spawn_background_install_if_missing() {
             .copied()
             .filter(|(_, f)| !root.join(f).is_file())
             .collect();
-        if root == install_dir() && (need_vs || need_lp || need_ui || !packages.is_empty() || !missing_single.is_empty()) {
+        if root == install_dir() {
             if let Some(marker) = std::fs::read_to_string(root.join(MARKER)).ok() {
                 if let Some(version) = marker.split_whitespace().next().and_then(studio_version) {
                     let version = version.to_owned();
@@ -280,6 +314,16 @@ pub fn spawn_background_install_if_missing() {
                         let upgrade_progress = |msg: &str| {
                             set_download_status(DownloadUiStatus::Downloading(msg.to_string()));
                         };
+                        match refresh_latest_core_models(&a, &root, &upgrade_progress) {
+                            Ok(Some(version)) => {
+                                post(false, format!("CoreScripts and CorePackages updated to {version}"));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                post(true, format!("Couldn't update CoreScripts/CorePackages: {e}"));
+                                first_err.get_or_insert(e);
+                            }
+                        }
                         if need_ui {
                             upgrade_progress("Downloading Studio UI textures…");
                             if let Err(e) = install_studio_ui_textures(&a, &version, &root, &upgrade_progress) {
@@ -1229,6 +1273,7 @@ pub fn install(progress: &(dyn Fn(&str) + Sync)) -> Result<String, String> {
     }
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&partial, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    write_marker_atomic(&dest.join(CORE_MODELS_MARKER), &format!("{version}\n"))?;
     progress(&format!("installed in {}", dest.display()));
     // Play has what it needs from here (character, player scripts, fonts,
     // textures). What follows is the editor's finish, which may take a

@@ -1069,6 +1069,9 @@ impl Editor {
 
     pub fn set_document(&mut self, doc: Document) {
         self.reset_cloud_save_dialogs();
+        self.ui.anim.clear_transient_caches();
+        let rs = self.game.render_state.clone();
+        self.game.trim_memory(rs.as_ref(), false);
         self.autosave.pending_recovery = None;
         // Another document closes the open project (open_project sets it again).
         self.project = None;

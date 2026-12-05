@@ -892,6 +892,11 @@ impl Game {
             return;
         }
         self.edit_audio.stop_playback();
+        // Proactively reclaim idle caches, limbo instances, and allocator pages before
+        // clone_for_play duplicates the DataModel + Physics + Luau VMs (prevents OOM spikes
+        // on 3-4 GB Android devices without changing any user quality settings).
+        let rs = self.render_state.clone();
+        self.trim_memory(rs.as_ref(), false);
         {
             let mut sh = rustudio_engine::gui::share();
             sh.core_menu_open = false;
@@ -1388,6 +1393,8 @@ impl Game {
         self.stop_play_worker();
         self.quiet_stop = false;
         self.play_here = None;
+        let rs = self.render_state.clone();
+        self.trim_memory(rs.as_ref(), false);
         // Immediately clear play touch state so no held thumbstick/jump or
         // queued game touches linger after Stop Play.
         self.touch.zones.playing = false;

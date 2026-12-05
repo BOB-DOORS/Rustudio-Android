@@ -367,9 +367,13 @@ jobs:
               ET.SubElement(intent_el, "action", {a_name: action_name})
           ET.SubElement(queries, "package", {a_name: "com.discord"})
 
-          # 3. Register RustudioDocumentsProvider (Android SAF storage roots)
+          # 3. Ensure android:extractNativeLibs="true" so compressed .so libs shrink APKs by
+          # ~60-70% (eliminating mobile download truncation / "invalid package") and load cleanly
+          # on both 4 KB and 16 KB page-size Android 14/15/16 devices.
           app_el = root.find("application")
           if app_el is not None:
+              app_el.attrib[f"{{{ANDROID_NS}}}extractNativeLibs"] = "true"
+              # Register RustudioDocumentsProvider (Android SAF storage roots)
               provider_cls = "com.logosforgestudios.rustudio.RustudioDocumentsProvider"
               existing = [p for p in app_el.findall("provider") if p.attrib.get(a_name) == provider_cls]
               if not existing:
@@ -396,32 +400,43 @@ jobs:
           tree.write(path, encoding="utf-8", xml_declaration=True)
           PYMANIFEST
           java -jar /tmp/apktool.jar b --use-aapt2 /tmp/apk-decoded -o /tmp/apk-manifest-patched.apk
-          unzip -o -p /tmp/apk-manifest-patched.apk AndroidManifest.xml > /tmp/patched-AndroidManifest.xml
 
-          python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" "/tmp/patched-AndroidManifest.xml" << 'PY'
+          python3 - "$ARM64" "$X64" "$MERGED" "dist/dex" "/tmp/apk-manifest-patched.apk" << 'PY'
           import pathlib, sys, zipfile
-          arm64_apk, x64_apk, dst, dex_path, patched_manifest = sys.argv[1:6]
-          patched_manifest_bytes = pathlib.Path(patched_manifest).read_bytes()
-          stored = (".so", ".arsc", "classes.dex")
+          arm64_apk, x64_apk, dst, dex_path, patched_apk = sys.argv[1:6]
+          # Android API 30+ requires resources.arsc and classes*.dex uncompressed (ZIP_STORED).
+          # Native .so libraries are compressed (ZIP_DEFLATED, level 9) with extractNativeLibs="true",
+          # cutting APK download sizes by ~60-70% and ensuring 4KB & 16KB page compatibility.
+          stored = (".arsc", ".dex")
           written = set()
 
-          with zipfile.ZipFile(arm64_apk, "r") as zarm, \
+          with zipfile.ZipFile(patched_apk, "r") as zpatch, \
+               zipfile.ZipFile(arm64_apk, "r") as zarm, \
                zipfile.ZipFile(x64_apk, "r") as zx64, \
-               zipfile.ZipFile(dst, "w") as zout:
+               zipfile.ZipFile(dst, "w", compresslevel=9) as zout:
 
-              # Copy everything from arm64 APK except classes.dex and old signatures
+              # Copy aapt2-compiled AndroidManifest.xml, resources.arsc, and res/* together
+              # from the patched APK so manifest resource IDs and resources.arsc always match.
+              for item in zpatch.infolist():
+                  n = item.filename
+                  if n == "AndroidManifest.xml" or n == "resources.arsc" or n.startswith("res/"):
+                      zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+                      zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
+                      zout.writestr(zi, zpatch.read(n))
+                      written.add(n)
+
+              # Copy remaining assets and arm64 native libraries from arm64 APK
               for item in zarm.infolist():
                   n = item.filename
-                  if n == "classes.dex":
+                  if n in written or n.endswith(".dex"):
                       continue
                   if n.startswith("META-INF/") and (
                       n.endswith((".SF", ".RSA", ".DSA", ".EC")) or n == "META-INF/MANIFEST.MF"
                   ):
                       continue
-                  zi = zipfile.ZipInfo(n)
+                  zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
                   zi.compress_type = zipfile.ZIP_STORED if n.endswith(stored) else zipfile.ZIP_DEFLATED
-                  data = patched_manifest_bytes if n == "AndroidManifest.xml" else zarm.read(n)
-                  zout.writestr(zi, data)
+                  zout.writestr(zi, zarm.read(n))
                   written.add(n)
 
               # Merge x86_64 native libraries from x64 APK
@@ -429,8 +444,8 @@ jobs:
                   n = item.filename
                   if not n.startswith("lib/x86_64/") or n in written:
                       continue
-                  zi = zipfile.ZipInfo(n)
-                  zi.compress_type = zipfile.ZIP_STORED
+                  zi = zipfile.ZipInfo(n, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_DEFLATED
                   zout.writestr(zi, zx64.read(n))
                   written.add(n)
 
@@ -438,25 +453,24 @@ jobs:
                   so_src = pathlib.Path(f"dist/native/native-{abi}/librustudio_android.so")
                   assert so_src.is_file(), f"missing 32-bit library for {abi}: {so_src}"
                   dst_name = f"lib/{abi}/librustudio_android.so"
-                  zi = zipfile.ZipInfo(dst_name)
-                  zi.compress_type = zipfile.ZIP_STORED
+                  zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_DEFLATED
                   zout.writestr(zi, so_src.read_bytes())
                   written.add(dst_name)
 
-              # Bundle Discord Social SDK native libraries (uncompressed for 4KB alignment)
-              import pathlib
+              # Bundle Discord Social SDK native libraries (compressed with extractNativeLibs="true")
               for abi in ("arm64-v8a", "x86_64"):
                   so_src = pathlib.Path(f"crates/rustudio-android/discord_sdk/{abi}/libdiscord_partner_sdk.so")
                   dst_name = f"lib/{abi}/libdiscord_partner_sdk.so"
                   if so_src.is_file() and dst_name not in written:
-                      zi = zipfile.ZipInfo(dst_name)
-                      zi.compress_type = zipfile.ZIP_STORED
+                      zi = zipfile.ZipInfo(dst_name, date_time=(2026, 1, 1, 0, 0, 0))
+                      zi.compress_type = zipfile.ZIP_DEFLATED
                       zout.writestr(zi, so_src.read_bytes())
                       written.add(dst_name)
 
               # Pack fresh uncompressed classes*.dex
               for dex_file in sorted(pathlib.Path(dex_path).glob("classes*.dex")):
-                  zi = zipfile.ZipInfo(dex_file.name)
+                  zi = zipfile.ZipInfo(dex_file.name, date_time=(2026, 1, 1, 0, 0, 0))
                   zi.compress_type = zipfile.ZIP_STORED
                   zout.writestr(zi, dex_file.read_bytes())
           PY
@@ -469,14 +483,14 @@ jobs:
           import pathlib, sys, zipfile
           merged_apk, out_dir, ver = sys.argv[1:4]
           out_dir = pathlib.Path(out_dir)
-          stored = (".so", ".arsc", ".dex")
+          stored = (".arsc", ".dex")
           abis = ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
           with zipfile.ZipFile(merged_apk, "r") as zin:
               entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
           for abi in abis:
               dst = out_dir / f"rustudio-v{ver}-{abi}-unsigned.apk"
               prefix = f"lib/{abi}/"
-              with zipfile.ZipFile(dst, "w") as zout:
+              with zipfile.ZipFile(dst, "w", compresslevel=9) as zout:
                   for info, data in entries:
                       n = info.filename
                       if n.startswith("lib/") and not n.startswith(prefix):
@@ -510,9 +524,10 @@ jobs:
             local unsigned_apk="$1"
             local signed_apk="$2"
             local aligned_apk="${signed_apk%.apk}-aligned.apk"
-            # 16 KB page alignment (-P 16) for Android 15+ compatibility, BEFORE signing
-            "$ZIPALIGN" -P 16 -f 4 "$unsigned_apk" "$aligned_apk"
-            "$ZIPALIGN" -c -P 16 4 "$aligned_apk"
+            # 4-byte align uncompressed resources.arsc & classes*.dex BEFORE signing
+            # (.so libs are compressed with extractNativeLibs="true")
+            "$ZIPALIGN" -f 4 "$unsigned_apk" "$aligned_apk"
+            "$ZIPALIGN" -c 4 "$aligned_apk"
             "$APKSIGNER" sign "${KS_ARGS[@]}" \
               --v1-signing-enabled true \
               --v2-signing-enabled true \
@@ -525,6 +540,7 @@ jobs:
             grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$verify_out" || { echo "ERROR: v2 verify failed for $signed_apk"; exit 1; }
             grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" <<< "$verify_out" || { echo "ERROR: v3 verify failed for $signed_apk"; exit 1; }
             unzip -t "$signed_apk" > /dev/null
+            "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$signed_apk" > /dev/null
             ls -lh "$signed_apk"
           }
 
@@ -582,7 +598,8 @@ jobs:
                   for s in sos:
                       low = s.lower()
                       assert not any(b in low for b in ("turnip", "freedreno", "panvk", "panfrost", "adrenotools", "hook_impl", "main_hook")), f"forbidden lib: {s}"
-                      assert z.getinfo(s).compress_type == zipfile.ZIP_STORED, f"{fname}: {s} not stored"
+                      assert z.getinfo(s).compress_type == zipfile.ZIP_DEFLATED, f"{fname}: {s} not compressed"
+                  assert z.getinfo("resources.arsc").compress_type == zipfile.ZIP_STORED, f"{fname}: resources.arsc not stored"
                   print("VERIFIED APK:", fname, "libs:", sos)
           PY
           AAPT2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
@@ -599,7 +616,8 @@ jobs:
             "android.content.action.DOCUMENTS_PROVIDER" \
             "com.logosforgestudios.rustudio.DiscordPresenceService" \
             "android.permission.FOREGROUND_SERVICE" \
-            "android.permission.FOREGROUND_SERVICE_DATA_SYNC"; do
+            "android.permission.FOREGROUND_SERVICE_DATA_SYNC" \
+            "extractNativeLibs"; do
             grep -q "$needle" <<< "$MANIFEST_DUMP" || { echo "ERROR: missing $needle in AndroidManifest.xml"; exit 1; }
           done
           echo "VERIFIED AndroidManifest.xml Discord OAuth2, queries, and SAF DocumentsProvider entries"

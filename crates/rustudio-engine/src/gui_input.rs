@@ -2430,7 +2430,10 @@ impl Gui {
             if !(point_in_quad(&h.quad, pos) && h.clip.is_none_or(|c| point_in_quad(&c, pos))) {
                 return false;
             }
-            if h.button || h.textbox || h.scrollbar.is_some() {
+            if h.button || h.textbox || h.scrollbar.is_some() || h.drag || h.scrolling {
+                return true;
+            }
+            if h.sink {
                 return true;
             }
             (h.painted || h.scrolling) && core_set.is_some_and(|s| s.contains(&h.r))
@@ -2788,11 +2791,21 @@ impl Gui {
                     || i.pointer.any_pressed()
                     || i.pointer.any_released()
             });
-        let raw_pointer = self.pointer_override.or(resp.hover_pos()).or_else(|| {
-            pointer_active
-                .then(|| ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
-                .flatten()
+        let event_button_pos = ctx.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { pos, .. } if rect.contains(*pos) => Some(*pos),
+                _ => None,
+            })
         });
+        let raw_pointer = self
+            .pointer_override
+            .or(event_button_pos)
+            .or(resp.hover_pos())
+            .or_else(|| {
+                pointer_active
+                    .then(|| ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos())))
+                    .flatten()
+            });
         let pointer = raw_pointer.filter(|p| rect.contains(*p));
         let under: Vec<Hit> = match pointer {
             Some(p) => self

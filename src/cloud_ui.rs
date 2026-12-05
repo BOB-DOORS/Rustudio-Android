@@ -3560,6 +3560,9 @@ impl Editor {
                 let mut items = Vec::new();
                 for id in selection {
                     let Some(sel_ref) = live.model.reference(*id) else { continue; };
+                    if self.game.doc.dom.get_by_ref(sel_ref).is_none() {
+                        continue;
+                    }
                     if self.game.scene.get(sel_ref).is_some() {
                         items.push(sel_ref);
                     } else {

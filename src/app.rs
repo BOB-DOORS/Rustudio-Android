@@ -3768,6 +3768,9 @@ impl Editor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for &r in &self.game.doc.selection {
+            if self.game.doc.dom.get_by_ref(r).is_none() {
+                continue;
+            }
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }

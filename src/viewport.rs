@@ -1735,6 +1735,9 @@ impl Editor {
                     if self.ui.show_gui && !self.clean_view {
                         direct_drag.extend(self.game.gui.edit_selectable_rects(visible));
                     }
+                    if self.ui.show_gui && !self.plugins.is_idle() {
+                        direct_drag.extend(self.plugin_ui.core_direct_drag_rects(visible));
+                    }
                     let sel_guis = self.selected_gui_objects_oriented(rect);
                     if !sel_guis.is_empty() {
                         let pad = gui_handle_hit_radius() + 28.0;
@@ -1760,12 +1763,18 @@ impl Editor {
             } else {
                 direct_drag.clear();
             }
+            let core_scroll = if !driving && !modal_open && self.ui.show_gui && !self.plugins.is_idle() {
+                self.plugin_ui.core_scrolling_frame_rects(visible)
+            } else {
+                Vec::new()
+            };
             self.game.touch.zones = rustudio_engine::touch_input::Zones {
                 viewport: if menu_open { egui::Rect::NOTHING } else { visible },
                 playing: driving,
                 game,
                 ui,
                 direct_drag,
+                core_scroll,
                 stick,
                 jump,
                 handle_hover: hover_handle.is_some()
@@ -1881,9 +1890,12 @@ impl Editor {
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not
         // the selection tool's.
-        let plugin_took = if !playing && !modal_open && !press_started_on_overlay {
-            let took = self.plugin_viewport(&ctx, &painter, rect, &resp, show_gui);
-            self.plugin_keys(&ctx);
+        let plugin_took = if !playing {
+            let allow_input = !modal_open && !press_started_on_overlay;
+            let took = self.plugin_viewport(&ctx, &painter, rect, &resp, show_gui, allow_input);
+            if allow_input {
+                self.plugin_keys(&ctx);
+            }
             took
         } else {
             false

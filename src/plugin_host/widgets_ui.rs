@@ -519,6 +519,19 @@ impl PluginUi {
         self.core.has_interactive_or_opaque_core_at(pos)
     }
 
+    /// Screen-space rects of interactive/draggable CoreGui controls (title bars,
+    /// sliders, buttons, drag handles) so Android touch drags emit Primary instead
+    /// of orbiting the 3D camera.
+    pub(crate) fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.direct_drag_rects(clip_rect)
+    }
+
+    /// Screen-space rects of visible CoreGui ScrollingFrames so Android touch
+    /// swipes scroll plugin lists instead of orbiting the 3D camera.
+    pub(crate) fn core_scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        self.core.scrolling_frame_rects(clip_rect)
+    }
+
     /// Clears local TextBox focus across CoreGui and all plugin widget slots
     /// (preserving `focus_events` already queued by Android keyboard dismissal).
     pub fn release_all_text_focus(&mut self) {
@@ -1341,7 +1354,7 @@ impl Editor {
     /// then its input, the pointer for PluginMouse, and whether the
     /// editor's tools must leave this press alone (a CoreGui button, a
     /// handle, or an active plugin with the exclusive mouse took it).
-    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool) -> bool {
+    pub fn plugin_viewport(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, resp: &egui::Response, show_gui: bool, allow_input: bool) -> bool {
         if !self.plugins_on() || self.game.play.is_some() {
             self.plugin_ui.reset_viewport_pointer_state();
             return false;
@@ -1445,19 +1458,27 @@ impl Editor {
                     },
                 );
             }
-            let gt = plugin_ui.core.input(ctx, resp, rect);
-            plugin_ui.core.keyboard(ctx, doc);
-            plugin_ui.core_text_focus_visible =
-                plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
-            let events = std::mem::take(&mut plugin_ui.core.events);
-            if !events.is_empty() {
-                plugin_ui.queue.push(In::Gui(events));
+            if allow_input {
+                let gt = plugin_ui.core.input(ctx, resp, rect);
+                plugin_ui.core.keyboard(ctx, doc);
+                plugin_ui.core_text_focus_visible =
+                    plugin_ui.core.focused_textbox_wants_soft_keyboard(doc, Some(rect));
+                let events = std::mem::take(&mut plugin_ui.core.events);
+                if !events.is_empty() {
+                    plugin_ui.queue.push(In::Gui(events));
+                    ctx.request_repaint();
+                }
+                gt
+            } else {
+                false
             }
-            gt
         } else {
             plugin_ui.core_text_focus_visible = false;
             false
         };
+        if !allow_input {
+            return false;
+        }
         // Only interactive CoreGui objects (Active, GuiButton, TextBox, ScrollingFrame,
         // UIDragDetector) sink pointer input; transparent/non-Active CoreGui containers
         // (e.g. Eclipse Animator's full-screen layout Frame) pass clicks and drags straight

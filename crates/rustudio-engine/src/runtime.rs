@@ -6367,13 +6367,41 @@ pub fn luau_flags() {
     });
 }
 
+/// Scales the Android Luau VM memory cap to the device's physical RAM so 6-12 GB
+/// phones don't hit false `LUA_ERRMEM` while keeping low-RAM devices safe from LMK.
+#[cfg(target_os = "android")]
+fn android_luau_memory_limit(edit_mode: bool) -> usize {
+    use std::sync::OnceLock;
+    static TOTAL_RAM_MIB: OnceLock<u64> = OnceLock::new();
+    let total_mib = *TOTAL_RAM_MIB.get_or_init(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|txt| {
+                txt.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                    Some(kb / 1024)
+                })
+            })
+            .unwrap_or(4096)
+    });
+    const MIB: usize = 1024 * 1024;
+    if total_mib >= 6144 {
+        if edit_mode { 512 * MIB } else { 1024 * MIB }
+    } else if total_mib >= 4096 {
+        if edit_mode { 384 * MIB } else { 512 * MIB }
+    } else {
+        if edit_mode { 256 * MIB } else { 384 * MIB }
+    }
+}
+
 impl Runtime {
     pub fn new() -> Result<Self, String> {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
         #[cfg(target_os = "android")]
-        let _ = lua.set_memory_limit(256 * 1024 * 1024);
+        let _ = lua.set_memory_limit(android_luau_memory_limit(false));
         // Scripts marked --!native (and @native functions) run as native
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
@@ -7371,12 +7399,11 @@ impl Runtime {
             .store(world.d().id, std::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "android")]
         {
-            let limit = if world.mode == RunMode::Edit {
-                160 * 1024 * 1024
-            } else {
-                256 * 1024 * 1024
-            };
+            let limit = android_luau_memory_limit(world.mode == RunMode::Edit);
             let _ = self.lua.set_memory_limit(limit);
+            if self.lua.used_memory() >= (limit / 100) * 85 {
+                let _ = self.lua.gc_collect();
+            }
         }
         self.lua.set_app_data(world);
         domains::services::on_enter(&self.lua);

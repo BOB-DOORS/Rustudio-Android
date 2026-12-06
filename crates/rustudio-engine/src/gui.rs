@@ -1995,12 +1995,10 @@ impl Gui {
     }
 
     fn reset_custom_fonts(&mut self) {
-        self.fonts.clear();
         self.fonts_failed.clear();
         self.faces.clear();
         self.faces_preloaded = None;
         self.em_ratio.clear();
-        self.prune_fonts = true;
         if let Ok(mut guard) = STANDALONE_FONTS.lock() {
             if let Some(sf) = guard.as_mut() {
                 sf.reset();
@@ -2013,26 +2011,8 @@ impl Gui {
         }
     }
 
-    fn flush_font_prune(&mut self, ctx: &egui::Context) {
-        if !self.prune_fonts {
-            return;
-        }
+    fn flush_font_prune(&mut self, _ctx: &egui::Context) {
         self.prune_fonts = false;
-        let mut defs = ctx.fonts(|f| f.definitions().clone());
-        let mut changed = false;
-        defs.font_data.retain(|k, _| {
-            let drop_it = k.starts_with("rbx:") && !k.starts_with("rbx:fallback");
-            changed |= drop_it;
-            !drop_it
-        });
-        defs.families.retain(|fam, _| {
-            let drop_it = matches!(fam, FontFamily::Name(n) if n.starts_with("rbx:"));
-            changed |= drop_it;
-            !drop_it
-        });
-        if changed {
-            ctx.set_fonts(defs);
-        }
     }
 
     #[cfg(target_os = "android")]

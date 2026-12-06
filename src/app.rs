@@ -977,7 +977,8 @@ impl Editor {
         if let Some(b) = self.plugin_store.runtime.bridge() {
             b.host_enabled = host_on;
         }
-        self.plugin_store.tick(client, self.game.frame_no);
+        let can_execute_plugins = !self.on_start_page() && !self.place_loading();
+        self.plugin_store.tick(client, self.game.frame_no, can_execute_plugins);
         // The store's loads / unloads / reloads, applied to the host.
         let cmds = self.plugin_store.runtime.bridge().map(|b| std::mem::take(&mut b.cmds)).unwrap_or_default();
         for cmd in cmds {
@@ -1124,7 +1125,7 @@ impl Editor {
         if !self.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::TerrainEditor) {
             self.terrain_ed.tool = None;
         }
-        if self.harness.plugins_started && !self.harness.no_plugins {
+        if self.harness.plugins_started && !self.harness.no_plugins && !self.plugin_store.safe_mode {
             self.plugins.replace_builtins(self.builtin_tools);
             if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
                 self.plugins.wake_plugin_by_name("ViewSelector");
@@ -5995,12 +5996,10 @@ impl RustudioApp {
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
         const IDLE_PAUSE_S: f32 = 0.25;
-        let workspace_active = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
         let continuous = ed.game.play.is_some()
             || ed.game.is_starting_play()
             || ed.ui.anim.playing
             || ed.ui.smart_bones.shake.active
-            || workspace_active
             || ctx.requested_repaint_last_pass();
         let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
         if dt > 0.0 && !is_idle_gap && dt < 2.0 {
@@ -7200,7 +7199,7 @@ impl RustudioApp {
             return;
         }
         let fps_cap = rustudio_core::rustudio_settings::fps_limit();
-        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) || ed.virtual_mouse.has_active_touch();
         let high_priority_repaint = ed.drag.is_some()
             || ed.game.play.is_some()
             || ed.game.is_starting_play()

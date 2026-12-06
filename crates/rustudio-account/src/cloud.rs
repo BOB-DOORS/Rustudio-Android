@@ -1520,7 +1520,7 @@ impl CloudApi {
             }
         }
 
-        if last_err.contains("PermissionResolution") && action.eq_ignore_ascii_case("Edit") {
+        if (last_err.contains("PermissionResolution") || last_err.contains("cannot be granted to this subject")) && action.eq_ignore_ascii_case("Edit") {
             Err(Error(format!(
                 "Roblox blocked Edit access for {username} (on personal games, they must be on your Roblox Friends list and age-eligible — try Play access or add them as a friend first)."
             )))

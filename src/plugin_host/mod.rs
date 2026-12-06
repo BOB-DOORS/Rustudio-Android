@@ -969,7 +969,11 @@ impl PluginHost {
         let lent = pending.fire(&e.rt);
         pre(&e.rt);
         let mut loaded_any = false;
-        for c in cmds {
+        #[cfg(target_os = "android")]
+        let tick_start = std::time::Instant::now();
+        let mut cmds_iter = cmds.into_iter().peekable();
+        while let Some(c) = cmds_iter.next() {
+            let is_load = matches!(c, Cmd::Load(_) | Cmd::Reload(_));
             match c {
                 Cmd::Load(id) => loaded_any |= run_load(&e.rt, specs, id, log),
                 Cmd::Wake(id) => {
@@ -1043,6 +1047,18 @@ impl PluginHost {
                         fire_trigger(&e.rt, &t, log);
                     }
                 }
+            }
+            #[cfg(target_os = "android")]
+            if is_load && tick_start.elapsed().as_millis() >= 1500 {
+                if cmds_iter.peek().is_some() {
+                    if let Ok(mut q) = queue.lock() {
+                        let rest: Vec<Cmd> = cmds_iter.collect();
+                        let mut merged = rest;
+                        merged.append(&mut *q);
+                        *q = merged;
+                    }
+                }
+                break;
             }
         }
         if loaded_any {

@@ -1745,10 +1745,18 @@ local function step_adorns()
     if next(tracked.Adorn) == nil then
         if hover_a or press then G.set_adorn_hot(false) end
         hover_a = nil press = nil
+        ADORN_H.last_ray = nil
         return
     end
     local o, d = G.mouse_ray()
     if d.Magnitude < 0.5 then return end
+    local lr = ADORN_H.last_ray
+    if not press and lr and lr[1] == o.X and lr[2] == o.Y and lr[3] == o.Z
+        and lr[4] == d.X and lr[5] == d.Y and lr[6] == d.Z
+    then
+        return
+    end
+    ADORN_H.last_ray = { o.X, o.Y, o.Z, d.X, d.Y, d.Z }
     if not press then
         local best, best_err, ba, bp
         for a in tracked.Adorn do

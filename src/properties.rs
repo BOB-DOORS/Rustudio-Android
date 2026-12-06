@@ -3955,6 +3955,17 @@ fn read_prop_value_doc(
             };
             Some(Variant::Content(rbx_dom_weak::types::Content::from(uri)))
         }
+        "Pitch" if class == "Sound" => doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|i| {
+                i.properties
+                    .get(&ustr("PlaybackSpeed"))
+                    .or_else(|| i.properties.get(&ustr("Pitch")))
+                    .cloned()
+            })
+            .or_else(|| doc.prop(r, "PlaybackSpeed"))
+            .or_else(|| typed_empty(class, "PlaybackSpeed")),
         "Use2022Materials" if class == "MaterialService" => doc
             .dom
             .get_by_ref(r)
@@ -4828,6 +4839,20 @@ fn apply_prop_edit_doc(doc: &mut doc::Document, sel: &[Ref], first: Ref, e: Edit
             }
             if !changes.is_empty() {
                 doc.set_props(&format!("Set {name}"), changes, None);
+            }
+        }
+        Edit::Prop(name, v)
+            if name == "Pitch"
+                && sel.iter().any(|r| doc.class_of(*r).as_deref() == Some("Sound")) =>
+        {
+            let changes: Vec<_> = sel
+                .iter()
+                .copied()
+                .filter(|r| doc.class_of(*r).as_deref() == Some("Sound"))
+                .map(|r| (r, ustr("PlaybackSpeed"), v.clone()))
+                .collect();
+            if !changes.is_empty() {
+                doc.set_props("Set PlaybackSpeed", changes, None);
             }
         }
         Edit::Prop(name, Variant::Bool(on))

@@ -1272,7 +1272,7 @@ impl Editor {
                             ui.label(RichText::new("Result").small().strong().color(t.text_muted));
                             let mut r = a.result.clone();
                             if r.len() > 1500 {
-                                r.truncate(1500);
+                                r.truncate(r.floor_char_boundary(1500));
                                 r.push('…');
                             }
                             sub_box_frame(t).show(ui, |ui| {
@@ -1318,7 +1318,7 @@ impl Editor {
         let (tool, client, act) = (job.tool.clone(), job.client.clone(), *act);
         let mut args = serde_json::to_string_pretty(&job.args).unwrap_or_default();
         if args.len() > 4000 {
-            args.truncate(4000);
+            args.truncate(args.floor_char_boundary(4000));
             args.push('…');
         }
         let left = 120.0 - at.elapsed().as_secs_f32();

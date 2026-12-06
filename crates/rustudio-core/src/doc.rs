@@ -768,6 +768,11 @@ pub fn sanitize_dom_for_serialization(dom: &mut WeakDom, roots: &[Ref]) {
         {
             inst.properties.insert(ustr("TextWrapped"), Variant::Bool(true));
         }
+        if class.as_str() == "Sound" {
+            if let Some(pitch) = inst.properties.remove(&ustr("Pitch")) {
+                if !inst.properties.contains_key(&ustr("PlaybackSpeed")) { inst.properties.insert(ustr("PlaybackSpeed"), pitch); }
+            }
+        }
         stack.extend_from_slice(inst.children());
     }
 }

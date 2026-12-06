@@ -221,12 +221,17 @@ pub fn plan(
                 }
             }
         }
-        if server_owned(inst.class.as_str(), name.as_str())
-            || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
+        let wire_name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            name
+        };
+        if server_owned(inst.class.as_str(), wire_name.as_str())
+            || non_replicated_twin_or_computed(inst.class.as_str(), wire_name.as_str())
         {
             continue;
         }
-        if name.as_str() == "Source" {
+        if wire_name.as_str() == "Source" {
             let text = match doc.prop(r, "Source") {
                 Some(Variant::String(text)) => text,
                 _ => String::new(),
@@ -261,7 +266,7 @@ pub fn plan(
                 reference: r,
                 id,
                 class: inst.class.to_string(),
-                name: name.to_string(),
+                name: wire_name.to_string(),
                 value,
             }),
             None => out.unsynced.push(format!("{}.{name}: Team Create cannot synchronize this value yet", path(doc, r))),
@@ -318,6 +323,14 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<Str
     let mut names: Vec<_> = inst.properties.iter().collect();
     names.sort_by_key(|(name, _)| name.as_str());
     for (name, value) in names {
+        let name = if inst.class.as_str() == "Sound" && name.as_str() == "Pitch" {
+            if inst.properties.contains_key(&rbx_dom_weak::ustr("PlaybackSpeed")) {
+                continue;
+            }
+            rbx_dom_weak::ustr("PlaybackSpeed")
+        } else {
+            *name
+        };
         if server_owned(inst.class.as_str(), name.as_str())
             || non_replicated_twin_or_computed(inst.class.as_str(), name.as_str())
         {

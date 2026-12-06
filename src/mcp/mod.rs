@@ -390,7 +390,7 @@ impl Mcp {
         self.next_id += 1;
         let mut args = job.args.to_string();
         if args.len() > 300 {
-            args.truncate(300);
+            args.truncate(args.floor_char_boundary(300));
             args.push('…');
         }
         self.activity.push_front(Activity {
@@ -413,7 +413,7 @@ impl Mcp {
             a.ok = Some(!r.is_error);
             let mut s = r.summary();
             if s.len() > 2000 {
-                s.truncate(2000);
+                s.truncate(s.floor_char_boundary(2000));
                 s.push('…');
             }
             a.result = s;

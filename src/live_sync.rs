@@ -980,15 +980,18 @@ pub fn probe_tcp_endpoint(host_port: &str, timeout: std::time::Duration) -> Netw
         return NetworkProbeOutcome::Offline("DNS returned no addresses".into());
     }
 
+    let mut addrs = addrs;
+    addrs.sort_by_key(|a| a.is_ipv6());
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs.into_iter().take(2) {
         let remaining = timeout.saturating_sub(t0.elapsed());
         if remaining.is_zero() {
             return NetworkProbeOutcome::Timeout;
         }
+        let t_conn = std::time::Instant::now();
         match TcpStream::connect_timeout(&addr, remaining) {
             Ok(_stream) => {
-                let rtt_ms = t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let rtt_ms = t_conn.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 return NetworkProbeOutcome::Connected { rtt_ms };
             }
             Err(e) => {

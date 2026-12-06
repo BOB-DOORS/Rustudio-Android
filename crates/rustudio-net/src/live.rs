@@ -471,7 +471,7 @@ impl LiveSession {
         }
         // Bound pending model work: a large place cannot enqueue its entire
         // DataModel while the editor is applying a previous batch.
-        let (tx, events) = mpsc::sync_channel(8);
+        let (tx, events) = mpsc::sync_channel(256);
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();

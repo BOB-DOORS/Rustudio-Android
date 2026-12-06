@@ -152,15 +152,28 @@ impl AsyncUdpSocket for RuppSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        let max_batch = bufs.len().min(meta.len());
+        if max_batch == 0 {
+            return Poll::Ready(Ok(0));
+        }
         let mut raw = [0u8; 2048];
-        loop {
-            let mut rb = tokio::io::ReadBuf::new(&mut raw);
-            let from = match self.io.poll_recv_from(cx, &mut rb) {
-                Poll::Ready(Ok(a)) => a,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+        let mut count = 0usize;
+        while count < max_batch {
+            let (n, from) = if count == 0 {
+                let mut rb = tokio::io::ReadBuf::new(&mut raw);
+                match self.io.poll_recv_from(cx, &mut rb) {
+                    Poll::Ready(Ok(a)) => (rb.filled().len(), a),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            } else {
+                match self.io.try_recv_from(&mut raw) {
+                    Ok((n, a)) => (n, a),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
             };
-            let d = rb.filled();
+            let d = &raw[..n];
             if from != self.relay {
                 continue;
             }
@@ -174,14 +187,18 @@ impl AsyncUdpSocket for RuppSocket {
                 }
             }
             let q = &d[hl..];
-            if q.is_empty() || q.len() > bufs[0].len() {
+            if q.is_empty() || q.len() > bufs[count].len() {
                 continue;
             }
-            bufs[0][..q.len()].copy_from_slice(q);
-            meta[0] = RecvMeta { addr: self.relay, len: q.len(), stride: q.len(), ecn: None, dst_ip: None };
-            self.stats.lock().unwrap().0 += 1;
-            return Poll::Ready(Ok(1));
+            bufs[count][..q.len()].copy_from_slice(q);
+            meta[count] = RecvMeta { addr: self.relay, len: q.len(), stride: q.len(), ecn: None, dst_ip: None };
+            count += 1;
         }
+        if count > 0 {
+            self.stats.lock().unwrap().0 += count as u64;
+            return Poll::Ready(Ok(count));
+        }
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {

@@ -2942,6 +2942,7 @@ impl Editor {
             || self.cloud.opening > 0
             || self.cloud.opened.is_some()
             || self.live_join_pending()
+            || self.local_load.is_active()
     }
     /// Play asked for while [`Self::place_loading`]: held until the place is in.
     /// True when it was held.
@@ -3543,7 +3544,14 @@ impl Editor {
                             Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
                             Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
                             Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
-                            Op::DeleteInstance { .. } => { live_rebuild = true; None }
+                            Op::DeleteInstance { id } => {
+                                if let Some(r) = live.model.reference(*id) {
+                                    live_marks.push(rustudio_core::doc::Mark::Tree(r));
+                                } else {
+                                    live_rebuild = true;
+                                }
+                                None
+                            }
                             Op::JoinDataBegin => { live_rebuild = true; None }
                             // A listed service may be made here, with children parked for it.
                             Op::Services(_) => { live_rebuild = true; None }
@@ -3645,22 +3653,31 @@ impl Editor {
                             self.active_place_tab = Some(live.place);
                         }
                         self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
-                        live.collaborators = self.game.doc.dom.descendants().filter(|inst| inst.class.as_str()=="Collaborator").map(|inst| inst.referent()).collect();
+                        live.collaborators.clear();
+                        live.publish_service = None;
+                        live.script_service = None;
                         for inst in self.game.doc.dom.descendants() {
-                            if inst.class.as_str() == "Player" {
-                                if let Some(id) = live.model.server_id(inst.referent()) {
-                                    let uid = inst.properties.get(&"UserId".into()).and_then(variant_user_id);
-                                    if let Some(uid) = uid {
-                                        live.players.entry(id).or_insert(uid);
-                                        if live.own_player.is_none() && Some(uid) == live.owner_user {
-                                            live.own_player = Some(id);
+                            match inst.class.as_str() {
+                                "Collaborator" => { live.collaborators.insert(inst.referent()); },
+                                "Player" => {
+                                    if let Some(id) = live.model.server_id(inst.referent()) {
+                                        if let Some(uid) = inst.properties.get(&"UserId".into()).and_then(variant_user_id) {
+                                            live.players.entry(id).or_insert(uid);
+                                            if live.own_player.is_none() && Some(uid) == live.owner_user {
+                                                live.own_player = Some(id);
+                                            }
                                         }
                                     }
                                 }
+                                "TeamCreatePublishService" if live.publish_service.is_none() => {
+                                    live.publish_service = live.model.server_id(inst.referent());
+                                }
+                                "LiveScriptingService" if live.script_service.is_none() => {
+                                    live.script_service = live.model.server_id(inst.referent());
+                                }
+                                _ => {}
                             }
                         }
-                        live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
-                        live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
                         if live.last_terrain.is_none() {

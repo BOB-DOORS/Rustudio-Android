@@ -743,6 +743,7 @@ impl Touch {
                                 // Defer Pending -> Look across 1 full viewport pass so
                                 // newly hovered 3D gizmo handles and adornments can
                                 // hit-test p.start before falling back to Mode::Look.
+                                ctx.request_repaint();
                             } else if p.in_view {
                                 out.push(Event::PointerMoved(p.start));
                                 out.push(button(p.start, PointerButton::Secondary, true));
@@ -2183,5 +2184,86 @@ mod tests {
             "expected Primary release on touch end: {:?}",
             raw4.events
         );
+    }
+
+    #[test]
+    fn animator_background_drag_orbits_camera_and_two_finger_enters_multi_while_handle_drags_primary() {
+        let ctx = egui::Context::default();
+        let mut t = Touch::default();
+        let view = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 500.0));
+        t.zones = Zones {
+            viewport: view,
+            playing: false,
+            handle_hover: false,
+            plugin_exclusive_mouse: false,
+            frame: 1,
+            ..Default::default()
+        };
+
+        // 1-finger drag in unobstructed viewport (off gizmo handle) enters Mode::Look after 1-frame deferral.
+        let start = Pos2::new(360.0, 240.0);
+        let moved = Pos2::new(420.0, 240.0);
+        let mut raw1 = egui::RawInput {
+            events: vec![touch(101, TouchPhase::Start, start)],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw1, 1);
+        assert_eq!(t.mode(), Some(Mode::Pending));
+
+        t.zones.frame = 3;
+        let mut raw2 = egui::RawInput {
+            events: vec![touch(101, TouchPhase::Move, moved)],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw2, 3);
+        assert_eq!(t.mode(), Some(Mode::Look), "1-finger background drag while animating must enter Mode::Look");
+        assert!(
+            raw2.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton {
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                }
+            )),
+            "expected Secondary button down for camera look: {:?}",
+            raw2.events
+        );
+
+        // Adding a 2nd finger transitions cleanly into Mode::Multi for pinch/pan.
+        t.zones.frame = 4;
+        let mut raw3 = egui::RawInput {
+            events: vec![touch(102, TouchPhase::Start, Pos2::new(500.0, 240.0))],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw3, 4);
+        assert_eq!(t.mode(), Some(Mode::Multi), "2-finger gesture must enter Mode::Multi for pinch/pan");
+
+        // Lift both fingers.
+        t.zones.frame = 5;
+        let mut raw4 = egui::RawInput {
+            events: vec![
+                touch(101, TouchPhase::End, moved),
+                touch(102, TouchPhase::End, Pos2::new(500.0, 240.0)),
+            ],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw4, 5);
+
+        // Touching an actual gizmo handle (handle_hover = true) still enters Mode::Press (Primary drag).
+        t.zones.frame = 6;
+        let mut raw5 = egui::RawInput {
+            events: vec![touch(103, TouchPhase::Start, start)],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw5, 6);
+        t.zones.handle_hover = true;
+        t.zones.frame = 7;
+        let mut raw6 = egui::RawInput {
+            events: vec![touch(103, TouchPhase::Move, moved)],
+            ..Default::default()
+        };
+        t.filter(&ctx, &mut raw6, 7);
+        assert_eq!(t.mode(), Some(Mode::Press), "dragging an actual gizmo handle must enter Mode::Press");
     }
 }

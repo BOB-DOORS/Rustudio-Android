@@ -167,10 +167,23 @@ impl Physics {
                 }
                 continue;
             }
-            if !bool_prop(doc, r, "Enabled", true) {
+            let enabled = if self.studio.is_none() && self.hums.client_driven_joints.contains(&r) {
+                self.hums.owned_rapier_joints.contains_key(&r)
+            } else {
+                bool_prop(doc, r, "Enabled", true)
+            };
+            if !enabled {
                 continue;
             }
-            let Some((data, b0, b1, sig)) = self.joint_data(doc, r, &class) else { continue };
+            let Some((data, b0, b1, sig)) = self
+                .hums
+                .owned_rapier_joints
+                .get(&r)
+                .cloned()
+                .or_else(|| self.joint_data(doc, r, &class))
+            else {
+                continue;
+            };
             keep.insert(r);
             let live = self.live_joints.get(&r).filter(|l| {
                 self.world.impulse_joints.get(l.handle).is_some()
@@ -227,7 +240,7 @@ impl Physics {
     }
 
     /// The rapier joint for a constraint, its bodies and its signature.
-    fn joint_data(
+    pub(super) fn joint_data(
         &mut self,
         doc: &Document,
         r: Ref,
@@ -597,6 +610,13 @@ impl Physics {
                         d.extend(v.iter().map(|&i| i as usize));
                     }
                 }
+                if !self.hums.owned_movers.is_empty() {
+                    for (i, r) in c.refs.iter().enumerate() {
+                        if self.hums.owned_movers.contains(r) {
+                            d.push(i);
+                        }
+                    }
+                }
                 d.sort_unstable();
                 d.dedup();
                 d
@@ -674,7 +694,8 @@ impl Physics {
         for (i, (r, d)) in c.refs.iter().zip(&c.descs).enumerate() {
             let Some(d) = d else { continue };
             if changed.contains(&i) {
-                for body in sv.joints.upsert(*r, d, wake_joints.contains(r)).into_iter().flatten() {
+                let wake = wake_joints.contains(r) || self.hums.owned_movers.contains(r);
+                for body in sv.joints.upsert(*r, d, wake).into_iter().flatten() {
                     sv.property_wake(body);
                 }
             } else {

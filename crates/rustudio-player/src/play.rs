@@ -480,6 +480,11 @@ pub struct PlaySession {
     pub cursor_image: Option<String>,
     /// UserGameSettings.RotationType is CameraRelative (shift-lock, first person).
     pub camera_relative: bool,
+    /// Server VehicleSeat ref that the engine itself drove with non-zero input
+    /// on the previous frame (so releasing keyboard/gamepad/touch MoveDirection
+    /// zeroes it, without clobbering client scripts like VehicleController/A-Chassis
+    /// that write ThrottleFloat/SteerFloat directly).
+    vehicle_engine_active: Option<Ref>,
     /// The other Humanoids in Workspace (NPCs), driven like the player's
     /// with the dynamic Humanoid (play_npc.rs).
     pub(crate) npcs: npc::Npcs,
@@ -563,6 +568,7 @@ impl PlaySession {
             mouse_behavior: 0,
             mouse_icon: true,
             cursor_image: None,
+            vehicle_engine_active: None,
             camera_relative: false,
         }
     }
@@ -4437,55 +4443,117 @@ impl Game {
                 .map(|s| s.client_sim.own_motion(&s.map.c2s))
                 .unwrap_or_default();
             drop(prep);
-            let vehicle_input: Option<(Ref, Ref, f32, f32)> = current_seat
+            let vehicle_seat_pair: Option<(Ref, Ref)> = current_seat
                 .filter(|&seat| self.doc.class_of(seat).as_deref() == Some("VehicleSeat"))
-                .and_then(|seat| map_s2c.get(&seat).copied().map(|cseat| (seat, cseat)))
-                .map(|(seat, cseat)| {
-                    let fwd = keys.contains("W") || keys.contains("Up");
-                    let back = keys.contains("S") || keys.contains("Down");
-                    let right = keys.contains("D") || keys.contains("Right");
-                    let left = keys.contains("A") || keys.contains("Left");
-                    let mut tf = (i32::from(fwd) - i32::from(back)) as f32;
-                    let mut sf = (i32::from(right) - i32::from(left)) as f32;
-                    if tf == 0.0 && sf == 0.0 {
-                        for input in &gamepads.inputs {
-                            if input.key == "Thumbstick1" {
-                                if input.position.y.abs() > 0.14 {
-                                    tf = input.position.y.clamp(-1.0, 1.0);
+                .and_then(|seat| map_s2c.get(&seat).copied().map(|cseat| (seat, cseat)));
+            let vehicle_input: Option<(Ref, Ref, f32, f32, bool)> = vehicle_seat_pair.map(|(seat, cseat)| {
+                let fwd = keys.contains("W") || keys.contains("Up");
+                let back = keys.contains("S") || keys.contains("Down");
+                let right = keys.contains("D") || keys.contains("Right");
+                let left = keys.contains("A") || keys.contains("Left");
+                let mut tf = (i32::from(fwd) - i32::from(back)) as f32;
+                let mut sf = (i32::from(right) - i32::from(left)) as f32;
+                if tf == 0.0 && sf == 0.0 {
+                    for input in &gamepads.inputs {
+                        if input.key == "Thumbstick1" {
+                            if input.position.y.abs() > 0.14 {
+                                tf = input.position.y.clamp(-1.0, 1.0);
+                            }
+                            if input.position.x.abs() > 0.14 {
+                                sf = input.position.x.clamp(-1.0, 1.0);
+                            }
+                        }
+                    }
+                }
+                // Mobile touch thumbstick / ControlModule:Move fallback via client
+                // Humanoid.MoveDirection projected onto the horizontal camera basis
+                // (exact inverse of library.luau M.Move).
+                if tf == 0.0 && sf == 0.0 {
+                    if let (Some(ch), Some(cd)) = (
+                        humanoid_client,
+                        self.play.as_ref().and_then(|s| s.other_doc.as_ref()),
+                    ) {
+                        let move_dir = match cd.prop(ch, "MoveDirection") {
+                            Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                            _ => Vec3::ZERO,
+                        };
+                        if move_dir.is_finite() && move_dir.length_squared() > 1e-6 {
+                            let cam_xf = cd
+                                .workspace()
+                                .and_then(|ws| match cd.prop(ws, "CurrentCamera") {
+                                    Some(Variant::Ref(cr)) if cr.is_some() => Some(cr),
+                                    _ => None,
+                                })
+                                .and_then(|cr| match cd.prop(cr, "CFrame") {
+                                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                                    _ => None,
+                                });
+                            let (look, up) = match cam_xf {
+                                Some(xf) => (-xf.rot.z_axis, xf.rot.y_axis),
+                                None => (self.cam.forward(), Vec3::Y),
+                            };
+                            let mut flat = Vec3::new(look.x, 0.0, look.z);
+                            if flat.length() < 1e-4 {
+                                flat = Vec3::new(up.x, 0.0, up.z) * if look.y > 0.0 { -1.0 } else { 1.0 };
+                            }
+                            if flat.length() > 1e-4 {
+                                let f = flat.normalize();
+                                let r = Vec3::new(-f.z, 0.0, f.x);
+                                let t = move_dir.dot(f).clamp(-1.0, 1.0);
+                                let s = move_dir.dot(r).clamp(-1.0, 1.0);
+                                if t.abs() > 1e-3 {
+                                    tf = t;
                                 }
-                                if input.position.x.abs() > 0.14 {
-                                    sf = input.position.x.clamp(-1.0, 1.0);
+                                if s.abs() > 1e-3 {
+                                    sf = s;
                                 }
                             }
                         }
                     }
-                    (seat, cseat, tf, sf)
-                });
+                }
+                let has_input = tf.abs() > 1e-4 || sf.abs() > 1e-4;
+                let was_active = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.vehicle_engine_active)
+                    == Some(seat);
+                if let Some(s) = self.play.as_mut() {
+                    s.vehicle_engine_active = has_input.then_some(seat);
+                }
+                (seat, cseat, tf, sf, has_input || was_active)
+            });
+            if vehicle_seat_pair.is_none() {
+                if let Some(s) = self.play.as_mut() {
+                    s.vehicle_engine_active = None;
+                }
+            }
+            let read_vehicle_state = |d: &Document, seat_ref: Ref| -> (i32, f32, i32, f32) {
+                let i32p = |k: &str| match d.prop(seat_ref, k) {
+                    Some(Variant::Int32(n)) => n,
+                    Some(Variant::Float32(f)) => f as i32,
+                    _ => 0,
+                };
+                let f32p = |k: &str| match d.prop(seat_ref, k) {
+                    Some(Variant::Float32(f)) => f,
+                    Some(Variant::Int32(n)) => n as f32,
+                    _ => 0.0,
+                };
+                (i32p("Throttle"), f32p("ThrottleFloat"), i32p("Steer"), f32p("SteerFloat"))
+            };
+            let server_vehicle_state = vehicle_seat_pair
+                .map(|(seat, _)| read_vehicle_state(&self.doc, seat));
             let mut vehicle_changed: Option<(Ref, i32, f32, i32, f32)> = None;
             let lua_sc = rustudio_core::bench::scope("p6b_lua");
             let server_doc_id = self.doc.id;
             self.with_side(Side::Client, |rt, _, _| {
-                if let Some((seat, cseat, tf, sf)) = vehicle_input {
-                    let ti = if tf > 0.0 { 1 } else if tf < 0.0 { -1 } else { 0 };
-                    let si = if sf > 0.0 { 1 } else if sf < 0.0 { -1 } else { 0 };
-                    let (cur_t, cur_tf, cur_s, cur_sf) = rt
-                        .world_mut()
-                        .map(|w| {
-                            let d = w.d();
-                            let i32p = |k: &str| match d.prop(cseat, k) {
-                                Some(Variant::Int32(n)) => n,
-                                Some(Variant::Float32(f)) => f as i32,
-                                _ => 0,
-                            };
-                            let f32p = |k: &str| match d.prop(cseat, k) {
-                                Some(Variant::Float32(f)) => f,
-                                Some(Variant::Int32(n)) => n as f32,
-                                _ => 0.0,
-                            };
-                            (i32p("Throttle"), f32p("ThrottleFloat"), i32p("Steer"), f32p("SteerFloat"))
-                        })
-                        .unwrap_or((0, 0.0, 0, 0.0));
-                    if cur_t != ti || (cur_tf - tf).abs() > 1e-4 || cur_s != si || (cur_sf - sf).abs() > 1e-4 {
+                if let Some((_, cseat, tf, sf, apply_engine)) = vehicle_input {
+                    if apply_engine {
+                        let ti = if tf > 1e-4 { 1 } else if tf < -1e-4 { -1 } else { 0 };
+                        let si = if sf > 1e-4 { 1 } else if sf < -1e-4 { -1 } else { 0 };
+                        let (cur_t, cur_tf, cur_s, cur_sf) = rt
+                            .world_mut()
+                            .map(|w| read_vehicle_state(w.d(), cseat))
+                            .unwrap_or((0, 0.0, 0, 0.0));
                         if cur_t != ti {
                             rt.apply_prop(cseat, "Throttle", Variant::Int32(ti));
                         }
@@ -4498,7 +4566,6 @@ impl Game {
                         if (cur_sf - sf).abs() > 1e-4 {
                             rt.apply_prop(cseat, "SteerFloat", Variant::Float32(sf));
                         }
-                        vehicle_changed = Some((seat, ti, tf, si, sf));
                     }
                 }
                 if let Some(mut w) = rt.world_mut() {
@@ -4880,6 +4947,61 @@ impl Game {
                 if crs.is_none() {
                     rt.step(dt as f64);
                 }
+                if let (Some((seat, cseat)), Some(pre)) = (vehicle_seat_pair, server_vehicle_state) {
+                    if let Some(post) = rt.world_mut().map(|w| read_vehicle_state(w.d(), cseat)) {
+                        let t_changed = post.0 != pre.0;
+                        let tf_changed = (post.1 - pre.1).abs() > 1e-4;
+                        let s_changed = post.2 != pre.2;
+                        let sf_changed = (post.3 - pre.3).abs() > 1e-4;
+                        if t_changed || tf_changed || s_changed || sf_changed {
+                            let tf = if tf_changed {
+                                post.1.clamp(-1.0, 1.0)
+                            } else if t_changed {
+                                post.0.clamp(-1, 1) as f32
+                            } else {
+                                post.1.clamp(-1.0, 1.0)
+                            };
+                            let ti = if t_changed && !tf_changed {
+                                post.0.clamp(-1, 1)
+                            } else if tf > 1e-4 {
+                                1
+                            } else if tf < -1e-4 {
+                                -1
+                            } else {
+                                0
+                            };
+                            let sf = if sf_changed {
+                                post.3.clamp(-1.0, 1.0)
+                            } else if s_changed {
+                                post.2.clamp(-1, 1) as f32
+                            } else {
+                                post.3.clamp(-1.0, 1.0)
+                            };
+                            let si = if s_changed && !sf_changed {
+                                post.2.clamp(-1, 1)
+                            } else if sf > 1e-4 {
+                                1
+                            } else if sf < -1e-4 {
+                                -1
+                            } else {
+                                0
+                            };
+                            if post.0 != ti {
+                                rt.apply_prop(cseat, "Throttle", Variant::Int32(ti));
+                            }
+                            if (post.1 - tf).abs() > 1e-4 {
+                                rt.apply_prop(cseat, "ThrottleFloat", Variant::Float32(tf));
+                            }
+                            if post.2 != si {
+                                rt.apply_prop(cseat, "Steer", Variant::Int32(si));
+                            }
+                            if (post.3 - sf).abs() > 1e-4 {
+                                rt.apply_prop(cseat, "SteerFloat", Variant::Float32(sf));
+                            }
+                            vehicle_changed = Some((seat, ti, tf, si, sf));
+                        }
+                    }
+                }
             });
             drop(lua_sc);
             if let Some(s) = self.play.as_mut() {
@@ -4975,11 +5097,18 @@ impl Game {
                 // does not own stay as they were: Studio ignores those writes.)
                 // (RUSTUDIO_SOLVER=studio only: the rapier path keeps its behaviour.)
                 let player = s.player;
-                let roots: Vec<Ref> = if studio_path() {
+                let mut roots: Vec<Ref> = if studio_path() {
                     rustudio_engine::runtime::domains::world::part::player_owned_roots_of(server_doc, player)
                 } else {
                     Vec::new()
                 };
+                if studio_path() {
+                    if let Some(seat) = s.character.as_ref().and_then(|c| c.seat) {
+                        if !roots.contains(&seat) {
+                            roots.push(seat);
+                        }
+                    }
+                }
                 let owned = if roots.is_empty() {
                     s.physics.client_owned.clear();
                     Default::default()
@@ -6286,6 +6415,272 @@ mod respawn_gui_tests {
                 assert(seat.Throttle == 0 and seat.Steer == 0, "Throttle/Steer should zero on unseat")
                 local cam = workspace.CurrentCamera
                 assert(cam.CameraSubject == hum, "CameraSubject should restore to Humanoid, got " .. tostring(cam.CameraSubject))
+            "#),
+            None
+        );
+    }
+
+    /// Sitting in a VehicleSeat on a 4-wheeled HingeConstraint car and applying
+    /// forward/turn input (both keyboard WASD and touch thumbstick MoveDirection,
+    /// plus direct client-script ThrottleFloat writes) updates Throttle/ThrottleFloat/
+    /// Steer/SteerFloat on both client and server, fires property-changed signals,
+    /// wakes the vehicle, and moves the car forward.
+    #[test]
+    fn vehicle_seat_drives_with_keyboard_touch_and_client_script() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let car = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("DriveCar"));
+        let chassis = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("Part")
+                .with_name("Chassis")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(4.0, 1.0, 8.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(40.0, 3.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let seat = game.doc.dom.insert(
+            car,
+            InstanceBuilder::new("VehicleSeat")
+                .with_name("DriveSeat")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(2.0, 1.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(40.0, 4.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("MaxSpeed", Variant::Float32(30.0))
+                .with_property("Torque", Variant::Float32(25.0))
+                .with_property("TurnSpeed", Variant::Float32(1.0))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        game.doc.dom.insert(
+            seat,
+            InstanceBuilder::new("WeldConstraint")
+                .with_name("SeatToChassis")
+                .with_property("Part0", Variant::Ref(chassis))
+                .with_property("Part1", Variant::Ref(seat)),
+        );
+        // 4 cylindrical wheels connected with Motor HingeConstraints.
+        let wheel_offsets = [
+            ("FL", -2.6f32, -0.5f32, -2.5f32),
+            ("FR",  2.6f32, -0.5f32, -2.5f32),
+            ("RL", -2.6f32, -0.5f32,  2.5f32),
+            ("RR",  2.6f32, -0.5f32,  2.5f32),
+        ];
+        for (name, ox, oy, oz) in wheel_offsets {
+            let wheel = game.doc.dom.insert(
+                car,
+                InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Shape", Variant::Enum(rbx_types::Enum::from_u32(2))) // Cylinder
+                    .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(1.0, 2.0, 2.0)))
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                        rbx_types::Vector3::new(40.0 + ox, 3.0 + oy, oz),
+                        rbx_types::Matrix3::identity(),
+                    )))
+                    .with_property("Anchored", Variant::Bool(false)),
+            );
+            let a0 = game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("Attachment")
+                    .with_name(format!("A0_{name}"))
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                        rbx_types::Vector3::new(ox, oy, oz),
+                        rbx_types::Matrix3::identity(),
+                    ))),
+            );
+            let a1 = game.doc.dom.insert(
+                wheel,
+                InstanceBuilder::new("Attachment")
+                    .with_name(format!("A1_{name}"))
+                    .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                        rbx_types::Vector3::new(0.0, 0.0, 0.0),
+                        rbx_types::Matrix3::identity(),
+                    ))),
+            );
+            game.doc.dom.insert(
+                chassis,
+                InstanceBuilder::new("HingeConstraint")
+                    .with_name(format!("Hinge_{name}"))
+                    .with_property("Attachment0", Variant::Ref(a0))
+                    .with_property("Attachment1", Variant::Ref(a1))
+                    .with_property("ActuatorType", Variant::Enum(rbx_types::Enum::from_u32(1))) // Motor
+                    .with_property("MotorMaxTorque", Variant::Float32(50000.0)),
+            );
+        }
+        // Floor under spawn and car.
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(400.0, 2.0, 400.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(40.0, 0.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+
+        // Sit player in DriveSeat and attach property-changed listeners on both sides.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                local hum = plr.Character:WaitForChild("Humanoid")
+                local seat = workspace.DriveCar.DriveSeat
+                _G.srv_throttle_events = 0
+                seat:GetPropertyChangedSignal("ThrottleFloat"):Connect(function()
+                    _G.srv_throttle_events += 1
+                end)
+                seat:Sit(hum)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                _G.cli_throttle_events = 0
+                seat:GetPropertyChangedSignal("ThrottleFloat"):Connect(function()
+                    _G.cli_throttle_events += 1
+                end)
+            "#),
+            None
+        );
+        tick(&mut game, 15);
+
+        let ws_play = game.doc.workspace().expect("play workspace");
+        let car_play = game.doc.find_named(ws_play, "DriveCar").expect("play DriveCar");
+        let chassis = game.doc.find_named(car_play, "Chassis").expect("play Chassis");
+        let start_z = rustudio_render::scene::xform_of(&game.doc, chassis)
+            .expect("chassis xform")
+            .pos
+            .z;
+
+        // 1. Keyboard forward + steer input (W + D).
+        let press = |game: &mut Game, key: egui::Key, pressed: bool| {
+            game.phys.ingest(&egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                ..Default::default()
+            });
+        };
+        press(&mut game, egui::Key::W, true);
+        press(&mut game, egui::Key::D, true);
+        tick(&mut game, 30);
+
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                assert(seat.Throttle == 1, "server Throttle should be 1, got " .. tostring(seat.Throttle))
+                assert(seat.ThrottleFloat > 0.9, "server ThrottleFloat should be ~1, got " .. tostring(seat.ThrottleFloat))
+                assert(seat.Steer == 1, "server Steer should be 1, got " .. tostring(seat.Steer))
+                assert(seat.SteerFloat > 0.9, "server SteerFloat should be ~1, got " .. tostring(seat.SteerFloat))
+                assert(_G.srv_throttle_events >= 1, "server ThrottleFloat signal should fire")
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                assert(seat.Throttle == 1 and seat.Steer == 1, "client Throttle/Steer should be 1")
+                assert(_G.cli_throttle_events >= 1, "client ThrottleFloat signal should fire")
+            "#),
+            None
+        );
+
+        let after_kb_z = rustudio_render::scene::xform_of(&game.doc, chassis)
+            .expect("chassis xform")
+            .pos
+            .z;
+        assert!(
+            (after_kb_z - start_z).abs() > 0.5,
+            "car should move with keyboard input (start_z={start_z}, after_kb_z={after_kb_z})"
+        );
+
+        // Release keyboard keys and verify throttle/steer return to 0.
+        press(&mut game, egui::Key::W, false);
+        press(&mut game, egui::Key::D, false);
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                assert(seat.Throttle == 0 and seat.Steer == 0, "Throttle/Steer should return to 0 on key release")
+            "#),
+            None
+        );
+
+        // 2. Touch thumbstick input via LocalPlayer:Move(Vector3.new(0, 0, -1), true)
+        //    (what Roblox's mobile ControlModule / DynamicThumbstick calls on Android).
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local plr = game:GetService("Players").LocalPlayer
+                local cam = workspace.CurrentCamera
+                cam.CFrame = CFrame.lookAt(Vector3.new(40, 8, 12), Vector3.new(40, 3, 0))
+                plr:Move(Vector3.new(0, 0, -1), true)
+            "#),
+            None
+        );
+        let before_touch_z = rustudio_render::scene::xform_of(&game.doc, chassis)
+            .expect("chassis xform")
+            .pos
+            .z;
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                assert(seat.Throttle == 1, "touch thumbstick should set server Throttle=1, got " .. tostring(seat.Throttle))
+                assert(seat.ThrottleFloat > 0.9, "touch thumbstick should set server ThrottleFloat~1, got " .. tostring(seat.ThrottleFloat))
+            "#),
+            None
+        );
+        let after_touch_z = rustudio_render::scene::xform_of(&game.doc, chassis)
+            .expect("chassis xform")
+            .pos
+            .z;
+        assert!(
+            (after_touch_z - before_touch_z).abs() > 0.5,
+            "car should move with touch thumbstick MoveDirection (before={before_touch_z}, after={after_touch_z})"
+        );
+
+        // Release touch thumbstick.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                game:GetService("Players").LocalPlayer:Move(Vector3.zero, true)
+            "#),
+            None
+        );
+        tick(&mut game, 5);
+
+        // 3. Direct client-script ThrottleFloat write (VehicleController / mobile GUI)
+        //    must NOT be clobbered to 0 and must replicate to the server.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                seat.ThrottleFloat = 0.75
+            "#),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local seat = workspace.DriveCar.DriveSeat
+                assert(seat.Throttle == 1, "client-script ThrottleFloat should replicate Throttle=1 to server, got " .. tostring(seat.Throttle))
+                assert(math.abs(seat.ThrottleFloat - 0.75) < 0.02, "client-script ThrottleFloat should replicate 0.75 to server, got " .. tostring(seat.ThrottleFloat))
             "#),
             None
         );

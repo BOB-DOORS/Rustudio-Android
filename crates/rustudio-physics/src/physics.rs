@@ -1857,7 +1857,6 @@ impl Physics {
     /// Removes a part's collider (and its assembly's body once empty).
     fn drop_part(&mut self, r: Ref) {
         self.mesh_pending.remove(&r);
-        self.vehicle_seats.remove(&r);
         let Some(pb) = self.parts.remove(&r) else {
             return;
         };
@@ -3976,9 +3975,51 @@ impl Physics {
             None
         };
 
-        // (hinge, p0, p1, target_omega, motor_torque, set_motor)
+        // Map assemblies attached to a VehicleSeat assembly via non-motor joints
+        // (e.g. steering knuckles / suspension arms) so front-wheel motor hinges
+        // mounted on steering knuckles also find their VehicleSeat.
+        let mut knuckle_seat: HashMap<u32, Ref> = HashMap::default();
+        for &jc in &self.joint_cons {
+            if !doc.is_ancestor(ws, jc) || !bool_prop(doc, jc, "Enabled", true) {
+                continue;
+            }
+            let cls = doc.class_of(jc);
+            if cls.as_deref() == Some("HingeConstraint") && enum_u32(doc.prop(jc, "ActuatorType")) == Some(1) {
+                continue;
+            }
+            let (Some(a0), Some(a1)) = (ref_prop(doc, jc, "Attachment0"), ref_prop(doc, jc, "Attachment1")) else {
+                continue;
+            };
+            let (Some(p0), Some(p1)) = (attachment_part(doc, a0), attachment_part(doc, a1)) else {
+                continue;
+            };
+            let (Some(m0), Some(m1)) = (
+                self.parts.get(&p0).and_then(|pb| pb.asm),
+                self.parts.get(&p1).and_then(|pb| pb.asm),
+            ) else {
+                continue;
+            };
+            if m0 == m1 {
+                continue;
+            }
+            match (find_seat(p0, &mut asm_seat, doc), find_seat(p1, &mut asm_seat, doc)) {
+                (Some(s), None) => {
+                    knuckle_seat.entry(m1).or_insert(s);
+                }
+                (None, Some(s)) => {
+                    knuckle_seat.entry(m0).or_insert(s);
+                }
+                _ => {}
+            }
+        }
+
+        // (hinge, p0, p1, target_omega, motor_torque)
         let mut updates: Vec<(Ref, Ref, Ref, f32, f32)> = Vec::new();
         for &hinge in &self.joint_cons {
+            // Never override hinges that a client script (e.g. A-Chassis) is driving.
+            if self.hums.client_driven_joints.contains(&hinge) {
+                continue;
+            }
             if doc.class_of(hinge).as_deref() != Some("HingeConstraint")
                 || !doc.is_ancestor(ws, hinge)
                 || !bool_prop(doc, hinge, "Enabled", true)
@@ -4000,8 +4041,10 @@ impl Physics {
             if asm0 == asm1 {
                 continue;
             }
-            let seat0 = find_seat(p0, &mut asm_seat, doc);
-            let seat1 = find_seat(p1, &mut asm_seat, doc);
+            let seat0 = find_seat(p0, &mut asm_seat, doc)
+                .or_else(|| asm0.and_then(|m| knuckle_seat.get(&m).copied()));
+            let seat1 = find_seat(p1, &mut asm_seat, doc)
+                .or_else(|| asm1.and_then(|m| knuckle_seat.get(&m).copied()));
             let (seat, chassis_is_a0, wheel_att, wheel_part) = match (seat0, seat1) {
                 (Some(s), None) => (s, true, a1, p1),
                 (None, Some(s)) => (s, false, a0, p0),
@@ -4019,10 +4062,10 @@ impl Physics {
                 if sf.abs() > 1e-4 { sf } else { num(doc, seat, "Steer", 0.0) }
             };
             let torque = num(doc, seat, "Torque", 10.0).max(0.0);
-            if throttle.abs() <= 1e-4 && steer.abs() <= 1e-4 && torque <= 0.0 {
+            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
+            if torque <= 0.0 || max_speed <= 0.0 {
                 continue;
             }
-            let max_speed = num(doc, seat, "MaxSpeed", 25.0).max(0.0);
             let turn_speed = num(doc, seat, "TurnSpeed", 1.0).max(0.0);
             let Some(seat_xf) = self.part_xform(doc, seat).or_else(|| xform_of(doc, seat)) else {
                 continue;
@@ -4086,33 +4129,36 @@ impl Physics {
             updates.push((hinge, p0, p1, target_omega, motor_torque));
         }
 
-        for (hinge, p0, p1, target_omega, motor_torque) in updates {
+        for (hinge, p0, p1, target_omega, base_torque) in updates {
             let prev_vel = num(doc, hinge, "AngularVelocity", 0.0);
             let prev_torque = num(doc, hinge, "MotorMaxTorque", 0.0);
+            let motor_torque = if prev_torque > base_torque { prev_torque } else { base_torque };
             let vel_changed = (prev_vel - target_omega).abs() > 1e-4;
             let torque_changed = (prev_torque - motor_torque).abs() > 1e-4;
-            if !vel_changed && !torque_changed {
-                continue;
-            }
-            if let Some(inst) = doc.dom.get_by_ref_mut(hinge) {
+            if vel_changed || torque_changed {
+                if let Some(inst) = doc.dom.get_by_ref_mut(hinge) {
+                    if vel_changed {
+                        inst.properties.insert(ustr("AngularVelocity"), Variant::Float32(target_omega));
+                    }
+                    if torque_changed {
+                        inst.properties.insert(ustr("MotorMaxTorque"), Variant::Float32(motor_torque));
+                    }
+                }
                 if vel_changed {
-                    inst.properties.insert(ustr("AngularVelocity"), Variant::Float32(target_omega));
+                    doc.mark_prop(hinge, ustr("AngularVelocity"));
                 }
                 if torque_changed {
-                    inst.properties.insert(ustr("MotorMaxTorque"), Variant::Float32(motor_torque));
+                    doc.mark_prop(hinge, ustr("MotorMaxTorque"));
                 }
-            }
-            if vel_changed {
-                doc.mark_prop(hinge, ustr("AngularVelocity"));
-            }
-            if torque_changed {
-                doc.mark_prop(hinge, ustr("MotorMaxTorque"));
             }
             if target_omega.abs() > 1e-4 || vel_changed {
                 for p in [p0, p1] {
                     if let Some(bh) = self.body_of(p) {
                         if let Some(b) = self.world.bodies.get_mut(bh) {
                             b.wake_up(true);
+                        }
+                        if let Some(sv) = self.studio.as_mut() {
+                            sv.property_wake(bh);
                         }
                     }
                 }

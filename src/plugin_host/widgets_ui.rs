@@ -2723,6 +2723,14 @@ impl Editor {
         if self.plugin_touch_hits_adornment(rect, pos) {
             return true;
         }
+        // When an animation editor plugin (e.g. Roblox's AnimationClipEditor) is open,
+        // joint selection uses taps (always Primary click) and posing uses 3D handle
+        // adornments (caught above). Never hijack 1-finger drags on arbitrary unlocked
+        // 3D parts (floors, walls, or rig body away from handles) so users can always
+        // orbit/look the camera smoothly around their rig.
+        if self.plugin_ui.has_open_animation_widget() {
+            return false;
+        }
         // Unlocked 3D parts (e.g. character rig limbs/body parts, models) route 1-finger
         // drags to the active plugin; locked background parts (e.g. Baseplate) fall
         // through to camera look so users can always look left/right around their scene.
@@ -3410,6 +3418,85 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "expected non-deadlocking interact_pos + layer_id_at loop to finish quickly, took {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn animation_clip_editor_allows_camera_look_on_unlocked_parts_but_still_hits_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("UnlockedFloorOrLimb")
+                .with_property("Locked", false)
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(10.0, 10.0, 10.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        ed.game.scene.sync(&mut ed.game.doc);
+
+        // Open a mock AnimationClipEditor widget slot.
+        ed.plugin_ui.slots.push(Slot {
+            key: "edit_AnimationClipEditor_main".into(),
+            at: Where::Edit,
+            r: Ref::none(),
+            plugin: None,
+            state: String::new(),
+            gui: Gui::default(),
+            open: true,
+            want: true,
+            enabled: true,
+            asked: None,
+            drawn: 0,
+            rect: None,
+            focused: false,
+            fix_left: 0,
+            win: None,
+            last_fix_rect: None,
+            hover_stale: false,
+            synced_visible: true,
+        });
+        assert!(ed.plugin_ui.has_open_animation_widget());
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+        // Dragging on an unlocked 3D part without a handle adornment must allow camera look/orbit.
+        assert!(
+            !ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor must not hijack 1-finger camera look on unlocked 3D parts"
+        );
+
+        // Adding a visible SphereHandleAdornment at the same spot MUST still hit for joint dragging.
+        let _adorn = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("SphereHandleAdornment")
+                .with_name("JointHandle")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Radius", 1.5f32)
+                .with_property("Visible", true),
+        );
+        assert!(
+            ed.plugin_touch_hits_3d_target(rect, center),
+            "AnimationClipEditor 3D handle adornments must remain draggable"
         );
     }
 }

@@ -547,7 +547,7 @@ impl Game {
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
             let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots(self.doc.id);
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
-            s.physics.set_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
+            s.physics.set_owned_movers(&self.doc, cd, &s.map.s2c, &s.map.c2s, &owned);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
     }

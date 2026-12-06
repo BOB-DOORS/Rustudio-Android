@@ -172,6 +172,33 @@ struct GraphDragState {
     cur_val: f32,
 }
 
+const ANIM_HISTORY_LIMIT: usize = 64;
+
+#[derive(Clone)]
+struct AnimPoseSnapshot {
+    xform: Xform,
+    weight: f32,
+    easing_style: PoseEasingStyle,
+    easing_dir: PoseEasingDirection,
+}
+
+#[derive(Clone)]
+struct AnimKeyframeSnapshot {
+    time: f32,
+    poses: HashMap<String, AnimPoseSnapshot>,
+    markers: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct AnimClipSnapshot {
+    clip_ref: Ref,
+    time: f32,
+    selected_kf_time: Option<f32>,
+    keyframes: Vec<AnimKeyframeSnapshot>,
+    cam_keyframes: Vec<CamKeyframe>,
+    vfx_keyframes: Vec<VfxKeyframe>,
+}
+
 /// Persistent UI and playback state for Animation Editor (RuANIMATOR) and Avatar Tools.
 pub struct AnimEditorState {
     pub anim_open: bool,
@@ -265,6 +292,11 @@ pub struct AnimEditorState {
     pub(crate) vfx_draft_enabled: bool,
     pub(crate) vfx_draft_intensity: f32,
     pub(crate) vfx_draft_range: f32,
+
+    // RuANIMATOR dedicated undo / redo history stack
+    undo_stack: Vec<AnimClipSnapshot>,
+    redo_stack: Vec<AnimClipSnapshot>,
+    pose_slider_undo_pushed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +441,9 @@ impl Default for AnimEditorState {
             vfx_draft_enabled: true,
             vfx_draft_intensity: 20.0,
             vfx_draft_range: 16.0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pose_slider_undo_pushed: false,
         }
     }
 }
@@ -3497,6 +3532,307 @@ impl Editor {
 
     /// Commits a clean undo step for a 3D joint gizmo pose edit, auto-creating a default clip
     /// if `clip_ref` is `None` so the rig is never permanently corrupted.
+    /// Captures a complete, ref-independent snapshot of `clip_r` plus camera/VFX tracks for RuANIMATOR undo/redo.
+    fn capture_anim_snapshot(&self, clip_r: Ref) -> AnimClipSnapshot {
+        let kfs = read_keyframes(&self.game.doc, clip_r);
+        let keyframes = kfs
+            .into_iter()
+            .filter(|k| k.kf_ref.is_some())
+            .map(|k| {
+                let poses = k
+                    .poses
+                    .into_iter()
+                    .map(|(name, p)| {
+                        (
+                            name,
+                            AnimPoseSnapshot {
+                                xform: p.xform,
+                                weight: p.weight,
+                                easing_style: p.easing_style,
+                                easing_dir: p.easing_dir,
+                            },
+                        )
+                    })
+                    .collect();
+                let markers = k.markers.into_iter().map(|m| (m.name, m.value)).collect();
+                AnimKeyframeSnapshot {
+                    time: k.time,
+                    poses,
+                    markers,
+                }
+            })
+            .collect();
+        AnimClipSnapshot {
+            clip_ref: clip_r,
+            time: self.ui.anim.time,
+            selected_kf_time: self.ui.anim.selected_kf_time,
+            keyframes,
+            cam_keyframes: self.ui.anim.cam_keyframes.clone(),
+            vfx_keyframes: self.ui.anim.vfx_keyframes.clone(),
+        }
+    }
+
+    /// Pushes the current state of `clip_r` onto RuANIMATOR's bounded undo stack and clears redo.
+    fn push_anim_undo(&mut self, clip_r: Ref) {
+        if !self.game.doc.exists(clip_r) {
+            return;
+        }
+        if self
+            .ui
+            .anim
+            .undo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref != clip_r)
+        {
+            self.ui.anim.undo_stack.clear();
+        }
+        let snap = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.undo_stack.push(snap);
+        if self.ui.anim.undo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.undo_stack.remove(0);
+        }
+        self.ui.anim.redo_stack.clear();
+    }
+
+    fn build_keyframe_builder_from_snapshot(
+        &self,
+        rig_r: Option<Ref>,
+        snap: &AnimKeyframeSnapshot,
+    ) -> InstanceBuilder {
+        let mut root_name = "HumanoidRootPart".to_string();
+        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_part1s: Vec<String> = Vec::new();
+        if let Some(rr) = rig_r {
+            let rig = Rig::read(&self.game.doc, rr);
+            if let Some(rn) = self.game.doc.dom.get_by_ref(rig.root).map(|i| i.name.clone()) {
+                root_name = rn;
+            } else if let Some(rn) = self.game.doc.dom.get_by_ref(rr).map(|i| i.name.clone()) {
+                root_name = rn;
+            }
+            for j in rig_joints(&self.game.doc, rr) {
+                children_map
+                    .entry(j.part0_name.clone())
+                    .or_default()
+                    .push(j.part1_name.clone());
+                all_part1s.push(j.part1_name);
+            }
+        }
+
+        fn build_pose(
+            name: &str,
+            children_map: &HashMap<String, Vec<String>>,
+            poses: &HashMap<String, AnimPoseSnapshot>,
+            visited: &mut std::collections::HashSet<String>,
+        ) -> InstanceBuilder {
+            visited.insert(name.to_string());
+            let (xf, weight, style, dir) = match poses.get(name) {
+                Some(p) => (p.xform, p.weight, p.easing_style, p.easing_dir),
+                None => (
+                    Xform {
+                        pos: Vec3::ZERO,
+                        rot: Mat3::IDENTITY,
+                    },
+                    0.0,
+                    PoseEasingStyle::Linear,
+                    PoseEasingDirection::In,
+                ),
+            };
+            let mut b = InstanceBuilder::new("Pose")
+                .with_name(name)
+                .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
+                .with_property("Weight", Variant::Float32(weight))
+                .with_property("EasingStyle", style.to_variant())
+                .with_property("EasingDirection", dir.to_variant());
+            if let Some(kids) = children_map.get(name) {
+                for kid in kids {
+                    if !visited.contains(kid) {
+                        b.add_child(build_pose(kid, children_map, poses, visited));
+                    }
+                }
+            }
+            b
+        }
+
+        let mut visited = std::collections::HashSet::new();
+        let mut root_pose = build_pose(&root_name, &children_map, &snap.poses, &mut visited);
+        for p1 in &all_part1s {
+            if !visited.contains(p1) && snap.poses.contains_key(p1) {
+                root_pose.add_child(build_pose(p1, &children_map, &snap.poses, &mut visited));
+            }
+        }
+        for name in snap.poses.keys() {
+            if !visited.contains(name) {
+                root_pose.add_child(build_pose(name, &children_map, &snap.poses, &mut visited));
+            }
+        }
+
+        let mut kf_builder = InstanceBuilder::new("Keyframe")
+            .with_name("Keyframe")
+            .with_property("Time", Variant::Float32(snap.time))
+            .with_child(root_pose);
+        for (mname, mval) in &snap.markers {
+            kf_builder.add_child(
+                InstanceBuilder::new("KeyframeMarker")
+                    .with_name(mname.clone())
+                    .with_property("Value", Variant::String(mval.clone())),
+            );
+        }
+        kf_builder
+    }
+
+    fn restore_anim_snapshot(&mut self, snap: &AnimClipSnapshot) -> bool {
+        let clip_r = snap.clip_ref;
+        if !self.game.doc.exists(clip_r) {
+            return false;
+        }
+        let existing_kfs: Vec<Ref> = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(clip_r)
+            .map(|inst| {
+                inst.children()
+                    .iter()
+                    .copied()
+                    .filter(|&c| self.game.doc.class_of(c).as_deref() == Some("Keyframe"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !existing_kfs.is_empty() {
+            self.game.doc.remove(&existing_kfs);
+        }
+        for kf in &snap.keyframes {
+            let builder = self.build_keyframe_builder_from_snapshot(self.ui.anim.rig_ref, kf);
+            self.game.doc.insert(clip_r, builder);
+        }
+        self.ui.anim.time = snap.time;
+        self.ui.anim.selected_kf_time = snap.selected_kf_time;
+        self.ui.anim.cam_keyframes = snap.cam_keyframes.clone();
+        self.ui.anim.vfx_keyframes = snap.vfx_keyframes.clone();
+        self.ui.anim.dragging_kf = None;
+        self.ui.anim.graph_drag = None;
+        self.ui.anim.pose_euler_cache = None;
+        self.ui.anim.pose_slider_undo_pushed = false;
+        self.ui.anim.cached_kfs = None;
+        self.ui.anim.playing = false;
+        self.ui.anim.last_tick = None;
+        if let Some(rig_r) = self.ui.anim.rig_ref.filter(|r| self.game.doc.exists(*r)) {
+            if snap.keyframes.is_empty() {
+                self.stop_anim_preview();
+            } else {
+                self.apply_live_pose(rig_r, clip_r);
+            }
+        }
+        true
+    }
+
+    /// True when RuANIMATOR has an animation undo step available for the active clip.
+    pub fn can_anim_undo(&self) -> bool {
+        self.ui.anim.clip_ref.is_some_and(|cr| {
+            self.game.doc.exists(cr)
+                && self
+                    .ui
+                    .anim
+                    .undo_stack
+                    .last()
+                    .is_some_and(|s| s.clip_ref == cr)
+        })
+    }
+
+    /// True when RuANIMATOR has an animation redo step available for the active clip.
+    pub fn can_anim_redo(&self) -> bool {
+        self.ui.anim.clip_ref.is_some_and(|cr| {
+            self.game.doc.exists(cr)
+                && self
+                    .ui
+                    .anim
+                    .redo_stack
+                    .last()
+                    .is_some_and(|s| s.clip_ref == cr)
+        })
+    }
+
+    /// Undoes the last RuANIMATOR clip edit (pose, keyframe, retime, paste, mirror, etc.).
+    pub fn anim_undo(&mut self) -> bool {
+        let Some(clip_r) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) else {
+            return false;
+        };
+        if !self
+            .ui
+            .anim
+            .undo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref == clip_r)
+        {
+            return false;
+        }
+        let Some(prev) = self.ui.anim.undo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.redo_stack.push(cur);
+        if self.ui.anim.redo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.redo_stack.remove(0);
+        }
+        self.restore_anim_snapshot(&prev)
+    }
+
+    /// Redoes the last undone RuANIMATOR clip edit.
+    pub fn anim_redo(&mut self) -> bool {
+        let Some(clip_r) = self.ui.anim.clip_ref.filter(|r| self.game.doc.exists(*r)) else {
+            return false;
+        };
+        if !self
+            .ui
+            .anim
+            .redo_stack
+            .last()
+            .is_some_and(|s| s.clip_ref == clip_r)
+        {
+            return false;
+        }
+        let Some(next) = self.ui.anim.redo_stack.pop() else {
+            return false;
+        };
+        let cur = self.capture_anim_snapshot(clip_r);
+        self.ui.anim.undo_stack.push(cur);
+        if self.ui.anim.undo_stack.len() > ANIM_HISTORY_LIMIT {
+            self.ui.anim.undo_stack.remove(0);
+        }
+        self.restore_anim_snapshot(&next)
+    }
+
+    fn handle_anim_undo_redo_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let cs = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        let redo_shortcut = self.can_anim_redo()
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(cs, egui::Key::Z))
+                    || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::Y,
+                    ))
+            });
+        if redo_shortcut {
+            self.anim_redo();
+            ctx.request_repaint();
+            return;
+        }
+        let undo_shortcut = self.can_anim_undo()
+            && ctx.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Z,
+                ))
+            });
+        if undo_shortcut {
+            self.anim_undo();
+            ctx.request_repaint();
+        }
+    }
+
     pub(crate) fn commit_joint_pose_edit(&mut self, rig_r: Ref, joint_name: &str, xf: Xform) {
         if !self.game.doc.exists(rig_r) || self.ui.anim.locked_joints.contains(joint_name) {
             return;
@@ -3508,6 +3844,7 @@ impl Editor {
             return;
         };
         if self.ui.anim.auto_key {
+            self.push_anim_undo(clip_r);
             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
             self.write_joint_pose_inner(clip_r, t, joint_name, xf, false);
             self.ui.anim.selected_kf_time = Some(t);
@@ -3773,6 +4110,7 @@ impl Editor {
         let joints = self.anim_cached_joints(rig_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         let mut any_captured = false;
+        let mut undo_pushed = false;
         for &part_r in moved_parts {
             if let Some(j) = rig.joints.iter().find(|j| {
                 j.part1 == part_r
@@ -3804,6 +4142,10 @@ impl Editor {
                     &rustudio_engine::ltypes::cf_mul(&inv_p0_c0, &p1),
                     &j.c1,
                 );
+                if !undo_pushed {
+                    self.push_anim_undo(clip_r);
+                    undo_pushed = true;
+                }
                 self.write_joint_pose_inner(clip_r, t, &p1_name, transform, false);
                 self.ui.anim.selected_joint = Some(p1_name);
                 any_captured = true;
@@ -3830,6 +4172,10 @@ impl Editor {
                     &rustudio_engine::ltypes::cf_inv(&rest_xf),
                     &cur_xf,
                 );
+                if !undo_pushed {
+                    self.push_anim_undo(clip_r);
+                    undo_pushed = true;
+                }
                 self.write_joint_pose_inner(clip_r, t, &p1_name, delta, false);
                 self.ui.anim.selected_joint = Some(p1_name);
                 any_captured = true;
@@ -4784,6 +5130,7 @@ impl Editor {
         } else {
             clip_poses
         };
+        self.push_anim_undo(clip_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         for (joint_name, xf) in &to_apply {
             if !self.ui.anim.locked_joints.contains(joint_name) {
@@ -4829,6 +5176,7 @@ impl Editor {
         if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
             return;
         }
+        self.push_anim_undo(clip_r);
         let t = snap_time_to_fps(target_t, self.ui.anim.fps, self.ui.anim.snap_frames);
         let kf_r = self.ensure_keyframe_at(clip_r, t);
         for (joint_name, (xf, style, dir)) in &cb.poses {
@@ -4883,6 +5231,7 @@ impl Editor {
         if self.game.doc.class_of(clip_r).as_deref() == Some("CurveAnimation") {
             return;
         }
+        self.push_anim_undo(clip_r);
         let joints = rig_joints(&self.game.doc, rig_r);
         let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
         let id_xf = Xform {
@@ -4926,6 +5275,7 @@ impl Editor {
     /// and a compact Rig + Clip + Joint picker that never covers the whole screen.
     fn floating_moon_animator_ui(&mut self, ctx: &egui::Context) {
         self.sync_anim_selection();
+        self.handle_anim_undo_redo_shortcuts(ctx);
         if self.ui.anim.playing {
             ctx.request_repaint();
         }
@@ -5055,8 +5405,26 @@ impl Editor {
                             self.jump_next_keyframe(rr, cr, &kfs);
                         }
 
+                        let can_u = self.can_anim_undo();
+                        let can_r = self.can_anim_redo();
+                        if ui
+                            .add_enabled(can_u, egui::Button::new("Undo").min_size(Vec2::new(54.0, 36.0)))
+                            .on_hover_text("Undo animation edit (Ctrl+Z)")
+                            .clicked()
+                        {
+                            self.anim_undo();
+                        }
+                        if ui
+                            .add_enabled(can_r, egui::Button::new("Redo").min_size(Vec2::new(54.0, 36.0)))
+                            .on_hover_text("Redo animation edit (Ctrl+Y / Ctrl+Shift+Z)")
+                            .clicked()
+                        {
+                            self.anim_redo();
+                        }
+
                         let add_btn = egui::Button::new("+ Keyframe").fill(pal.anim_accent);
                         if ui.add_sized([92.0, 36.0], add_btn).clicked() {
+                            self.push_anim_undo(cr);
                             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
                             let _ = self.ensure_keyframe_at(cr, t);
                             if let Some(jname) = self.ui.anim.selected_joint.clone() {
@@ -5073,6 +5441,7 @@ impl Editor {
                         if ui.add_sized([68.0, 36.0], egui::Button::new("- Key")).on_hover_text("Delete keyframe at playhead").clicked() {
                             let t = self.ui.anim.selected_kf_time.unwrap_or(self.ui.anim.time);
                             if let Some(kf) = kfs.iter().find(|k| (k.time - t).abs() < 0.015) {
+                                self.push_anim_undo(cr);
                                 let _ = self.game.doc.remove(&[kf.kf_ref]);
                                 self.ui.anim.selected_kf_time = None;
                                 self.apply_live_pose(rr, cr);
@@ -5209,6 +5578,7 @@ impl Editor {
 
     fn anim_editor_body_ui(&mut self, ui: &mut egui::Ui) {
         self.sync_anim_selection();
+        self.handle_anim_undo_redo_shortcuts(ui.ctx());
         if self.ui.anim.playing {
             ui.ctx().request_repaint();
         }
@@ -5257,6 +5627,36 @@ impl Editor {
                                             .color(anim_pal().text),
                                     );
                                 });
+
+                            // Undo / Redo animation history
+                            let can_undo = self.can_anim_undo();
+                            let can_redo = self.can_anim_redo();
+                            if icon_btn(
+                                ui,
+                                "arrow-back-up",
+                                "Undo animation edit (Ctrl+Z)",
+                                false,
+                                anim_pal().anim_accent,
+                                can_undo,
+                                sq,
+                            )
+                            .clicked()
+                            {
+                                self.anim_undo();
+                            }
+                            if icon_btn(
+                                ui,
+                                "arrow-forward-up",
+                                "Redo animation edit (Ctrl+Y / Ctrl+Shift+Z)",
+                                false,
+                                anim_pal().anim_accent,
+                                can_redo,
+                                sq,
+                            )
+                            .clicked()
+                            {
+                                self.anim_redo();
+                            }
 
                             // Rig Selector
                             let rig_entries = self.anim_rig_combo_entries(&rigs);
@@ -5861,6 +6261,7 @@ impl Editor {
                             if icon_btn(ui, "keyframe-filled", "Insert keyframe at playhead", false, anim_pal().anim_accent, true, sq)
                                 .clicked()
                             {
+                                self.push_anim_undo(clip_r);
                                 let t = snap_time_to_fps(
                                     self.ui.anim.time,
                                     self.ui.anim.fps,
@@ -5931,8 +6332,11 @@ impl Editor {
                             )
                             .clicked()
                             {
+                                self.push_anim_undo(clip_r);
                                 if reverse_clip_in_doc(&mut self.game.doc, clip_r) {
                                     self.apply_live_pose(rig_r, clip_r);
+                                } else {
+                                    self.ui.anim.undo_stack.pop();
                                 }
                             }
                             if icon_btn(
@@ -5947,6 +6351,7 @@ impl Editor {
                             .clicked()
                             {
                                 if let Some(kr) = near_kf_ref {
+                                    self.push_anim_undo(clip_r);
                                     self.game.doc.remove(&[kr]);
                                     if kfs.len() <= 1 {
                                         self.stop_anim_preview();
@@ -6025,6 +6430,7 @@ impl Editor {
             });
 
         if picked_style.is_some() || picked_dir.is_some() {
+            self.push_anim_undo(clip_r);
             let t = near_kf_time.unwrap_or_else(|| {
                 snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames)
             });
@@ -6476,6 +6882,7 @@ impl Editor {
                         let name = self.ui.anim.new_marker_name.trim().to_string();
                         let val = self.ui.anim.new_marker_value.trim().to_string();
                         if !name.is_empty() {
+                            self.push_anim_undo(clip_r);
                             let t = snap_time_to_fps(
                                 self.ui.anim.time,
                                 self.ui.anim.fps,
@@ -6518,11 +6925,13 @@ impl Editor {
                         });
                     if do_del {
                         if self.game.doc.exists(mr) {
+                            self.push_anim_undo(clip_r);
                             self.game.doc.remove(&[mr]);
                         }
                         self.ui.anim.editing_marker = None;
                     } else if do_save {
                         if self.game.doc.exists(mr) && !mname.trim().is_empty() {
+                            self.push_anim_undo(clip_r);
                             self.game.doc.set_props(
                                 "Edit KeyframeMarker",
                                 vec![
@@ -7038,6 +7447,7 @@ impl Editor {
         }
         if let Some(jname) = quick_key_joint {
             if !self.ui.anim.locked_joints.contains(&jname) {
+                self.push_anim_undo(clip_r);
                 let t = snap_time_to_fps(
                     self.ui.anim.time,
                     self.ui.anim.fps,
@@ -7061,6 +7471,7 @@ impl Editor {
             }
         }
         if let Some((kr, kt)) = start_drag_kf {
+            self.push_anim_undo(clip_r);
             self.ui.anim.dragging_kf = Some((kr, kt, kt));
         }
         if let Some(st) = select_kf_time {
@@ -7087,6 +7498,8 @@ impl Editor {
                             Variant::Float32(new_t),
                         )],
                     );
+                } else {
+                    self.ui.anim.undo_stack.pop();
                 }
                 self.apply_live_pose(rig_r, clip_r);
             }
@@ -7257,9 +7670,16 @@ impl Editor {
             self.ui.anim.pose_euler_cache = Some((joint_name.clone(), rot));
         } else {
             self.ui.anim.pose_euler_cache = None;
+            self.ui.anim.pose_slider_undo_pushed = false;
         }
 
         if changed && !is_locked {
+            if !any_dragging || !self.ui.anim.pose_slider_undo_pushed {
+                self.push_anim_undo(clip_r);
+                if any_dragging {
+                    self.ui.anim.pose_slider_undo_pushed = true;
+                }
+            }
             let new_xf = Xform::from_orientation_deg(pos, rot);
             let t = snap_time_to_fps(self.ui.anim.time, self.ui.anim.fps, self.ui.anim.snap_frames);
             self.write_joint_pose(clip_r, t, &joint_name, new_xf);
@@ -7306,6 +7726,7 @@ impl Editor {
             }
         }
         if let Some(mr) = del_m {
+            self.push_anim_undo(clip_r);
             self.game.doc.remove(&[mr]);
         }
     }
@@ -7649,6 +8070,7 @@ impl Editor {
                                 .or_else(|| pt_resp.interact_pointer_pos())
                                 .unwrap_or(pt);
                             if !is_locked {
+                                self.push_anim_undo(clip_r);
                                 self.ui.anim.graph_drag = Some(GraphDragState {
                                     kf_ref: s.kf_ref,
                                     pose_ref: s.pose_ref,
@@ -7799,6 +8221,8 @@ impl Editor {
                 }
                 if !records.is_empty() {
                     self.game.doc.record_props("Edit Graph Curve Key", records);
+                } else {
+                    self.ui.anim.undo_stack.pop();
                 }
                 self.apply_live_pose(rig_r, clip_r);
                 ui.ctx().request_repaint();
@@ -8732,6 +9156,9 @@ impl Editor {
                             ui.label(RichText::new("Camera Track").strong().size(12.5).color(pal.text));
                             ui.checkbox(&mut self.ui.anim.cam_track_preview, "Preview");
                             if ui.small_button("+ Key Cam").on_hover_text("Capture current viewport Camera position, rotation & FOV at playhead").clicked() {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 let kf = CamKeyframe {
                                     time: cur_t,
                                     pos: self.game.cam.pos,
@@ -8778,6 +9205,9 @@ impl Editor {
                                 }
                             }
                             if !self.ui.anim.cam_keyframes.is_empty() && ui.small_button("Clear").clicked() {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.cam_keyframes.clear();
                             }
                         });
@@ -8800,6 +9230,9 @@ impl Editor {
                                 });
                             });
                             if let Some(di) = del_idx {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.cam_keyframes.remove(di);
                             }
                             if let Some(jt) = jump_t {
@@ -8844,6 +9277,9 @@ impl Editor {
                                 });
                             if let Some(tgt) = self.ui.anim.vfx_selected {
                                 if ui.small_button("+ Key VFX").on_hover_text("Keyframe Enabled, Rate/Brightness & Range/Size at playhead").clicked() {
+                                    if let Some(cr) = self.ui.anim.clip_ref {
+                                        self.push_anim_undo(cr);
+                                    }
                                     let kf = VfxKeyframe {
                                         target: tgt,
                                         time: cur_t,
@@ -8886,6 +9322,9 @@ impl Editor {
                                 });
                             });
                             if let Some((dr, dt)) = del_kf {
+                                if let Some(cr) = self.ui.anim.clip_ref {
+                                    self.push_anim_undo(cr);
+                                }
                                 self.ui.anim.vfx_keyframes.retain(|k| !(k.target == dr && (k.time - dt).abs() < 1e-4));
                             }
                             if let Some(jt) = jump_t {
@@ -11491,5 +11930,106 @@ mod tests {
         assert_eq!(play_res["playing"], true);
         assert!(play_res["time"].as_f64().unwrap() < 0.01, "anim_play should rewind from clip end to t=0.0");
         assert!(ed.step_anim_playback(0.5), "non-looping clip should still be playing halfway through");
+    }
+
+    #[test]
+    fn ruanimator_undo_redo_restores_poses_keyframes_and_bounds_history() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let rig_r = match ed.mcp_call("create_rig_r6", &serde_json::json!({ "name": "UndoDummy" })) {
+            crate::mcp::Step::Done(res) => {
+                assert!(!res.is_error, "{}", res.summary());
+                find_all_rigs(&ed.game.doc)
+                    .into_iter()
+                    .find(|(_, n)| n == "UndoDummy")
+                    .map(|(r, _)| r)
+                    .expect("UndoDummy rig created")
+            }
+            _ => panic!("expected immediate Step::Done"),
+        };
+
+        ed.ui.anim.anim_open = true;
+        ed.ui.anim.rig_ref = Some(rig_r);
+        ed.ui.anim.auto_key = true;
+        ed.create_new_clip(rig_r);
+        let clip_r = ed.ui.anim.clip_ref.expect("clip created");
+
+        assert!(!ed.can_anim_undo(), "fresh clip starts with empty undo stack");
+        assert!(!ed.can_anim_redo(), "fresh clip starts with empty redo stack");
+
+        // Edit 1: pose Right Arm to 45 deg X at t=0.0
+        ed.ui.anim.time = 0.0;
+        let pose_45 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(45.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_45);
+        assert!(ed.can_anim_undo());
+        assert!(!ed.can_anim_redo());
+
+        // Edit 2: pose Right Arm to 90 deg X at t=0.5 (adds a second keyframe)
+        ed.ui.anim.time = 0.5;
+        let pose_90 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(90.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_90);
+        let kfs_after_2 = read_keyframes(&ed.game.doc, clip_r);
+        assert_eq!(kfs_after_2.len(), 2, "expected 2 keyframes after second pose edit");
+
+        // Undo Edit 2 -> back to 1 keyframe and t=0.5 (playhead captured before Edit 2) with 45 deg pose
+        assert!(ed.anim_undo(), "first undo should succeed");
+        assert!(ed.can_anim_undo(), "one undo step should remain");
+        assert!(ed.can_anim_redo(), "redo should now be available");
+        let kfs_undo1 = read_keyframes(&ed.game.doc, clip_r);
+        assert_eq!(kfs_undo1.len(), 1, "undoing t=0.5 edit should remove the second keyframe");
+        let eval_after_u1 = evaluate_single_joint(&kfs_undo1, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            (eval_after_u1.orientation_deg().x - 45.0).abs() < 1.0,
+            "expected Right Arm restored to 45 deg after first undo, got {:?}",
+            eval_after_u1.orientation_deg()
+        );
+
+        // Undo Edit 1 -> back to rest pose (0 deg)
+        assert!(ed.anim_undo(), "second undo should succeed");
+        assert!(!ed.can_anim_undo(), "undo stack should now be empty");
+        assert!(ed.can_anim_redo(), "redo stack should have 2 entries");
+        let kfs_undo2 = read_keyframes(&ed.game.doc, clip_r);
+        let eval_after_u2 = evaluate_single_joint(&kfs_undo2, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            eval_after_u2.orientation_deg().length() < 1.0,
+            "expected Right Arm restored to 0 deg after second undo, got {:?}",
+            eval_after_u2.orientation_deg()
+        );
+
+        // Redo Edit 1 -> 45 deg restored
+        assert!(ed.anim_redo(), "first redo should succeed");
+        let kfs_redo1 = read_keyframes(&ed.game.doc, clip_r);
+        let eval_after_r1 = evaluate_single_joint(&kfs_redo1, 0.0, "Right Arm", Some("Right Shoulder"));
+        assert!(
+            (eval_after_r1.orientation_deg().x - 45.0).abs() < 1.0,
+            "expected Right Arm restored to 45 deg after redo, got {:?}",
+            eval_after_r1.orientation_deg()
+        );
+
+        // A new edit clears redo_stack
+        let pose_30 = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0));
+        ed.commit_joint_pose_edit(rig_r, "Right Arm", pose_30);
+        assert!(!ed.can_anim_redo(), "new edit must clear redo stack");
+
+        // Bounded history limit
+        for i in 0..(ANIM_HISTORY_LIMIT + 10) {
+            let p = Xform::from_orientation_deg(Vec3::ZERO, Vec3::new((i % 90) as f32, 0.0, 0.0));
+            ed.commit_joint_pose_edit(rig_r, "Right Arm", p);
+        }
+        assert!(
+            ed.ui.anim.undo_stack.len() <= ANIM_HISTORY_LIMIT,
+            "undo stack ({}) must be bounded by ANIM_HISTORY_LIMIT ({})",
+            ed.ui.anim.undo_stack.len(),
+            ANIM_HISTORY_LIMIT
+        );
     }
 }

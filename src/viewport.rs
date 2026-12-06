@@ -1521,7 +1521,7 @@ impl Editor {
                 (delta, notches)
             };
             self.game.update_game_mouse(&ctx, &resp, game_delta, game_notches);
-        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !self.plugins.active_plugin_exclusive_mouse() && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
+        } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -1558,7 +1558,7 @@ impl Editor {
             if resp.dragged_by(PointerButton::Middle) {
                 self.game.cam.pan(delta.x, delta.y, &crate::studio_settings::camera_prefs());
             }
-            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui && !self.plugins.active_plugin_exclusive_mouse() {
+            if alt && resp.dragged_by(PointerButton::Primary) && self.drag.is_none() && !over_core_gui {
                 self.game.cam.orbit(delta.x, delta.y);
             }
         }
@@ -1821,8 +1821,8 @@ impl Editor {
                 });
                 direct_drag.extend(modal_drags);
                 if !modal_open {
+                    let vp_area = (visible.width() * visible.height()).max(1.0);
                     if self.ui.show_gui && !self.clean_view {
-                        let vp_area = (visible.width() * visible.height()).max(1.0);
                         direct_drag.extend(
                             self.game
                                 .gui
@@ -1832,7 +1832,12 @@ impl Editor {
                         );
                     }
                     if self.ui.show_gui && !self.plugins.is_idle() {
-                        direct_drag.extend(self.plugin_ui.core_direct_drag_rects(visible));
+                        direct_drag.extend(
+                            self.plugin_ui
+                                .core_direct_drag_rects(visible)
+                                .into_iter()
+                                .filter(|r| (r.width() * r.height()) <= vp_area * 0.75),
+                        );
                     }
                     let sel_guis = self.selected_gui_objects_oriented(rect);
                     if !sel_guis.is_empty() {
@@ -1851,20 +1856,22 @@ impl Editor {
                             ));
                         }
                     }
-                    if matches!(self.tool, Tool::Rotate | Tool::Transform) {
-                        if let Some(center_px) = self.gizmo_frame().and_then(|(o, _, _)| self.game.cam.project(rect, o)) {
-                            direct_drag.push(Rect::from_center_size(
-                                center_px,
-                                Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0),
-                            ));
-                        }
-                    }
+                    // Note: do NOT push a giant bounding box around Rotate/Transform gizmos
+                    // into `direct_drag`. Doing so marks the center of a mobile viewport as
+                    // `TouchOwner::Ui` (blocking 1-finger camera look and 2-finger pinch/pan
+                    // while posing rigs in RuANIMATOR). Actual gizmo ring/arrow drags are
+                    // already routed via precise `hover_handle` -> `Zones::handle_hover`.
                 }
             } else {
                 direct_drag.clear();
             }
             let core_scroll = if !driving && !modal_open && self.ui.show_gui && !self.plugins.is_idle() {
-                self.plugin_ui.core_scrolling_frame_rects(visible)
+                let vp_area = (visible.width() * visible.height()).max(1.0);
+                self.plugin_ui
+                    .core_scrolling_frame_rects(visible)
+                    .into_iter()
+                    .filter(|r| (r.width() * r.height()) <= vp_area * 0.75)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -5194,5 +5201,24 @@ mod gui_2d_drag_tests {
 
         // Clean up thread-local state.
         GUI_DRAG.with(|g| *g.borrow_mut() = None);
+    }
+
+    #[test]
+    fn rotate_tool_does_not_push_giant_direct_drag_box_blocking_camera_orbit() {
+        // Regression test: previously viewport.rs pushed a 248x248 direct_drag rect
+        // around the Rotate/Transform gizmo center, which caused Touch::on_view() to
+        // reject 1-finger camera look and 2-finger pinch/pan across most of a mobile
+        // viewport while posing rigs in RuANIMATOR.
+        let src = include_str!("viewport.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains("Vec2::splat((mech::GIZMO_RING_PX * 1.25 + 24.0) * 2.0)"),
+            "Rotate/Transform gizmo must not push a giant 248x248 direct_drag rect over the viewport"
+        );
+        assert!(
+            prod.contains(".core_direct_drag_rects(visible)")
+                && prod.contains("<= vp_area * 0.75"),
+            "CoreGui direct_drag rects must filter out fullscreen (>75% viewport) overlays"
+        );
     }
 }

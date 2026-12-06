@@ -68,12 +68,75 @@ impl std::fmt::Display for Cookie {
     }
 }
 
+fn trim_cookie_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+    })
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    let mut chars = s.chars();
+    let (Some(first), Some(last)) = (chars.next(), chars.next_back()) else {
+        return s;
+    };
+    let matched = matches!(
+        (first, last),
+        ('"', '"') | ('\'', '\'') | ('\u{201c}', '\u{201d}') | ('\u{2018}', '\u{2019}')
+    );
+    if matched {
+        &s[first.len_utf8()..s.len() - last.len_utf8()]
+    } else {
+        s
+    }
+}
+
 impl Cookie {
-    /// From the raw line (with or without the `.ROBLOSECURITY=` prefix).
+    /// Normalizes a pasted or stored `.ROBLOSECURITY` cookie: strips leading
+    /// blank/comment lines, surrounding quotes, `Cookie:` / `Set-Cookie:`
+    /// prefixes, `.ROBLOSECURITY=` labels, trailing `;` attributes, and
+    /// wrapped whitespace while preserving `_|WARNING:...` intact.
     pub fn new(raw: &str) -> Option<Cookie> {
-        let v = raw.lines().next()?.trim();
-        let v = v.strip_prefix(".ROBLOSECURITY=").unwrap_or(v).trim();
-        (!v.is_empty()).then(|| Cookie(v.to_string()))
+        let joined: String = raw
+            .lines()
+            .map(trim_cookie_ws)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        let mut s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(&joined)));
+        if let Some(rest) = s
+            .get(..11)
+            .filter(|p| p.eq_ignore_ascii_case("set-cookie:"))
+            .map(|_| &s[11..])
+        {
+            s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(rest)));
+        } else if let Some(rest) = s
+            .get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("cookie:"))
+            .map(|_| &s[7..])
+        {
+            s = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(rest)));
+        }
+        let extracted = if let Some(val) = s.split(';').find_map(|part| {
+            let (name, val) = part.split_once('=')?;
+            trim_cookie_ws(name)
+                .eq_ignore_ascii_case(".ROBLOSECURITY")
+                .then_some(val)
+        }) {
+            val
+        } else {
+            s.split(';').next().unwrap_or(s)
+        };
+        let v = trim_cookie_ws(strip_matching_quotes(trim_cookie_ws(extracted)));
+        let cleaned: String = v
+            .chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
+            })
+            .collect();
+        if cleaned.is_empty() || cleaned.bytes().any(|b| b < 0x21 || b >= 0x7f) {
+            return None;
+        }
+        Some(Cookie(cleaned))
     }
 
     pub(crate) fn header(&self) -> String {
@@ -419,6 +482,12 @@ impl ProfileCache {
     }
 }
 
+/// Realistic browser User-Agent for Roblox session and sign-in calls so
+/// Cloudflare / Roblox WAF doesn't reject requests with HTTP 403.
+pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const ROBLOX_ORIGIN: &str = "https://www.roblox.com";
+pub(crate) const ROBLOX_REFERER: &str = "https://www.roblox.com/";
+
 /// HTTP agent for cookie calls: a browser-like user agent (Cloudflare in
 /// front of these hosts turns other clients away) and statuses as values.
 pub fn session_agent() -> ureq::Agent {
@@ -453,10 +522,7 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
         // disables idle pooling (0) to avoid stale half-closed CGNAT sockets.
         .max_idle_connections_per_host(crate::http::MAX_IDLE_CONNECTIONS_PER_HOST)
         .max_idle_connections(crate::http::MAX_IDLE_CONNECTIONS)
-        .user_agent(concat!(
-            "Mozilla/5.0 (X11; Linux x86_64) rustudio/",
-            env!("CARGO_PKG_VERSION")
-        ))
+        .user_agent(BROWSER_USER_AGENT)
         .build();
     crate::http::agent(config)
 }
@@ -565,30 +631,66 @@ fn persist_rotation(new: &Cookie, old: &Cookie, user_id: u64) {
     }
 }
 
+fn roblox_error_message(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.get("errors")?
+        .get(0)?
+        .get("message")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_failure_message(status: u16, text: &str, challenged: bool) -> String {
+    let detail = roblox_error_message(text)
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    match status {
+        401 => format!(
+            "{SIGNED_OUT} (cookie expired or invalid — paste a fresh .ROBLOSECURITY cookie from your browser; HTTP 401{detail})"
+        ),
+        403 if challenged => format!(
+            "{SIGNED_OUT} (Roblox requested extra verification for this session — sign in on roblox.com in your browser and paste a fresh .ROBLOSECURITY cookie; HTTP 403{detail})"
+        ),
+        403 => format!(
+            "{SIGNED_OUT} (Roblox blocked the session check (HTTP 403{detail}) — the cookie may be invalid, expired, or bound to another network; paste a fresh .ROBLOSECURITY cookie from this device's browser)"
+        ),
+        _ => format!(
+            "{SIGNED_OUT} (Roblox did not accept the saved session: HTTP {status}{detail})"
+        ),
+    }
+}
+
 impl Session {
     /// Asks Roblox who the cookie belongs to. Err(SIGNED_OUT…) when it isn't
     /// accepted; the cookie never appears in the error.
     pub fn validate(cookie: Cookie) -> Result<Session> {
+        Self::validate_at(cookie, AUTHENTICATED_URL)
+    }
+
+    fn validate_at(cookie: Cookie, url: &str) -> Result<Session> {
         let agent = session_agent();
         let cookie_header = cookie.header();
-        let (status, text, rotated) = crate::http::retry_idempotent(
+        let (status, text, rotated, challenged) = crate::http::retry_idempotent(
             None,
             |_| {
                 let r = agent
-                    .get(AUTHENTICATED_URL)
+                    .get(url)
                     .header("Cookie", &cookie_header)
+                    .header("Accept", "application/json")
+                    .header("Origin", ROBLOX_ORIGIN)
+                    .header("Referer", ROBLOX_REFERER)
                     .call()?;
                 let rotated = rotated_cookie(&r);
+                let challenged = r.headers().contains_key("rblx-challenge-id");
                 let (status, text) = text_of_ureq(r)?;
-                Ok((status, text, rotated))
+                Ok((status, text, rotated, challenged))
             },
-            |(status, _, _)| Some(*status),
+            |(status, _, _, _)| Some(*status),
         )
         .map_err(|e| Error(format!("{SIGNED_OUT} (could not reach Roblox: {e})")))?;
         if status != 200 {
-            return Err(Error(format!(
-                "{SIGNED_OUT} (Roblox did not accept the saved session: HTTP {status})"
-            )));
+            return Err(Error(validate_failure_message(status, &text, challenged)));
         }
         let profile: Profile = serde_json::from_str(&text)
             .map_err(|_| Error(format!("{SIGNED_OUT} (unexpected reply from Roblox)")))?;
@@ -1516,6 +1618,72 @@ mod tests {
         assert!(Cookie::new("").is_none());
         assert!(Cookie::new("   \n").is_none());
         assert!(Cookie::new(".ROBLOSECURITY=").is_none());
+        assert!(Cookie::new("\"\"").is_none());
+        assert!(Cookie::new("GuestData=1; .ROBLOSECURITY=; rbx-ip2=1").is_none());
+    }
+
+    #[test]
+    fn cookie_normalizes_quotes_prefixes_semicolons_and_whitespace() {
+        let expected = "_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ";
+        let cases = [
+            expected,
+            "\n  _|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ  \r\n",
+            "\"_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ\"",
+            "'_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ'",
+            ".ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ",
+            ".ROBLOSECURITY=\"_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ\"; Domain=.roblox.com; Path=/; HttpOnly",
+            "Cookie: GuestData=1; .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ; rbx-ip2=1",
+            "Set-Cookie: .ROBLOSECURITY=_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ; Secure; HttpOnly",
+            "_|WARNING:-DO-NOT-SHARE-THIS.|_abc123XYZ;",
+            "\u{feff}_|WARNING:-DO-NOT-SHARE-THIS.|_\nabc123XYZ\n",
+        ];
+        for raw in cases {
+            let parsed = Cookie::new(raw).unwrap_or_else(|| panic!("expected cookie from {raw:?}"));
+            assert_eq!(parsed.0, expected, "input: {raw:?}");
+            assert_eq!(parsed.header(), format!(".ROBLOSECURITY={expected}"));
+        }
+    }
+
+    #[test]
+    fn validate_sends_browser_headers_and_distinguishes_401_vs_403() {
+        use crate::mock::{MockReply, MockRequest, MockServer};
+
+        let server = MockServer::start(Arc::new(|req: &MockRequest| match req.path.as_str() {
+            "/ok" => MockReply::json(200, r#"{"id":42,"name":"Builder","displayName":"Builder"}"#),
+            "/expired" => MockReply::json(401, r#"{"errors":[{"code":0,"message":"Unauthorized"}]}"#),
+            "/blocked" => MockReply::json(403, r#"{"errors":[{"code":0,"message":"Forbidden"}]}"#),
+            "/challenged" => MockReply::json(403, r#"{"errors":[{"code":0,"message":"Challenge is required"}]}"#)
+                .with_header("rblx-challenge-id", "chal-1"),
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+
+        let cookie = Cookie::new("\".ROBLOSECURITY=_|WARNING:-tok123;\"").unwrap();
+        let session = Session::validate_at(cookie.clone(), &format!("{}/ok", server.base)).unwrap();
+        assert_eq!(session.profile.id, 42);
+        assert_eq!(session.profile.name, "Builder");
+
+        let err_401 = Session::validate_at(cookie.clone(), &format!("{}/expired", server.base)).unwrap_err().0;
+        assert!(err_401.starts_with(SIGNED_OUT), "{err_401}");
+        assert!(err_401.contains("expired or invalid"), "{err_401}");
+        assert!(err_401.contains("HTTP 401"), "{err_401}");
+        assert!(!cookie.appears_in(&err_401));
+
+        let err_403 = Session::validate_at(cookie.clone(), &format!("{}/blocked", server.base)).unwrap_err().0;
+        assert!(err_403.starts_with(SIGNED_OUT), "{err_403}");
+        assert!(err_403.contains("blocked"), "{err_403}");
+        assert!(err_403.contains("HTTP 403"), "{err_403}");
+        assert!(!cookie.appears_in(&err_403));
+
+        let err_chal = Session::validate_at(cookie.clone(), &format!("{}/challenged", server.base)).unwrap_err().0;
+        assert!(err_chal.contains("extra verification"), "{err_chal}");
+
+        let reqs = server.requests();
+        assert_eq!(reqs[0].header("cookie"), Some(".ROBLOSECURITY=_|WARNING:-tok123"));
+        assert_eq!(reqs[0].header("accept"), Some("application/json"));
+        assert_eq!(reqs[0].header("origin"), Some(ROBLOX_ORIGIN));
+        assert_eq!(reqs[0].header("referer"), Some(ROBLOX_REFERER));
+        assert_eq!(reqs[0].header("user-agent"), Some(BROWSER_USER_AGENT));
     }
 
     fn legacy_put(attrs: &[&str], v: &str) {

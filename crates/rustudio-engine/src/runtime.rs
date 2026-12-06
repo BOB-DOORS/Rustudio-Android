@@ -147,6 +147,10 @@ pub struct RemoteMsg {
     pub inst: Ref,
     pub kind: RemoteKind,
     pub args: Vec<Xfer>,
+    /// Target player ref on the server side (`None` = broadcast `FireAllClients`
+    /// or client-to-server; `Some(player_ref)` = unicast `FireClient` /
+    /// `InvokeClient` / server-to-client `Reply`).
+    pub target: Option<Ref>,
 }
 
 /// Everything Lua callbacks touch, stored as Lua app data.
@@ -1349,6 +1353,13 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
                 || matches!(p.scriptability, Scriptability::Read | Scriptability::None);
             return Some((p.name, p.data_type.clone(), read_only));
         }
+    }
+    if name == "AuthorityMode" && class == "Workspace" {
+        return Some((
+            "AuthorityMode",
+            DataType::Enum("AuthorityMode"),
+            false,
+        ));
     }
     None
 }
@@ -5872,6 +5883,7 @@ fn call_method_routed(
                     inst: this,
                     kind: RemoteKind::Event,
                     args: payload,
+                    target: None,
                 });
             }
             none()
@@ -5880,17 +5892,20 @@ fn call_method_routed(
             if world(lua)?.side != Side::Server {
                 return Err(rt_err(format!("{name} can only be called from the server")));
             }
-            if name == "FireClient" {
-                let is_player = opt_inst(&arg(&args, 1)).is_some_and(|p| {
+            let target = if name == "FireClient" {
+                let player_ref = opt_inst(&arg(&args, 1)).filter(|&p| {
                     world(lua).is_ok_and(|w| w.d().class_of(p).is_some_and(|c| c == "Player"))
                 });
-                if !is_player {
+                let Some(player_ref) = player_ref else {
                     return Err(rt_err("FireClient: player argument must be a Player"));
-                }
-            }
-            // One client: FireClient(player, …) and FireAllClients(…) both reach it,
-            // except FireAllClients before any Player has joined has no recipients
-            // (Roblox does not replay pre-join FireAllClients to future players).
+                };
+                Some(player_ref)
+            } else {
+                None
+            };
+            // FireClient(player, …) targets `Some(player_ref)` and FireAllClients(…)
+            // broadcasts with `None`, except FireAllClients before any Player has joined
+            // has no recipients (Roblox does not replay pre-join FireAllClients).
             let skip = if name == "FireClient" { 2 } else { 1 };
             let payload: Vec<Xfer> = args.iter().skip(skip).map(|v| export(v, 0)).collect();
             let mut w = world(lua)?;
@@ -5924,6 +5939,7 @@ fn call_method_routed(
                     inst: this,
                     kind: RemoteKind::Event,
                     args: payload,
+                    target,
                 });
             }
             none()
@@ -7531,6 +7547,7 @@ impl Runtime {
     pub fn enter(&self, world: World) {
         self.doc_id
             .store(world.d().id, std::sync::atomic::Ordering::Relaxed);
+        let _ = doc::workspace_server_authority(world.d());
         #[cfg(target_os = "android")]
         {
             let limit = android_luau_memory_limit(world.mode == RunMode::Edit);
@@ -8980,10 +8997,13 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
     })
 }
 
-/// Coroutines waiting in InvokeServer, by request id.
+/// Coroutines waiting in InvokeServer / InvokeClient, by request id.
 #[derive(Default)]
 struct Invokes {
     waiting: HashMap<u64, Thread>,
+    /// Originating Player ref for incoming client-to-server `InvokeServer` calls
+    /// so the server's `Reply` message targets that client.
+    invoke_origin: HashMap<u64, Ref>,
     next: u64,
 }
 
@@ -8995,7 +9015,7 @@ function __rs_lua_methods.InvokeServer(self, ...)
         error("InvokeServer can only be called from the client", 2)
     end
     if __rs_has_peer() then
-        __rs_invoke_server(self, running(), ...)
+        __rs_invoke_server(self, running(), nil, ...)
         return yield()
     end
     local cb = __rs_get_callback(self, "OnServerInvoke")
@@ -9016,7 +9036,7 @@ function __rs_lua_methods.InvokeClient(self, player, ...)
     if not __rs_has_peer() then
         error("InvokeClient can only be called from the server", 2)
     end
-    __rs_invoke_server(self, running(), ...)
+    __rs_invoke_server(self, running(), player, ...)
     return yield()
 end
 -- Client side of InvokeClient: like Roblox, the call is held until
@@ -9083,6 +9103,7 @@ impl Runtime {
                     Some(Value::Thread(t)) => t,
                     _ => return Err(rt_err("InvokeServer must be called from a script thread")),
                 };
+                let target = it.next().and_then(|v| opt_inst(&v));
                 let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
                 let id = {
                     let mut inv = lua
@@ -9097,6 +9118,7 @@ impl Runtime {
                     inst: remote,
                     kind: RemoteKind::Invoke(id),
                     args: payload,
+                    target,
                 });
                 Ok(())
             })?,
@@ -9108,10 +9130,14 @@ impl Runtime {
                 let id = it.next().and_then(|v| num(&v)).unwrap_or(0.0) as u64;
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
+                let target = lua
+                    .app_data_mut::<Invokes>()
+                    .and_then(|mut inv| inv.invoke_origin.remove(&id));
                 world(lua)?.outbox.push(RemoteMsg {
                     inst: Ref::none(),
                     kind: RemoteKind::Reply(id, ok),
                     args: payload,
+                    target,
                 });
                 Ok(())
             })?,
@@ -9194,6 +9220,9 @@ impl Runtime {
         map: &dyn Fn(Ref) -> Option<Ref>,
     ) {
         let lua = &self.lua;
+        if let Some(mut inv) = lua.app_data_mut::<Invokes>() {
+            inv.invoke_origin.insert(id, player);
+        }
         let run = || -> mlua::Result<()> {
             let f: Function = lua.globals().get("__rs_serve_invoke")?;
             let th = domains::assets_cloud::scene::create_thread(lua,f)?;
@@ -12984,5 +13013,108 @@ mod luau_scripting_parity_tests {
             &[],
         );
         assert_ok(&out);
+    }
+
+    #[test]
+    fn remote_msg_target_unicast_vs_broadcast_and_invokes() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let rs = d.find_child(root, "ReplicatedStorage").unwrap();
+        let alice = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Alice"));
+        let bob = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Bob"));
+        let re = d.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Evt"));
+        let rf = d.dom.insert(rs, InstanceBuilder::new("RemoteFunction").with_name("Fn"));
+
+        let rt = Runtime::new().unwrap();
+        rt.install_side().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Server;
+        w.has_peer = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        // FireClient sets target = Some(player_ref); FireAllClients sets target = None.
+        rt.lua
+            .load(
+                r#"
+                local rs = game:GetService("ReplicatedStorage")
+                local players = game:GetService("Players")
+                rs.Evt:FireClient(players.Alice, "only-alice")
+                rs.Evt:FireAllClients("everyone")
+                rs.Evt:FireClient(players.Bob, "only-bob")
+                rs.Fn.OnServerInvoke = function(player, x)
+                    return player.Name .. ":" .. tostring(x)
+                end
+                task.spawn(function()
+                    rs.Fn:InvokeClient(players.Bob, 42)
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        rt.step(0.0);
+
+        // Simulate an incoming InvokeServer from Alice (id = 77).
+        rt.serve_invoke(rf, alice, 77, &[Xfer::Num(9.0)], &|r| Some(r));
+        rt.step(0.0);
+
+        let outbox = std::mem::take(&mut rt.world_mut().unwrap().outbox);
+        assert_eq!(outbox.len(), 5, "expected 5 remote messages, got {}", outbox.len());
+
+        assert_eq!(outbox[0].inst, re);
+        assert!(matches!(outbox[0].kind, RemoteKind::Event));
+        assert_eq!(outbox[0].target, Some(alice));
+
+        assert_eq!(outbox[1].inst, re);
+        assert!(matches!(outbox[1].kind, RemoteKind::Event));
+        assert_eq!(outbox[1].target, None);
+
+        assert_eq!(outbox[2].inst, re);
+        assert!(matches!(outbox[2].kind, RemoteKind::Event));
+        assert_eq!(outbox[2].target, Some(bob));
+
+        assert_eq!(outbox[3].inst, rf);
+        assert!(matches!(outbox[3].kind, RemoteKind::Invoke(_)));
+        assert_eq!(outbox[3].target, Some(bob));
+
+        assert!(matches!(outbox[4].kind, RemoteKind::Reply(77, true)));
+        assert_eq!(outbox[4].target, Some(alice));
+
+        rt.leave();
+    }
+
+    #[test]
+    fn workspace_authority_mode_property_roundtrip() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        assert!(!doc::workspace_server_authority(&d));
+        d.set_props(
+            "Enable Server Authority",
+            vec![(ws, ustr("AuthorityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))],
+            None,
+        );
+        assert!(doc::workspace_server_authority(&d));
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        // Normal user scripts lack RobloxScript capability for Workspace.AuthorityMode (exact Roblox parity).
+        rt.lua
+            .load(
+                r#"
+                local ok, err = pcall(function() return workspace.AuthorityMode end)
+                assert(not ok and string.find(tostring(err), "lacking capability RobloxScript", 1, true),
+                    "expected RobloxScript security gate, got: " .. tostring(err))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        {
+            let w = rt.world_mut().unwrap();
+            assert!(doc::workspace_server_authority(w.d()));
+            assert!(doc::doc_id_server_authority(w.d().id));
+        }
+        rt.leave();
     }
 }

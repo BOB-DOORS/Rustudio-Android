@@ -1620,26 +1620,14 @@ impl Gui {
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
-            // (stably by order, then far to near: the same order as a
-            // stable sort of the roots, sorting small keys instead)
-            let mut keys: Vec<(i64, f32, u32)> =
-                roots.iter().enumerate().map(|(i, r)| (r.order, r.dist, i as u32)).collect();
-            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-            let mut slots: Vec<Option<Root>> = roots.drain(..).map(Some).collect();
-            roots.extend(keys.iter().map(|k| slots[k.2 as usize].take().expect("each root once")));
+            roots.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| b.dist.total_cmp(&a.dist)));
         }
         drop(place);
 
-        // (No prepared discs: they only speed up small circles.)
-        let atlas = ctx.fonts(|f| f.font_image_size());
         // The renderer's reverse-Z projection: the depth the world GUI pass tests.
         let view_proj_rz = inp.cam.view_proj_reverse_z(rect);
-        let mut tess = Tessellator::new(
-            ctx.pixels_per_point(),
-            TessellationOptions::default(),
-            atlas,
-            Vec::new(),
-        );
+        // (No prepared discs: they only speed up small circles; lazily initialized on cache miss.)
+        let mut tess: Option<Tessellator> = None;
         let mut out: Vec<Shape> = Vec::new();
         let mut opaque_core_set: HashSet<Ref> = HashSet::new();
         // World GUI triangles in root order: each world root's own batches,
@@ -1731,7 +1719,8 @@ impl Gui {
                 rot: 0.0,
                 ..Default::default()
             };
-            if self.layout.insert(g, root_box) != Some(root_box) {
+            if self.layout.get(&g) != Some(&root_box) {
+                self.layout.insert(g, root_box);
                 self.layout_changed = true;
             }
             drawn_roots.push(g);
@@ -2016,8 +2005,16 @@ impl Gui {
                         if items.len() != items2.len() {
                             bad = Some(format!("{} / {} items", items.len(), items2.len()));
                         } else {
+                            let tess_ref = tess.get_or_insert_with(|| {
+                                Tessellator::new(
+                                    ctx.pixels_per_point(),
+                                    TessellationOptions::default(),
+                                    ctx.fonts(|f| f.font_image_size()),
+                                    Vec::new(),
+                                )
+                            });
                             for (i, (a, b)) in items.iter().zip(&items2).enumerate() {
-                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(&mut tess, a) != tess_of(&mut tess, b) {
+                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(tess_ref, a) != tess_of(tess_ref, b) {
                                     let path = |r: Ref| {
                                         let mut n = Vec::new();
                                         let mut c = r;
@@ -2031,7 +2028,7 @@ impl Gui {
                                         n.reverse();
                                         n.join(".")
                                     };
-                                    let (ta, tb) = (tess_of(&mut tess, a), tess_of(&mut tess, b));
+                                    let (ta, tb) = (tess_of(tess_ref, a), tess_of(tess_ref, b));
                                     bad = Some(format!(
                                         "item {i} by {} / {}: z {} {} seq {} {} clip {:?} {:?} verts {:?} / {:?}",
                                         path(a.by), path(b.by), a.z, b.z, a.seq, b.seq, a.clip, b.clip,
@@ -2070,7 +2067,15 @@ impl Gui {
                         let kept = it.tess.get_or_init(|| {
                             let b = canvas_bounds(it)?;
                             let mut mesh = Mesh::default();
-                            tess.tessellate_shape(it.shape.clone(), &mut mesh);
+                            let tess_ref = tess.get_or_insert_with(|| {
+                                Tessellator::new(
+                                    ctx.pixels_per_point(),
+                                    TessellationOptions::default(),
+                                    ctx.fonts(|f| f.font_image_size()),
+                                    Vec::new(),
+                                )
+                            });
+                            tess_ref.tessellate_shape(it.shape.clone(), &mut mesh);
                             if mesh.is_empty() {
                                 return None;
                             }

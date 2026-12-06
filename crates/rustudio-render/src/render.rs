@@ -1100,6 +1100,8 @@ mod transparent_order_tests {
             lo: Vec3::new(-2.0, 2.0, -0.5),
             hi: Vec3::new(2.0, 6.0, 0.5),
             has_hidden: false,
+            all_low_opaque: super::raw_is_low_opaque(&raw0),
+            all_plain_opaque: super::raw_is_plain_opaque(&raw0),
         });
         let mut item = Item {
             draws: vec![d0],
@@ -1194,6 +1196,32 @@ fn near_xf(a: &rustudio_core::math::Xform, b: &rustudio_core::math::Xform) -> bo
     a.pos.abs_diff_eq(b.pos, 1e-4) && a.rot.abs_diff_eq(b.rot, 1e-5)
 }
 
+#[inline]
+fn raw_is_low_opaque(part: &InstanceRaw) -> bool {
+    (part.extra[0] as u32 & 7) < 3
+}
+
+#[inline]
+fn raw_is_plain_opaque(part: &InstanceRaw) -> bool {
+    let kind = part.extra[0] as u32 & 7;
+    part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6
+}
+
+#[inline]
+fn merge_sphere((c1, r1): (Vec3, f32), (c2, r2): (Vec3, f32)) -> (Vec3, f32) {
+    let d = c2 - c1;
+    let dist = d.length();
+    if dist + r2 <= r1 {
+        (c1, r1)
+    } else if dist + r1 <= r2 {
+        (c2, r2)
+    } else {
+        let r = (dist + r1 + r2) * 0.5;
+        let c = if dist > 1e-6 { c1 + d * ((r - r1) / dist) } else { c1 };
+        (c, r)
+    }
+}
+
 struct Batch {
     pass: Pass,
     key: (usize, usize),
@@ -1202,6 +1230,8 @@ struct Batch {
     start: u32,
     count: u32,
     has_hidden: bool,
+    all_low_opaque: bool,
+    all_plain_opaque: bool,
 }
 
 /// Anchored, opaque parts: uploaded once, sorted by (pass, mesh/texture,
@@ -2228,6 +2258,15 @@ mod mesh_lod_tests {
 
 impl Mesh {
     fn scene_lod(&self, view: MeshLodView, instances: &[InstanceRaw]) -> usize {
+        self.scene_lod_in_box(view, instances, None)
+    }
+
+    fn scene_lod_in_box(
+        &self,
+        view: MeshLodView,
+        instances: &[InstanceRaw],
+        bounds: Option<(Vec3, Vec3)>,
+    ) -> usize {
         let Some(offsets) = &self.lod_offsets else { return 0 };
         let limit = match self.fidelity {
             MeshFidelity::Precise => return 0,
@@ -2235,8 +2274,25 @@ impl Mesh {
             MeshFidelity::Performance => offsets.len() - 1,
         };
         let mut coarsest = (limit - 1).min(offsets.len() - 2).min(MESH_LOD_DISTANCES.len());
+        if coarsest == 0 || instances.is_empty() {
+            return coarsest;
+        }
+        let mut min_lod = 0;
+        if let Some((lo, hi)) = bounds {
+            let d_min_sq = (view.camera.clamp(lo, hi) - view.camera).length_squared();
+            min_lod = view.level(d_min_sq, coarsest);
+            if min_lod == coarsest {
+                return coarsest;
+            }
+            let far = (view.camera - lo).abs().max((view.camera - hi).abs());
+            let max_lod = view.level(far.length_squared(), coarsest);
+            if max_lod == min_lod {
+                return min_lod;
+            }
+            coarsest = max_lod;
+        }
         for instance in instances {
-            if coarsest == 0 {
+            if coarsest <= min_lod {
                 break;
             }
             if instance.color[3] > 0.0 {
@@ -3797,7 +3853,7 @@ fn use_incremental_pipelines(caps: &crate::gpu_caps::GpuCaps) -> bool {
 struct FrameScratch {
     lightgrid_sub: Vec<u8>,
     dyn_occluders: Vec<crate::occlusion::OccluderBox>,
-    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize)>,
+    static_ranges: Vec<(Pass, (usize, usize), u32, u32, usize, bool, bool)>,
     dyn_opaque: Vec<((usize, usize), InstanceRaw)>,
     dyn_cutout: Vec<((usize, usize), InstanceRaw)>,
     dyn_decal: Vec<((usize, usize), InstanceRaw)>,
@@ -3808,6 +3864,8 @@ struct FrameScratch {
     raw: Vec<InstanceRaw>,
     opaque_runs: Vec<((usize, usize), u32, u32)>,
     cutout_runs: Vec<((usize, usize), u32, u32)>,
+    dyn_shadow_opaque_runs: Vec<((usize, usize), u32, u32, Vec3, f32)>,
+    dyn_shadow_cutout_runs: Vec<((usize, usize), u32, u32, Vec3, f32)>,
     decal_runs: Vec<((usize, usize), u32, u32)>,
     surface_decal_runs: Vec<((usize, usize), u32, u32)>,
     blend_runs: Vec<((usize, usize), u32, u32)>,
@@ -3839,6 +3897,8 @@ impl FrameScratch {
         self.raw.clear();
         self.opaque_runs.clear();
         self.cutout_runs.clear();
+        self.dyn_shadow_opaque_runs.clear();
+        self.dyn_shadow_cutout_runs.clear();
         self.decal_runs.clear();
         self.surface_decal_runs.clear();
         self.blend_runs.clear();
@@ -3872,6 +3932,8 @@ impl FrameScratch {
         self.raw.shrink_to_fit();
         self.opaque_runs.shrink_to_fit();
         self.cutout_runs.shrink_to_fit();
+        self.dyn_shadow_opaque_runs.shrink_to_fit();
+        self.dyn_shadow_cutout_runs.shrink_to_fit();
         self.decal_runs.shrink_to_fit();
         self.surface_decal_runs.shrink_to_fit();
         self.blend_runs.shrink_to_fit();
@@ -6727,6 +6789,9 @@ impl Renderer {
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
             self.meshes.get(key.0).map_or(0, |mesh| mesh.scene_lod(mesh_lod_view, instances))
         };
+        let scene_lod_in_box = |key: (usize, usize), instances: &[InstanceRaw], bounds: (Vec3, Vec3)| {
+            self.meshes.get(key.0).map_or(0, |mesh| mesh.scene_lod_in_box(mesh_lod_view, instances, Some(bounds)))
+        };
         // A part whose bounding radius covers less than LOD_MIN_PX pixels is skipped.
         // On Android high-DPI mobile screens (1x MSAA), clamp the floor to 1.25 px
         // radius (~2.5 px diameter) so sub-pixel specks don't burn mobile vertex/draw budget.
@@ -6791,11 +6856,20 @@ impl Renderer {
         // Static batches: frustum + occlusion test per cell, then trim the smallest parts.
         let static_ranges = &mut scratch.static_ranges;
         static_ranges.reserve(self.st.batches.len().saturating_sub(static_ranges.capacity()));
-        let mut push_range = |pass, key, start, end| {
-            let lod = scene_lod(key, &self.st.raw[start as usize..end as usize]);
+        let mut push_range = |pass, key, start, end, bounds: (Vec3, Vec3), all_low: bool, all_plain: bool| {
+            let lod = scene_lod_in_box(key, &self.st.raw[start as usize..end as usize], bounds);
             match static_ranges.last_mut() {
-                Some(last) if last.0 == pass && last.1 == key && last.3 == start && last.4 == lod => last.3 = end,
-                _ => static_ranges.push((pass, key, start, end, lod)),
+                Some(last)
+                    if last.0 == pass
+                        && last.1 == key
+                        && last.3 == start
+                        && last.4 == lod
+                        && last.5 == all_low
+                        && last.6 == all_plain =>
+                {
+                    last.3 = end;
+                }
+                _ => static_ranges.push((pass, key, start, end, lod, all_low, all_plain)),
             }
         };
         let mut see_bounds = SeeBounds::new(Mat4::from_cols_array_2d(&frame.globals.view_proj), size);
@@ -6860,16 +6934,43 @@ impl Renderer {
                             run_start = slot;
                         }
                     } else if run_start != u32::MAX {
-                        push_range(b.pass, b.key, run_start, slot);
+                        let is_opaque = b.pass == Pass::Opaque;
+                        push_range(
+                            b.pass,
+                            b.key,
+                            run_start,
+                            slot,
+                            (b.lo, b.hi),
+                            is_opaque && b.all_low_opaque,
+                            is_opaque && b.all_plain_opaque,
+                        );
                         run_start = u32::MAX;
                     }
                 }
                 if run_start != u32::MAX {
-                    push_range(b.pass, b.key, run_start, b.start + n);
+                    let is_opaque = b.pass == Pass::Opaque;
+                    push_range(
+                        b.pass,
+                        b.key,
+                        run_start,
+                        b.start + n,
+                        (b.lo, b.hi),
+                        is_opaque && b.all_low_opaque,
+                        is_opaque && b.all_plain_opaque,
+                    );
                 }
                 continue;
             }
-            push_range(b.pass, b.key, b.start, b.start + n);
+            let is_opaque = b.pass == Pass::Opaque;
+            push_range(
+                b.pass,
+                b.key,
+                b.start,
+                b.start + n,
+                (b.lo, b.hi),
+                is_opaque && b.all_low_opaque,
+                is_opaque && b.all_plain_opaque,
+            );
         }
 
         drop(r_scope);
@@ -7061,10 +7162,33 @@ impl Renderer {
                 }
             }
         };
+        let fill_shadow_runs = |out: &mut Vec<((usize, usize), u32, u32, Vec3, f32)>,
+                                items: &[((usize, usize), InstanceRaw)],
+                                base: u32| {
+            for (i, &(k, ref raw)) in items.iter().enumerate() {
+                if (raw.extra[1] as u32 & NO_SHADOW_BIT) != 0 {
+                    continue;
+                }
+                let at = base + i as u32;
+                let pos = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
+                let rad = Vec3::new(raw.size[0], raw.size[1], raw.size[2]).length() * 0.5;
+                match out.last_mut() {
+                    Some(l) if l.0 == k && l.2 == at => {
+                        l.2 = at + 1;
+                        let (c, r) = merge_sphere((l.3, l.4), (pos, rad));
+                        l.3 = c;
+                        l.4 = r;
+                    }
+                    _ => out.push((k, at, at + 1, pos, rad)),
+                }
+            }
+        };
         let mut base = 0u32;
         fill_runs(&mut scratch.opaque_runs, &mut dyn_opaque.iter().map(|e| e.0), base);
+        fill_shadow_runs(&mut scratch.dyn_shadow_opaque_runs, dyn_opaque, base);
         base += dyn_opaque.len() as u32;
         fill_runs(&mut scratch.cutout_runs, &mut dyn_cutout.iter().map(|e| e.0), base);
+        fill_shadow_runs(&mut scratch.dyn_shadow_cutout_runs, dyn_cutout, base);
         base += dyn_cutout.len() as u32;
         fill_runs(&mut scratch.decal_runs, &mut dyn_decal.iter().map(|e| e.0), base);
         base += dyn_decal.len() as u32;
@@ -7080,6 +7204,10 @@ impl Renderer {
         fill_runs(&mut scratch.water_runs, &mut water.iter().map(|e| e.0), base);
         let opaque_runs = scratch.opaque_runs.as_slice();
         let cutout_runs = scratch.cutout_runs.as_slice();
+        let dyn_shadow_opaque_runs = scratch.dyn_shadow_opaque_runs.as_slice();
+        let dyn_shadow_cutout_runs = scratch.dyn_shadow_cutout_runs.as_slice();
+        let has_dyn_shadow_casters =
+            !dyn_shadow_opaque_runs.is_empty() || !dyn_shadow_cutout_runs.is_empty();
         let decal_runs = scratch.decal_runs.as_slice();
         let surface_decal_runs = scratch.surface_decal_runs.as_slice();
         let blend_runs = scratch.blend_runs.as_slice();
@@ -7155,7 +7283,7 @@ impl Renderer {
             self.dyn_caster_gen = self.dyn_caster_gen.wrapping_add(1);
         }
         let sun_due = if let (true, Some(sun)) = (shadows_on, self.sun.as_mut()) {
-            let due = sun.plan(&frame.sun_cascades, scene_gen, self.dyn_caster_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || grass_cam_moved || skin_active);
+            let due = sun.plan(&frame.sun_cascades, scene_gen, self.dyn_caster_gen, has_dyn_shadow_casters || grass_cam_moved || skin_active);
             if due.iter().any(|&d| d) {
                 sun.upload_if_changed(queue, &frame.sun_cascades);
             }
@@ -7470,9 +7598,16 @@ impl Renderer {
                         cast(pass, r.0, r.1..r.2);
                     }
                 }
-                if !opaque_runs.is_empty() {
-                    pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                    for r in opaque_runs {
+                if !dyn_shadow_opaque_runs.is_empty() {
+                    let mut bound_dyn = false;
+                    for r in dyn_shadow_opaque_runs {
+                        if !skinned(r.0) && !sphere_visible(&sp, r.3, r.4) {
+                            continue;
+                        }
+                        if !bound_dyn {
+                            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                            bound_dyn = true;
+                        }
                         cast(pass, r.0, r.1..r.2);
                     }
                 }
@@ -7480,9 +7615,35 @@ impl Renderer {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
-                if !cutout_runs.is_empty() {
-                    pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                    cast_cutout_list(pass, &cutout_runs, None);
+                if !dyn_shadow_cutout_runs.is_empty() {
+                    let mut bound_dyn = false;
+                    let mut bound_t = usize::MAX;
+                    let mut started = false;
+                    for r in dyn_shadow_cutout_runs {
+                        if !skinned(r.0) && !sphere_visible(&sp, r.3, r.4) {
+                            continue;
+                        }
+                        if !started {
+                            cast_bound.set(UNBOUND);
+                            pass.set_pipeline(shadow_cutout_pipe);
+                            pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
+                            sun.bind(pass, ci);
+                            started = true;
+                        }
+                        if !bound_dyn {
+                            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                            bound_dyn = true;
+                        }
+                        if bound_t != r.0.1 {
+                            if let Some(bg) = self.textures.get(r.0.1) {
+                                pass.set_bind_group(2, bg, &[]);
+                                bound_t = r.0.1;
+                            } else {
+                                continue;
+                            }
+                        }
+                        cast(pass, r.0, r.1..r.2);
+                    }
                 }
                 terrain(pass, false);
             };
@@ -8095,20 +8256,17 @@ impl Renderer {
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = viewport.opaque_plain.is_some() && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
-            let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
+            let opaque_pipe_flags = |key: (usize, usize), all_low: bool, all_plain: bool| {
                 let culls_back = self.culls_back(key.0);
-                if let Some((profile, pipes)) = low_opaque.filter(|_| {
-                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3)
-                }) {
-                    let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
-                    return &pipes[shadowed][usize::from(!culls_back)];
+                if all_low {
+                    if let Some((profile, pipes)) = low_opaque {
+                        let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
+                        return &pipes[shadowed][usize::from(!culls_back)];
+                    }
                 }
                 // (texture mode 0 and no glass, water or ForceField kind:
                 // the paths opaque_plain leaves out)
-                if no_debug_view && instances.iter().all(|part| {
-                    let kind = part.extra[0] as u32 & 7;
-                    part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6
-                }) {
+                if no_debug_view && all_plain {
                     if let Some(p) = &plain_spec {
                         return &p[usize::from(!culls_back)];
                     }
@@ -8135,13 +8293,16 @@ impl Renderer {
             }
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
             for r in static_ranges.iter().filter(|r| r.0 == Pass::Opaque) {
-                set_pipe(&mut pass, opaque_pipe(r.1, &self.st.raw[r.2 as usize..r.3 as usize]));
+                set_pipe(&mut pass, opaque_pipe_flags(r.1, r.5, r.6));
                 draw(&mut pass, r.1, r.2..r.3, r.4, &mut calls);
             }
             if !opaque_runs.is_empty() {
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in opaque_runs {
-                    set_pipe(&mut pass, opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
+                    let instances = &raw[r.1 as usize..r.2 as usize];
+                    let all_low = low_opaque.is_some() && instances.iter().all(raw_is_low_opaque);
+                    let all_plain = !all_low && no_debug_view && instances.iter().all(raw_is_plain_opaque);
+                    set_pipe(&mut pass, opaque_pipe_flags(r.0, all_low, all_plain));
                     draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
                 }
             }
@@ -9588,15 +9749,29 @@ impl Renderer {
             if let ItemState::Static(slots) = &mut owners[key.4 as usize].state {
                 slots[key.5 as usize] = slot;
             }
+            let is_low = raw_is_low_opaque(&raw);
+            let is_plain = raw_is_plain_opaque(&raw);
             match st.batches.last_mut() {
                 Some(b) if b.pass == key.0 && b.key == key.1 && cell_of_batch == key.2 => {
                     b.count += 1;
                     b.lo = b.lo.min(lo);
                     b.hi = b.hi.max(hi);
+                    b.all_low_opaque &= is_low;
+                    b.all_plain_opaque &= is_plain;
                 }
                 _ => {
                     cell_of_batch = key.2;
-                    st.batches.push(Batch { pass: key.0, key: key.1, lo, hi, start: slot, count: 1, has_hidden: false });
+                    st.batches.push(Batch {
+                        pass: key.0,
+                        key: key.1,
+                        lo,
+                        hi,
+                        start: slot,
+                        count: 1,
+                        has_hidden: false,
+                        all_low_opaque: is_low,
+                        all_plain_opaque: is_plain,
+                    });
                 }
             }
         }
@@ -9711,11 +9886,15 @@ impl Renderer {
             if let ItemState::Static(slots) = &mut owners[row.owner.0 as usize].state {
                 slots[row.owner.1 as usize] = slot;
             }
+            let is_low = raw_is_low_opaque(&row.raw);
+            let is_plain = raw_is_plain_opaque(&row.raw);
             match st.batches.last_mut() {
                 Some(b) if b.pass == k.pass && b.key == k.key && cell_of_batch == k.cell => {
                     b.count += 1;
                     b.lo = b.lo.min(row.lo);
                     b.hi = b.hi.max(row.hi);
+                    b.all_low_opaque &= is_low;
+                    b.all_plain_opaque &= is_plain;
                 }
                 _ => {
                     cell_of_batch = k.cell;
@@ -9727,6 +9906,8 @@ impl Renderer {
                         start: slot,
                         count: 1,
                         has_hidden: false,
+                        all_low_opaque: is_low,
+                        all_plain_opaque: is_plain,
                     });
                 }
             }
@@ -9816,6 +9997,19 @@ impl Renderer {
                 i += 1;
             }
             if (end as usize) <= self.st.raw.len() {
+                let mut bi = self.st.batches.partition_point(|b| b.start + b.count <= start);
+                while let Some(b) = self.st.batches.get_mut(bi) {
+                    if b.start >= end {
+                        break;
+                    }
+                    let r_start = start.max(b.start) as usize;
+                    let r_end = end.min(b.start + b.count) as usize;
+                    for raw in &self.st.raw[r_start..r_end] {
+                        b.all_low_opaque &= raw_is_low_opaque(raw);
+                        b.all_plain_opaque &= raw_is_plain_opaque(raw);
+                    }
+                    bi += 1;
+                }
                 queue.write_buffer(
                     &self.static_buf,
                     start as u64 * size,

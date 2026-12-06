@@ -300,6 +300,7 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         return Some(v);
     }
     match (class, name) {
+        ("Workspace", "AuthorityMode") => Some(Variant::Enum(Enum::from_u32(1))),
         ("Lighting", "Brightness") => Some(Variant::Float32(crate::mech::LIGHTING_BRIGHTNESS_DEFAULT)),
         // Roblox Studio defaults for Lighting post-processing effects, sky/clouds, and light sources.
         ("BloomEffect", "Enabled") => Some(Variant::Bool(true)),
@@ -997,14 +998,29 @@ pub fn content_string(v: Option<Variant>) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Built-in fallback enums that may predate the bundled reflection database
+/// or API dump (e.g. `Enum.AuthorityMode` for Server Authority).
+pub const BUILTIN_ENUMS: &[(&str, &[(&str, u32)])] = &[
+    ("AuthorityMode", &[("Server", 0), ("Automatic", 1)]),
+];
+
+/// Items for a built-in fallback enum, if `enum_type` is registered.
+pub fn builtin_enum_items(enum_type: &str) -> Option<&'static [(&'static str, u32)]> {
+    BUILTIN_ENUMS
+        .iter()
+        .find(|(name, _)| *name == enum_type)
+        .map(|(_, items)| *items)
+}
+
 /// `Enum.<enum_type>.<name>`'s value, from the reflection database (else the
-/// API dump); a legacy name is the item it became (the dump's LegacyNames).
+/// API dump or built-in fallback); a legacy name is the item it became (the
+/// dump's LegacyNames).
 pub fn enum_item_value(enum_type: &str, name: &str) -> Option<u32> {
     enum_item_by_name(enum_type, name).map(|(_, value)| value)
 }
 
 /// The canonical name and value, preserving reflection's exact-name and
-/// legacy-name precedence before falling back to a dump-only enum.
+/// legacy-name precedence before falling back to a dump-only or built-in enum.
 pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u32)> {
     match db().enums.get(enum_type) {
         Some(e) => {
@@ -1014,18 +1030,71 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
             })?;
             Some((*name, *value))
         }
-        None => crate::api::get()?.enums.get(enum_type)?.iter()
-            .find(|(n, _)| n == name).map(|(n, v)| (n.as_str(), *v)),
+        None => crate::api::get()
+            .and_then(|api| api.enums.get(enum_type))
+            .and_then(|items| items.iter().find(|(n, _)| n == name).map(|(n, v)| (n.as_str(), *v)))
+            .or_else(|| {
+                builtin_enum_items(enum_type)?
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .copied()
+            }),
     }
 }
 
 /// The name of `Enum.<enum_type>`'s item `value` (the reflection database,
-/// else the API dump).
+/// else the API dump or built-in fallback).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
     match db().enums.get(enum_type) {
         Some(e) => e.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.to_string()),
-        None => crate::api::get()?.enums.get(enum_type)?.iter().find(|(_, v)| *v == value).map(|(n, _)| n.clone()),
+        None => crate::api::get()
+            .and_then(|api| api.enums.get(enum_type))
+            .and_then(|items| items.iter().find(|(_, v)| *v == value).map(|(n, _)| n.clone()))
+            .or_else(|| {
+                builtin_enum_items(enum_type)?
+                    .iter()
+                    .find(|(_, v)| *v == value)
+                    .map(|(n, _)| (*n).to_string())
+            }),
     }
+}
+
+fn server_authority_docs() -> &'static std::sync::Mutex<std::collections::HashSet<u64>> {
+    static DOCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
+        std::sync::OnceLock::new();
+    DOCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Records whether `doc_id` currently has `Workspace.AuthorityMode == Server`
+/// so callers that only hold a `doc_id` (such as `player_owned_roots`) can
+/// enforce Server Authority without a `&Document`.
+pub fn sync_doc_server_authority(doc_id: u64, enabled: bool) {
+    if let Ok(mut set) = server_authority_docs().lock() {
+        if enabled {
+            set.insert(doc_id);
+        } else {
+            set.remove(&doc_id);
+        }
+    }
+}
+
+/// Whether `doc_id` was last observed with `Workspace.AuthorityMode == Server`.
+pub fn doc_id_server_authority(doc_id: u64) -> bool {
+    server_authority_docs()
+        .lock()
+        .is_ok_and(|set| set.contains(&doc_id))
+}
+
+/// Whether `Workspace.AuthorityMode` is set to `Enum.AuthorityMode.Server` (`Enum(0)`).
+pub fn workspace_server_authority(d: &Document) -> bool {
+    let enabled = d.workspace().is_some_and(|ws| {
+        matches!(
+            d.prop(ws, "AuthorityMode"),
+            Some(Variant::Enum(e)) if e.to_u32() == 0
+        )
+    });
+    sync_doc_server_authority(d.id, enabled);
+    enabled
 }
 
 fn limbo_dom() -> WeakDom {
@@ -7339,5 +7408,36 @@ mod binary_salvage_tests {
             assert_eq!(loaded_grad.properties.get(&ustr("Rotation")), Some(&Variant::Float32(45.0)));
             assert_eq!(loaded_grad.properties.get(&ustr("Enabled")), Some(&Variant::Bool(false)));
         }
+    }
+
+    #[test]
+    fn authority_mode_enum_and_workspace_helper() {
+        assert_eq!(enum_item_by_name("AuthorityMode", "Server"), Some(("Server", 0)));
+        assert_eq!(enum_item_by_name("AuthorityMode", "Automatic"), Some(("Automatic", 1)));
+        assert_eq!(enum_item_by_name("AuthorityMode", "Bogus"), None);
+        assert_eq!(enum_item_name("AuthorityMode", 0).as_deref(), Some("Server"));
+        assert_eq!(enum_item_name("AuthorityMode", 1).as_deref(), Some("Automatic"));
+        assert_eq!(enum_item_name("AuthorityMode", 2), None);
+
+        let mut doc = Document::new_place();
+        assert!(!workspace_server_authority(&doc));
+        assert!(!doc_id_server_authority(doc.id));
+
+        let ws = doc.workspace().expect("Workspace");
+        doc.set_props(
+            "Enable Server Authority",
+            vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(0)))],
+            None,
+        );
+        assert!(workspace_server_authority(&doc));
+        assert!(doc_id_server_authority(doc.id));
+
+        doc.set_props(
+            "Disable Server Authority",
+            vec![(ws, ustr("AuthorityMode"), Variant::Enum(Enum::from_u32(1)))],
+            None,
+        );
+        assert!(!workspace_server_authority(&doc));
+        assert!(!doc_id_server_authority(doc.id));
     }
 }

@@ -1402,6 +1402,10 @@ pub struct Physics {
     /// the joints made for them (physics_joints.rs).
     joint_cons: HashSet<Ref>,
     live_joints: HashMap<Ref, joints::LiveJoint>,
+    /// Whether `sv.contacts.no_collide` needs rebuilding in `apply_joints`.
+    pub(super) no_collide_dirty: bool,
+    /// Last `(dyn_version, bodies.len(), colliders.len(), seat_sig)` used for `no_collide`.
+    pub(super) no_collide_sig: (u64, usize, usize, u64),
     /// The fixed body anchored constraint ends hang on.
     ground: Option<rp::RigidBodyHandle>,
     /// Bodies that carry mover forces from the last step (reset each step).
@@ -1638,6 +1642,8 @@ impl Physics {
             ropes: HashSet::default(),
             joint_cons: HashSet::default(),
             live_joints: HashMap::default(),
+            no_collide_dirty: true,
+            no_collide_sig: (0, 0, 0, 0),
             ground: None,
             pushed: HashSet::default(),
             pushed_last: HashMap::default(),
@@ -1730,6 +1736,7 @@ impl Physics {
         self.ropes.clear();
         self.joint_cons.clear();
         self.live_joints.clear();
+        self.no_collide_dirty = true;
         self.vehicle_seats.clear();
         self.ground = None;
         self.pushed.clear();
@@ -1865,6 +1872,7 @@ impl Physics {
             sv.support_changed(pb.collider);
         }
         self.world.remove_collider(pb.collider);
+        self.no_collide_dirty = true;
         if let Some(id) = pb.asm {
             self.dyn_version += 1;
             if let Some(a) = self.asms.get_mut(&id) {
@@ -2004,6 +2012,7 @@ impl Physics {
                 let c = self
                     .world
                     .insert_collider(b.position(pose(xf) * offset), None);
+                self.no_collide_dirty = true;
                 self.register_collider(c, *r);
                 if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                     sv.note_collider(c, *r, co.shape());
@@ -2135,6 +2144,7 @@ impl Physics {
             let c = self
                 .world
                 .insert_collider(b.position(local * offset), Some(body));
+            self.no_collide_dirty = true;
             self.register_collider(c, *r);
             if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                 sv.note_collider(c, *r, co.shape());
@@ -2475,6 +2485,12 @@ impl Physics {
                         terrain = true;
                     }
                     if structural(name.as_str()) {
+                        if matches!(name.as_str(), "Enabled" | "Part0" | "Part1")
+                            && (self.joint_cons.contains(&r)
+                                || doc.class_of(r).is_some_and(|c| c == "NoCollisionConstraint"))
+                        {
+                            self.no_collide_dirty = true;
+                        }
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
@@ -2579,7 +2595,12 @@ impl Physics {
         if class.is_some_and(|c| c == "RopeConstraint" || c == "RodConstraint") {
             self.ropes.insert(r);
         } else if class.is_some_and(|c| joints::is_joint_constraint(&c)) {
+            if class.is_some_and(|c| c == "NoCollisionConstraint") {
+                self.no_collide_dirty = true;
+            }
             self.joint_cons.insert(r);
+        } else if class.is_none() && self.joint_cons.contains(&r) {
+            self.no_collide_dirty = true;
         }
         if self.movers.contains_key(&r) || class.is_some_and(|c| is_mover_class(&c)) {
             movers.insert(r);
@@ -4972,14 +4993,15 @@ impl Physics {
             st.spin.clear();
             for a in self.asms.values() {
                 let Some(b) = self.world.bodies.get(a.body) else { continue };
-                if !b.is_dynamic() {
+                if !b.is_dynamic() || b.is_sleeping() {
                     continue;
                 }
-                if !b.is_sleeping() {
-                    st.awake_assemblies += 1;
-                    st.awake_parts += a.parts.len();
-                }
+                st.awake_assemblies += 1;
+                st.awake_parts += a.parts.len();
                 let w = gv(b.angvel());
+                if w.length_squared() < 1e-10 {
+                    continue;
+                }
                 let com = gv(b.center_of_mass());
                 for r in &a.parts {
                     st.spin.insert(*r, (w, com));
@@ -4994,7 +5016,13 @@ impl Physics {
                 }
                 st.awake_assemblies += 1;
                 st.awake_parts += h.parts.len();
+                if b.is_sleeping() {
+                    continue;
+                }
                 let w = gv(b.angvel());
+                if w.length_squared() < 1e-10 {
+                    continue;
+                }
                 let com = gv(b.center_of_mass());
                 for p in &h.parts {
                     st.spin.insert(p.part, (w, com));

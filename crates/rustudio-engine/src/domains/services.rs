@@ -438,6 +438,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Flush", "LocalStorageService"),
     ("WhenLoaded", "LocalStorageService"),
     ("BindToSimulation", "RunService"),
+    ("UnbindFromSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
@@ -932,7 +933,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- RunService
-        ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
+        ("RunService", "BindToSimulation" | "UnbindFromSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
             // Nothing is predicted: the server is authoritative over all of
             // its instances; a client predicts nothing either (Studio's edit
@@ -3074,6 +3075,87 @@ mod offline_data_model_tests {
                 end)
                 assert(not ok_oc and string.find(tostring(err_oc), "HttpError: Aborted", 1, true),
                     "Open Cloud URL should pass domain check and reach method validation, got: " .. tostring(err_oc))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        runtime.leave();
+    }
+
+    #[test]
+    fn run_service_named_bind_and_unbind_simulation() {
+        let doc = Document::new_place();
+        let runtime = Runtime::new().unwrap();
+        runtime.enter(World::new(doc.clone_for_play("SimBind".into()), RunMode::Play));
+        runtime.bind_globals().unwrap();
+        runtime
+            .lua
+            .load(
+                r#"
+                local RunService = game:GetService("RunService")
+                _G.log = {}
+
+                -- Legacy signature: BindToSimulation(fn, freq?, priority?)
+                local legacy_conn = RunService:BindToSimulation(function(dt)
+                    table.insert(_G.log, "legacy")
+                end, Enum.StepFrequency.Hz60, 300)
+                assert(legacy_conn and legacy_conn.Connected)
+
+                -- Named signature: BindToSimulation(name, priority, fn)
+                local first_conn = RunService:BindToSimulation("HeroSim", 200, function(dt)
+                    table.insert(_G.log, "first")
+                end)
+                assert(first_conn and first_conn.Connected)
+
+                -- Replacing a prior bind with the same name disconnects the old connection
+                local second_conn = RunService:BindToSimulation("HeroSim", 100, function(dt)
+                    table.insert(_G.log, "second")
+                end)
+                assert(not first_conn.Connected, "re-binding same name should disconnect prior bind")
+                assert(second_conn and second_conn.Connected)
+                _G.second_conn = second_conn
+                _G.legacy_conn = legacy_conn
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let rs = {
+            let w = runtime.world_mut().unwrap();
+            let d = w.d();
+            d.find_child(d.dom.root_ref(), "RunService").unwrap()
+        };
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
+
+        runtime
+            .lua
+            .load(
+                r#"
+                assert(#_G.log == 2 and _G.log[1] == "second" and _G.log[2] == "legacy",
+                    "expected priority-ordered [second, legacy], got: " .. table.concat(_G.log, ","))
+                _G.log = {}
+
+                local RunService = game:GetService("RunService")
+                RunService:UnbindFromSimulation("HeroSim")
+                assert(not _G.second_conn.Connected, "UnbindFromSimulation must disconnect matching bind")
+                -- Unbinding a missing name is a safe no-op
+                RunService:UnbindFromSimulation("DoesNotExist")
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        runtime.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 30.0)]);
+        runtime.step(1.0 / 30.0);
+
+        runtime
+            .lua
+            .load(
+                r#"
+                assert(#_G.log == 1 and _G.log[1] == "legacy",
+                    "only legacy bind should run after UnbindFromSimulation, got: " .. table.concat(_G.log, ","))
+                _G.legacy_conn:Disconnect()
                 "#,
             )
             .exec()

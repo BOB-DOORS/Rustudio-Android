@@ -2137,6 +2137,12 @@ pub mod perf {
             X::Vector2int16(_) => 5,
             X::Vector3int16(_) => 7,
             X::Axes(_) | X::Faces(_) => 5,
+            X::Content(c) => c.0.as_uri().map_or(0, str::len) as u64 + 4,
+            X::Region3int16(_) => 13,
+            X::NumberSequenceKeypoint(_) => 13,
+            X::ColorSequenceKeypoint(_) => 17,
+            X::FloatCurveKey(_) => 21,
+            X::Enum(e) => e.0.len() as u64 + 4,
         }
     }
 

@@ -2307,8 +2307,11 @@ impl Game {
             return;
         }
         let saved_loaded = self.play.as_ref().map(|p| p.loaded_client).unwrap_or(0);
+        let no_backlog = self.play.as_ref().is_some_and(|s| {
+            s.map.backlog() == 0 && s.clients.iter().flatten().all(|c| c.map.backlog() == 0)
+        });
         for _ in 0..2 {
-            // Client -> Server: drain each client's outbox with its own player ref and RepMap.
+            let mut ran_server_remote = false;
             for idx in 0..n_clients {
                 if let Some(s) = self.play.as_mut() {
                     s.swap_loaded_client(idx);
@@ -2338,6 +2341,7 @@ impl Game {
                     }
                 }
                 if !to_server.is_empty() {
+                    ran_server_remote = true;
                     self.with_side(Side::Server, |rt, _, map| {
                         let m: &RepMap = map;
                         let c2s = |c: Ref| m.c2s.get(&c).copied();
@@ -2364,7 +2368,8 @@ impl Game {
                                     &c2s,
                                 ),
                                 RemoteKind::Invoke(id) => {
-                                    rt.serve_invoke(remote, player, id, &msg.args, &c2s)
+                                    let server_id = ((idx as u64) << 32) | (id & 0xffff_ffff);
+                                    rt.serve_invoke(remote, player, server_id, &msg.args, &c2s)
                                 }
                                 RemoteKind::Reply(..) => {}
                             }
@@ -2373,8 +2378,11 @@ impl Game {
                     });
                 }
             }
-            self.replicate();
-            // Server -> Clients: route unicast (Some(player)) vs broadcast (None).
+            if ran_server_remote && no_backlog {
+                self.replicate_now();
+            } else {
+                self.replicate();
+            }
             let server_outbox = self
                 .server_world()
                 .map(|w| std::mem::take(&mut w.outbox))
@@ -2432,7 +2440,9 @@ impl Game {
                                     rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
                                 }
                             }
-                            RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                            RemoteKind::Reply(id, ok) => {
+                                rt.finish_invoke(id & 0xffff_ffff, ok, &msg.args, &s2c)
+                            }
                             RemoteKind::Invoke(id) => {
                                 if let Some(remote) = m.s2c.get(&msg.inst).copied() {
                                     rt.serve_client_invoke(remote, id, &msg.args, &s2c);
@@ -2732,10 +2742,23 @@ impl Game {
                 self.info(format!("Game animation clips: {}", clips.join(", ")));
             }
         }
-        if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
-            inst.properties.insert(ustr("Character"), Variant::Ref(m));
+        let char_set = self
+            .with_side(Side::Server, |rt, _, _| {
+                rt.apply_prop(player, "Character", Variant::Ref(m));
+                if let Some(mut w) = rt.world_mut() {
+                    let world = &mut *w;
+                    if let Some(d) = world.doc.as_ref() {
+                        world.to_start.retain(|r| !d.is_ancestor(m, *r));
+                    }
+                }
+            })
+            .is_some();
+        if !char_set {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
+                inst.properties.insert(ustr("Character"), Variant::Ref(m));
+            }
+            self.doc.mark_prop(player, ustr("Character"));
         }
-        self.doc.mark_prop(player, ustr("Character"));
         self.doc.mark_tree(m);
         let humanoid = self
             .doc
@@ -2822,13 +2845,15 @@ impl Game {
 
         // Publish the rig and Character ref before spawn callbacks can add children
         // to the rig. Such children follow the rig into the client replica.
+        if let Some(w) = self.server_world() {
+            w.rep.retain(|op| !matches!(op, RepOp::Prop(r, n) if *r == player && n == "Character"));
+        }
         self.record(RepOp::Parent(m));
         self.record(RepOp::Prop(player, "Character".into()));
         let server_scripts = self.server_scripts(Some(m));
         let spawned = self.doc.dom.descendants_of(m).map(|i| i.referent()).collect();
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(player, "CharacterAdded", vec![rt.inst(m)]);
-            rt.notify_prop(player, "Character");
             rt.notify_parent(m, Ref::none(), ws, spawned);
             rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
             rt.dispatch();
@@ -3205,12 +3230,26 @@ impl Game {
                             .then(|| (c, rig::studio_collides(&i.name, rig_type)))
                     })
                     .collect();
-                for (c, on) in body {
-                    if self.doc.prop(c, "CanCollide") != Some(Variant::Bool(on)) {
-                        if let Some(i) = self.doc.dom.get_by_ref_mut(c) {
-                            i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
+                let changed_body: Vec<(Ref, bool)> = body
+                    .into_iter()
+                    .filter(|&(c, on)| self.doc.prop(c, "CanCollide") != Some(Variant::Bool(on)))
+                    .collect();
+                if !changed_body.is_empty() {
+                    let set = self
+                        .with_side(Side::Server, |rt, _, _| {
+                            for &(c, on) in &changed_body {
+                                rt.apply_prop(c, "CanCollide", Variant::Bool(on));
+                            }
+                            rt.dispatch();
+                        })
+                        .is_some();
+                    for (c, on) in changed_body {
+                        if !set {
+                            if let Some(i) = self.doc.dom.get_by_ref_mut(c) {
+                                i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
+                            }
+                            self.doc.mark_prop(c, ustr("CanCollide"));
                         }
-                        self.doc.mark_prop(c, ustr("CanCollide"));
                         self.record(RepOp::Prop(c, "CanCollide".into()));
                     }
                 }
@@ -8118,5 +8157,184 @@ mod multi_client_and_authority_tests {
 
         game.stop_play(&mut ());
         assert!(!game.play_server_authority());
+    }
+
+    #[test]
+    fn remote_event_part_property_change_replicates_and_fires_client_signals() {
+        let mut d = rustudio_core::doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let rs = d.find_child(root, "ReplicatedStorage").unwrap();
+        d.dom.insert(
+            rs,
+            rbx_dom_weak::InstanceBuilder::new("RemoteEvent").with_name("MutatePart"),
+        );
+        let ws = d.workspace().unwrap();
+        d.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("TargetPart")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, 5.0, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    )),
+                ),
+        );
+
+        let mut game = Game::new(None);
+        game.doc = d;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        tick(&mut game, 6);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                game:GetService("ReplicatedStorage").MutatePart.OnServerEvent:Connect(function(_plr, part, color)
+                    part.BrickColor = color
+                    part.Position = Vector3.new(12, 24, 36)
+                end)
+                "#,
+            ),
+            None
+        );
+
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local part = workspace:WaitForChild("TargetPart")
+                _G.sig_bc = false
+                _G.sig_col = false
+                _G.sig_pos = false
+                part:GetPropertyChangedSignal("BrickColor"):Connect(function()
+                    _G.sig_bc = true
+                end)
+                part:GetPropertyChangedSignal("Color"):Connect(function()
+                    _G.sig_col = true
+                end)
+                part:GetPropertyChangedSignal("Position"):Connect(function()
+                    _G.sig_pos = true
+                end)
+                game:GetService("ReplicatedStorage").MutatePart:FireServer(part, BrickColor.new("Bright red"))
+                "#,
+            ),
+            None
+        );
+
+        tick(&mut game, 1);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local part = workspace.TargetPart
+                local expected_bc = BrickColor.new("Bright red")
+                local expected_col = expected_bc.Color
+                assert(part.BrickColor == expected_bc, "BrickColor mismatch: " .. tostring(part.BrickColor))
+                assert(
+                    math.abs(part.Color.R - expected_col.R) < 0.02
+                        and math.abs(part.Color.G - expected_col.G) < 0.02
+                        and math.abs(part.Color.B - expected_col.B) < 0.02,
+                    "Color mismatch: " .. tostring(part.Color)
+                )
+                assert(
+                    (part.CFrame.Position - Vector3.new(12, 24, 36)).Magnitude < 0.01,
+                    "CFrame position mismatch: " .. tostring(part.CFrame.Position)
+                )
+                assert(_G.sig_bc == true, "BrickColor signal did not fire")
+                assert(_G.sig_col == true, "Color signal did not fire")
+                assert(_G.sig_pos == true, "Position signal did not fire")
+                "#,
+            ),
+            None
+        );
+
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn multi_client_remote_function_invoke_server_isolates_replies() {
+        let mut d = rustudio_core::doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let rs = d.find_child(root, "ReplicatedStorage").unwrap();
+        d.dom.insert(
+            rs,
+            rbx_dom_weak::InstanceBuilder::new("RemoteFunction").with_name("EchoRF"),
+        );
+
+        let mut game = Game::new(None);
+        game.doc = d;
+        game.start_play_with_clients(RunMode::Play, &mut (), false, None, 2);
+        tick(&mut game, 6);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                game:GetService("ReplicatedStorage").EchoRF.OnServerInvoke = function(plr, tag)
+                    task.wait(0.02)
+                    return plr.Name .. ":" .. tostring(tag)
+                end
+                "#,
+            ),
+            None
+        );
+
+        game.show_play_target(PlayViewTarget::Client(0), &mut ());
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                _G.rf_reply = nil
+                task.spawn(function()
+                    _G.rf_reply = game:GetService("ReplicatedStorage").EchoRF:InvokeServer("c1")
+                end)
+                "#,
+            ),
+            None
+        );
+
+        game.show_play_target(PlayViewTarget::Client(1), &mut ());
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                _G.rf_reply = nil
+                task.spawn(function()
+                    _G.rf_reply = game:GetService("ReplicatedStorage").EchoRF:InvokeServer("c2")
+                end)
+                "#,
+            ),
+            None
+        );
+
+        tick(&mut game, 10);
+
+        game.show_play_target(PlayViewTarget::Client(0), &mut ());
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                assert(_G.rf_reply == "Player1:c1", "Client 1 got wrong reply: " .. tostring(_G.rf_reply))
+                "#,
+            ),
+            None
+        );
+
+        game.show_play_target(PlayViewTarget::Client(1), &mut ());
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                assert(_G.rf_reply == "Player2:c2", "Client 2 got wrong reply: " .. tostring(_G.rf_reply))
+                "#,
+            ),
+            None
+        );
+
+        game.stop_play(&mut ());
     }
 }

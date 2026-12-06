@@ -546,12 +546,24 @@ impl Game {
                 }
             }
         }
-        for humanoid in jump_spent {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+        if !jump_spent.is_empty() {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    for &humanoid in &jump_spent {
+                        rt.apply_prop(humanoid, "Jump", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            for humanoid in jump_spent {
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("Jump"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(humanoid, ustr("Jump"));
+                }
+                self.record(RepOp::Prop(humanoid, "Jump".into()));
             }
-            self.doc.mark_prop(humanoid, ustr("Jump"));
-            self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
     }
 
@@ -752,10 +764,19 @@ impl Game {
             s.write_pose_all_clients(&pose);
             rig::write_pose(&mut self.doc, &pose, None);
             if let Some(m) = floor_changed {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                    inst.properties.insert(ustr("FloorMaterial"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m)));
+                let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
+                let set = self
+                    .with_side(Side::Server, |rt, _, _| {
+                        rt.apply_prop(humanoid, "FloorMaterial", v.clone());
+                        rt.dispatch();
+                    })
+                    .is_some();
+                if !set {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                        inst.properties.insert(ustr("FloorMaterial"), v);
+                    }
+                    self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
                 }
-                self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
                 self.record(RepOp::Prop(humanoid, "FloorMaterial".into()));
             }
             // Fell out of the world: Studio destroys what falls past

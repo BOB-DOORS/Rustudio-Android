@@ -4222,6 +4222,9 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
     if class == "ScrollingFrame" {
         w.scroll_seen.entry(r).or_insert(([0.0; 2], [0.0; 2]));
     }
+    if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+        w.text_seen.entry(r).or_insert(([0.0; 2], false));
+    }
 }
 
 /// Computes a ScrollingFrame's `(AbsoluteCanvasSize, AbsoluteWindowSize)` to
@@ -4945,6 +4948,50 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             }
         }
 
+        let text_objs: Vec<Ref> = w
+            .gui_listening
+            .iter()
+            .copied()
+            .filter(|r| {
+                matches!(
+                    w.d().class_of(*r).as_deref(),
+                    Some("TextLabel" | "TextButton" | "TextBox")
+                )
+            })
+            .collect();
+        for r in text_objs {
+            if w.text_seen
+                .get(&r)
+                .is_some_and(|&(tb, fits)| tb == [0.0; 2] && !fits)
+                && layer_collector(&w, r).is_none()
+            {
+                continue;
+            }
+            let now = if let Some(b) = w.input.gui_layout.get(&r).copied() {
+                if let Some(tb) = b.text {
+                    (tb, b.text_fits)
+                } else {
+                    let ab = abs_now(&mut w, r);
+                    let tb = crate::gui::text_bounds_now(w.d(), r, ab.size, 1.0).unwrap_or([0.0; 2]);
+                    let fits = tb[0] <= ab.size[0] + 0.5 && tb[1] <= ab.size[1] + 0.5;
+                    (tb, fits)
+                }
+            } else {
+                let ab = abs_now(&mut w, r);
+                let tb = crate::gui::text_bounds_now(w.d(), r, ab.size, 1.0).unwrap_or([0.0; 2]);
+                let fits = tb[0] <= ab.size[0] + 0.5 && tb[1] <= ab.size[1] + 0.5;
+                (tb, fits)
+            };
+            if let Some(old) = w.text_seen.insert(r, now) {
+                if old.0 != now.0 {
+                    fires.push((r, "TextBounds"));
+                }
+                if old.1 != now.1 {
+                    fires.push((r, "TextFits"));
+                }
+            }
+        }
+
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || roots.contains(r) || w.layout_content.get(r)
@@ -4970,6 +5017,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         if w.scroll_seen.len() > w.listening.len() {
             let World { scroll_seen, listening, .. } = &mut *w;
             scroll_seen.retain(|r, _| listening.contains(r));
+        }
+        if w.text_seen.len() > w.listening.len() {
+            let World { text_seen, listening, .. } = &mut *w;
+            text_seen.retain(|r, _| listening.contains(r));
         }
         for (r, name) in &fires {
             let pname = Value::String(lua.create_string(name)?);

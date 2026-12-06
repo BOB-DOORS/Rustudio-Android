@@ -128,6 +128,12 @@ pub enum Xfer {
     Vector3int16(LVector3int16),
     Axes(LAxes),
     Faces(LFaces),
+    Content(editable::LContent),
+    Region3int16(LRegion3int16),
+    NumberSequenceKeypoint(LNumberSequenceKeypoint),
+    ColorSequenceKeypoint(LColorSequenceKeypoint),
+    FloatCurveKey(LFloatCurveKey),
+    Enum(LEnum),
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +282,7 @@ pub struct World {
     /// with.
     pub abs_seen: HashMap<Ref, ext::AbsBox>,
     pub scroll_seen: HashMap<Ref, ([f32; 2], [f32; 2])>,
+    pub text_seen: HashMap<Ref, ([f32; 2], bool)>,
     pub viewport_seen: Option<[f32; 2]>,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
@@ -864,6 +871,7 @@ impl World {
             class_watches: Vec::new(),
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
+            text_seen: HashMap::new(),
             viewport_seen: None,
             gui_listening: Default::default(),
             layout_listening: Default::default(),
@@ -2052,7 +2060,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
                 },
             };
             Got::Position(pos)
-        } else if !rt.plain {
+        } else if !rt.plain || matches!(key, "BackgroundColor" | "BorderColor" | "TextColor") {
             Got::Full(i.parent())
         } else {
             match rt.special {
@@ -2531,7 +2539,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         crate::lua_bridge::plain_write(lua, class, canon);
     }
     let no_dispatch = w.now.is_empty();
-    if instance.properties.get(&info.canon) == Some(&value) {
+    if instance.properties.get(&info.canon).is_some_and(|old| variants_equal(old, &value)) {
         return Some(Ok(no_dispatch));
     }
     // A part's CFrame carries its assembly (carry_assembly, after the store).
@@ -2550,6 +2558,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
     let mut w = w;
     if quiet && w.mode != RunMode::Edit && class_u != "ScreenGui"
         && canon != "CanvasPosition"
+        && canon != "TextScaled"
         && !joint_pose_property(class, canon) && store_in_place(&mut w, r, info.canon, &value)
     {
         if carry.is_some() {
@@ -2653,6 +2662,23 @@ fn index_routed(
             return signal(lua, r, key);
         }
         Disp::Other => {}
+    }
+    let gui_brick_src = match key {
+        "BackgroundColor" if doc::is_a(class, "GuiObject") => Some("BackgroundColor3"),
+        "BorderColor" if doc::is_a(class, "GuiObject") => Some("BorderColor3"),
+        "TextColor" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => Some("TextColor3"),
+        _ => None,
+    };
+    if let Some(src) = gui_brick_src {
+        let rgb = match world(lua)?.d().prop(r, src) {
+            Some(Variant::Color3(c)) => {
+                let u = pack_color3uint8(c);
+                [u.r, u.g, u.b]
+            }
+            Some(Variant::Color3uint8(u)) => [u.r, u.g, u.b],
+            _ => [163, 162, 165],
+        };
+        return Ok(Value::UserData(lua.create_userdata(LBrickColor(nearest_brick(rgb)))?));
     }
     // Only the handlers that can answer this member (runtime_routes.rs).
     if rt.domains != 0 || domains::route_check_on() {
@@ -3599,9 +3625,17 @@ pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Res
     store_prop_key(lua, r, ustr(name), v)
 }
 
-/// `store_prop` by an interned name.
+fn variants_equal(a: &Variant, b: &Variant) -> bool {
+    match (a, b) {
+        (Variant::Color3(c), Variant::Color3uint8(u))
+        | (Variant::Color3uint8(u), Variant::Color3(c)) => pack_color3uint8(*c) == *u,
+        _ => a == b,
+    }
+}
+
 fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
-    store_prop_in_world(lua, world(lua)?, r, key, v)
+    store_prop_in_world(lua, world(lua)?, r, key, v)?;
+    Ok(())
 }
 
 fn store_prop_in_world(
@@ -3610,7 +3644,7 @@ fn store_prop_in_world(
     r: Ref,
     key: rbx_dom_weak::Ustr,
     v: Variant,
-) -> mlua::Result<()> {
+) -> mlua::Result<bool> {
     let name = key.as_str();
     if name == "Contents" {
         domains::players_chat::loc::bump_contents_gen();
@@ -3678,20 +3712,17 @@ fn store_prop_in_world(
             }
         }
     }
-    let changed = {
+    let mut extra: Vec<&'static str> = Vec::new();
+    let (class_u, old_stored) = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
         };
+        let class_u = inst.class;
         let old = inst.properties.insert(key, v.clone());
-        let unset = old.is_none();
-        if let Some((twin, tv)) = doc::screen_insets_twin(inst.class.as_str(), name, &v) {
+        if let Some((twin, tv)) = doc::screen_insets_twin(class_u.as_str(), name, &v) {
             inst.properties.insert(ustr(twin), tv);
+            extra.push(twin);
         }
-        // A legacy asset id and its Content twin are one property in Roblox
-        // (Texture / TextureContent …): keep the twin in step, or readers that
-        // take the twin first see a stale value or the class default (every
-        // Place A Vfx emitter, made with Instance.new and then given Texture, drew
-        // the default sparkle from TextureContent's default).
         if let Some(twin) = doc::content_twin(name) {
             let uri = rustudio_render::scene::content_string(Some(v.clone())).unwrap_or_default();
             let c = if uri.is_empty() {
@@ -3700,12 +3731,20 @@ fn store_prop_in_world(
                 rbx_dom_weak::types::Content::from_uri(uri)
             };
             inst.properties.insert(ustr(twin), Variant::Content(c));
+            extra.push(twin);
         } else if name.ends_with("Content") {
             for legacy in doc::content_legacy_names(name) {
                 inst.properties.remove(&ustr(legacy));
+                if doc::has_prop(class_u.as_str(), legacy) {
+                    extra.push(legacy);
+                }
             }
         }
-        (old.as_ref() != Some(&v), unset)
+        if name == "Disabled" && matches!(class_u.as_str(), "Script" | "LocalScript") {
+            inst.properties.remove(&ustr("Enabled"));
+            extra.push("Enabled");
+        }
+        (class_u, old)
     };
     let target = match &v {
         Variant::Ref(target) if target.is_some() => Some(*target),
@@ -3724,53 +3763,108 @@ fn store_prop_in_world(
         w.prop_ref_edges.entry(r).or_default().push((key, target));
         *w.prop_ref_counts.entry(target).or_insert(0) += 1;
     }
-    // A property never set reads its default: writing that same value
-    // changes nothing and fires nothing (Studio: Anchored = false on a new
-    // Part fires no Changed, captures/misc2.txt).
-    let changed = match changed {
-        (true, true) => {
-            let d = w.d();
-            let class = d.class_of(r);
-            let dflt = class.and_then(|c| doc::studio_default(c.as_str(), name).or_else(|| {
-                let db = doc::db();
-                db.classes.get(c.as_str()).and_then(|cd| db.find_default_property(cd, name).cloned())
-            }));
-            dflt.as_ref() != Some(&v)
-        }
-        (c, _) => c,
-    };
+    let class_str = class_u.as_str();
+    let old_val = old_stored.or_else(|| doc::class_default(class_str, name));
+    let changed = !old_val.as_ref().is_some_and(|o| variants_equal(o, &v));
     if let Some(before) = before {
         note_prop_changes(&mut w, r, &before);
     }
     if changed {
         w.dm().mark_prop(r, key);
-        // (The record only when a peer takes it: no name copied per write
-        // on a client or in Edit.)
         if w.side == Side::Server && w.has_peer {
             w.record(RepOp::Prop(r, name.to_string()));
         }
-        if matches!(name, "Part0" | "Part1" | "Enabled") && w.d().class_of(r).is_some_and(|c| c == "WeldConstraint") {
+        if matches!(name, "Part0" | "Part1" | "Enabled") && class_str == "WeldConstraint" {
             weld_rejoined(&mut w, r);
         }
-        if w.mode != RunMode::Edit && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
-            && w.d().class_of(r).is_some_and(|class| joint_pose_property(class.as_str(), name))
+        if w.mode != RunMode::Edit
+            && matches!(name, "Anchored" | "C0" | "C1" | "Enabled" | "Part0" | "Part1")
+            && joint_pose_property(class_str, name)
         {
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
             apply_assembly_pose(&mut w, moves);
         }
-        // (Physics sees the change through the document's marks.)
-        // A part's Size changes its mass: Studio fires Changed for Size,
-        // then AssemblyMass, then Mass (checks/plugins/services/captures/
-        // misc2.txt `part.size.changed`).
-        let class = if name == "Size" || name == "Value" { w.d().class_of(r) } else { None };
-        let mass_changed = name == "Size" && class.is_some_and(|c| doc::is_a(&c, "BasePart"));
-        // Nobody listening to this instance or to game.ItemChanged
-        // (services' on_fire), telemetry off: both fires below would do nothing.
-        if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
-            return Ok(());
+        if name == "TextScaled"
+            && matches!(v, Variant::Bool(true))
+            && matches!(class_str, "TextLabel" | "TextButton" | "TextBox")
+            && !matches!(w.d().prop(r, "TextWrapped"), Some(Variant::Bool(true)))
+        {
+            let wrapped_key = ustr("TextWrapped");
+            if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                inst.properties.insert(wrapped_key, Variant::Bool(true));
+            }
+            w.dm().mark_prop(r, wrapped_key);
+            if w.side == Side::Server && w.has_peer {
+                w.record(RepOp::Prop(r, "TextWrapped".to_string()));
+            }
+            extra.push("TextWrapped");
         }
-        // Changed's argument: the property name, or a ValueBase's new value.
-        let value_changed = name == "Value" && class.is_some_and(|c| doc::is_a(&c, "ValueBase"));
+        if doc::is_a(class_str, "BasePart") {
+            match name {
+                "Size" => {
+                    extra.push("AssemblyMass");
+                    extra.push("Mass");
+                }
+                "Color" => extra.push("BrickColor"),
+                "CFrame" => {
+                    if let Variant::CFrame(new_cf) = &v {
+                        let old_cf = match old_val.as_ref() {
+                            Some(Variant::CFrame(cf)) => Some(*cf),
+                            _ => None,
+                        };
+                        if old_cf.is_none_or(|o| o.position != new_cf.position) {
+                            extra.push("Position");
+                        }
+                        if old_cf.is_none_or(|o| o.orientation != new_cf.orientation) {
+                            extra.push("Orientation");
+                            extra.push("Rotation");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if name == "CFrame" && doc::is_a(class_str, "Attachment") {
+            extra.extend_from_slice(&[
+                "Position",
+                "Orientation",
+                "Rotation",
+                "Axis",
+                "SecondaryAxis",
+                "WorldCFrame",
+                "WorldPosition",
+                "WorldOrientation",
+                "WorldAxis",
+                "WorldSecondaryAxis",
+            ]);
+        }
+        if doc::is_a(class_str, "GuiObject") {
+            match name {
+                "BackgroundColor3" => extra.push("BackgroundColor"),
+                "BorderColor3" => extra.push("BorderColor"),
+                "BackgroundTransparency" => extra.push("Transparency"),
+                _ => {}
+            }
+        }
+        if matches!(class_str, "TextLabel" | "TextButton" | "TextBox") {
+            match name {
+                "TextColor3" => extra.push("TextColor"),
+                "TextSize" => extra.push("FontSize"),
+                "Text" | "RichText" => extra.push("ContentText"),
+                _ => {}
+            }
+        }
+        if doc::is_a(class_str, "Sound") {
+            match name {
+                "Playing" => extra.push("IsPlaying"),
+                "RollOffMaxDistance" => extra.push("MaxDistance"),
+                _ => {}
+            }
+        }
+        if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+            return Ok(true);
+        }
+        let value_changed = name == "Value" && doc::is_a(class_str, "ValueBase");
         drop(w);
         let pname = if value_changed {
             variant_to_lua(lua, &v, None)?
@@ -3780,14 +3874,12 @@ fn store_prop_in_world(
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![pname]);
         w.fire(r, &format!("Changed:{name}"), vec![]);
-        if mass_changed {
-            for k in ["AssemblyMass", "Mass"] {
-                w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
-                w.fire(r, &format!("Changed:{k}"), vec![]);
-            }
+        for k in extra {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
+            w.fire(r, &format!("Changed:{k}"), vec![]);
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Changed(key) and Changed:key on `r` for a property set through another
@@ -4013,6 +4105,19 @@ fn newindex_routed(
             .ok_or_else(|| rt_err(&format!("Invalid value \"{name}\" for enum FontSize")))?;
         return newindex(lua, r, "TextSize", Value::Number(px));
     }
+    let gui_brick_dst = match key {
+        "BackgroundColor" if doc::is_a(class, "GuiObject") => Some("BackgroundColor3"),
+        "BorderColor" if doc::is_a(class, "GuiObject") => Some("BorderColor3"),
+        "TextColor" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => Some("TextColor3"),
+        _ => None,
+    };
+    if let Some(dst) = gui_brick_dst {
+        let b = opt_ud::<LBrickColor>(&value)
+            .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
+        let u = b.0.to_color3uint8();
+        let c = Color3::new(u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0);
+        return store_prop(lua, r, dst, Variant::Color3(c));
+    }
     // Player.Character = model (a server script, Play): Roblox treats it as
     // a spawn — the old character's CharacterRemoving, then it goes, Changed,
     // CharacterAdded for the new one on both sides, the camera and the
@@ -4116,14 +4221,6 @@ fn newindex_routed(
             if !on {
                 stop_script(lua, r);
             }
-            {
-                let mut w = world(lua)?;
-                if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-                    i.properties.remove(&ustr("Enabled"));
-                }
-                w.fire(r, "Changed", vec![Value::String(lua.create_string("Enabled")?)]);
-                w.fire(r, "Changed:Enabled", vec![]);
-            }
             if on {
                 start_if_enabled(lua, r)?;
             }
@@ -4141,7 +4238,7 @@ fn newindex_routed(
             _ => glam::Mat3::IDENTITY,
         };
         store_prop(lua, r, "CFrame", Variant::CFrame(Xform { pos: v, rot }.to_cframe()))?;
-        return fire_changed(lua, r, key);
+        return Ok(());
     }
     if rt.set_attachment {
         let (local, part) = attachment_frames(lua, r)?;
@@ -4208,7 +4305,7 @@ fn newindex_routed(
             }
         };
         store_prop(lua, r, "CFrame", Variant::CFrame(new_local.to_cframe()))?;
-        return fire_changed(lua, r, key);
+        return Ok(());
     }
     if rt.set_part {
         match key {
@@ -4235,20 +4332,26 @@ fn newindex_routed(
                     Xform::from_orientation_deg(xf.pos, v.0)
                 };
                 store_prop(lua, r, "CFrame", Variant::CFrame(nx.to_cframe()))?;
-                return fire_changed(lua, r, key);
+                return Ok(());
             }
             "BrickColor" => {
                 let b = opt_ud::<LBrickColor>(&value)
                     .ok_or_else(|| bad_assign(key, "BrickColor", &value))?;
                 store_prop(lua, r, "Color", Variant::Color3uint8(b.0.to_color3uint8()))?;
-                return fire_changed(lua, r, "BrickColor");
+                return Ok(());
             }
             "AssemblyLinearVelocity" | "Velocity" => {
                 let v =
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
-                let mut w = world(lua)?;
-                w.velocities.insert(r, v.0);
-                w.velocity_requests.push((r, v.0));
+                let changed = {
+                    let mut w = world(lua)?;
+                    let old = w.velocities.insert(r, v.0).unwrap_or(Vec3::ZERO);
+                    w.velocity_requests.push((r, v.0));
+                    old != v.0
+                };
+                if changed {
+                    fire_changed(lua, r, key)?;
+                }
                 return Ok(());
             }
             _ => {}
@@ -4371,14 +4474,6 @@ fn newindex_routed(
     let carry = canon == "CFrame" && doc::is_a(class, "BasePart");
     let before = if carry { part_xform(lua, r).ok() } else { None };
     store_prop_key(lua, r, info.canon, v)?;
-    if is_script_disabled {
-        let mut w = world(lua)?;
-        if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
-            i.properties.remove(&ustr("Enabled"));
-        }
-        w.fire(r, "Changed", vec![Value::String(lua.create_string("Enabled")?)]);
-        w.fire(r, "Changed:Enabled", vec![]);
-    }
     if carry {
         carry_assembly(lua, r, before)?;
     }
@@ -5207,6 +5302,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             w.forget_layout_listener(x);
             w.abs_seen.remove(&x);
             w.scroll_seen.remove(&x);
+            w.text_seen.remove(&x);
         }
         (listened, stopped_scripts)
     };
@@ -5739,7 +5835,13 @@ fn call_method_routed(
                 || (matches!(p.as_str(), "IsPlaying" | "IsLoaded" | "TimeLength" | "PlaybackLoudness")
                     && doc::is_a(&class, "Sound"))
                 || (matches!(p.as_str(), "MoveDirection" | "FloorMaterial" | "SeatPart")
-                    && doc::is_a(&class, "Humanoid"));
+                    && doc::is_a(&class, "Humanoid"))
+                || (matches!(p.as_str(), "BackgroundColor" | "BorderColor")
+                    && doc::is_a(&class, "GuiObject"))
+                || (p == "TextColor"
+                    && (doc::is_a(&class, "TextLabel")
+                        || doc::is_a(&class, "TextButton")
+                        || doc::is_a(&class, "TextBox")));
             let valid_prop = rt.prop.is_some()
                 || rt.special != routes::Special::None
                 || rt.core_special
@@ -5752,7 +5854,13 @@ fn call_method_routed(
             if !valid_prop {
                 return Err(rt_err(format!("{p} is not a valid property name.")));
             }
-            let canon = rt.prop.map_or(p.as_str(), |pi| pi.canon.as_str());
+            let canon = match rt.special {
+                routes::Special::Name => "Name",
+                routes::Special::Parent => "Parent",
+                routes::Special::ClassName => "ClassName",
+                routes::Special::ScriptEnabled => "Enabled",
+                routes::Special::None => rt.prop.map_or(p.as_str(), |pi| pi.canon.as_str()),
+            };
             one(signal(lua, this, &format!("Changed:{canon}"))?)
         }
         "GetAttributeChangedSignal" => {
@@ -8007,6 +8115,7 @@ impl Runtime {
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
                 w.scroll_seen.remove(x);
+                w.text_seen.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
                 w.input.sound_pos.remove(x);
@@ -8893,6 +9002,18 @@ fn export_inner(v: &Value, depth: usize, seen: &mut HashSet<usize>) -> Xfer {
                 Xfer::Axes(x)
             } else if let Some(x) = opt_ud::<LFaces>(v) {
                 Xfer::Faces(x)
+            } else if let Some(x) = opt_ud::<editable::LContent>(v) {
+                Xfer::Content(x)
+            } else if let Some(x) = opt_ud::<LRegion3int16>(v) {
+                Xfer::Region3int16(x)
+            } else if let Some(x) = opt_ud::<LNumberSequenceKeypoint>(v) {
+                Xfer::NumberSequenceKeypoint(x)
+            } else if let Some(x) = opt_ud::<LColorSequenceKeypoint>(v) {
+                Xfer::ColorSequenceKeypoint(x)
+            } else if let Some(x) = opt_ud::<LFloatCurveKey>(v) {
+                Xfer::FloatCurveKey(x)
+            } else if let Some(x) = opt_ud::<LEnum>(v) {
+                Xfer::Enum(x)
             } else {
                 Xfer::Nil
             }
@@ -8962,6 +9083,14 @@ fn xfer_byte_size(x: &Xfer) -> usize {
         Xfer::Font(f) => 4 + f.0.family.len(),
         Xfer::Vector3int16(_) => 6,
         Xfer::Axes(_) | Xfer::Faces(_) => 1,
+        Xfer::Content(c) => match c.0.value() {
+            rbx_dom_weak::types::ContentType::Uri(u) => 1 + u.len(),
+            _ => 1,
+        },
+        Xfer::Region3int16(_) | Xfer::NumberSequenceKeypoint(_) => 12,
+        Xfer::ColorSequenceKeypoint(_) => 16,
+        Xfer::FloatCurveKey(_) => 20,
+        Xfer::Enum(e) => 1 + e.0.len(),
     }
 }
 
@@ -9015,6 +9144,12 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
         Xfer::Vector3int16(v) => ud(lua.create_userdata(*v)?),
         Xfer::Axes(a) => ud(lua.create_userdata(*a)?),
         Xfer::Faces(f) => ud(lua.create_userdata(*f)?),
+        Xfer::Content(c) => ud(lua.create_userdata(c.clone())?),
+        Xfer::Region3int16(r) => ud(lua.create_userdata(*r)?),
+        Xfer::NumberSequenceKeypoint(k) => ud(lua.create_userdata(*k)?),
+        Xfer::ColorSequenceKeypoint(k) => ud(lua.create_userdata(*k)?),
+        Xfer::FloatCurveKey(k) => ud(lua.create_userdata(k.clone())?),
+        Xfer::Enum(e) => ud(lua.create_userdata(e.clone())?),
     })
 }
 
@@ -9022,9 +9157,6 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
 #[derive(Default)]
 struct Invokes {
     waiting: HashMap<u64, Thread>,
-    /// Originating Player ref for incoming client-to-server `InvokeServer` calls
-    /// so the server's `Reply` message targets that client.
-    invoke_origin: HashMap<u64, Ref>,
     next: u64,
 }
 
@@ -9066,30 +9198,28 @@ function __rs_serve_client_invoke(remote, id, ...)
     local cb = __rs_get_callback(remote, "OnClientInvoke")
     while not cb do
         task.wait()
-        if remote.Parent == nil then __rs_invoke_reply(id, false, "RemoteFunction was destroyed before callback was set") return end
+        if __rs_is_destroyed(remote) then __rs_invoke_reply(id, nil, false, "RemoteFunction was destroyed before callback was set") return end
         cb = __rs_get_callback(remote, "OnClientInvoke")
     end
     local res = table.pack(pcall(cb, ...))
     if res[1] then
-        __rs_invoke_reply(id, true, table.unpack(res, 2, res.n))
+        __rs_invoke_reply(id, nil, true, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, tostring(res[2]))
+        __rs_invoke_reply(id, nil, false, tostring(res[2]))
     end
 end
--- Server side of InvokeServer: held until OnServerInvoke is set, as Roblox
--- queues it (the client's call stays yielded meanwhile).
 function __rs_serve_invoke(remote, player, id, ...)
     local cb = __rs_get_callback(remote, "OnServerInvoke")
     while not cb do
         task.wait()
-        if remote.Parent == nil then __rs_invoke_reply(id, false, "RemoteFunction was destroyed before callback was set") return end
+        if __rs_is_destroyed(remote) then __rs_invoke_reply(id, player, false, "RemoteFunction was destroyed before callback was set") return end
         cb = __rs_get_callback(remote, "OnServerInvoke")
     end
     local res = table.pack(pcall(cb, player, ...))
     if res[1] then
-        __rs_invoke_reply(id, true, table.unpack(res, 2, res.n))
+        __rs_invoke_reply(id, player, true, table.unpack(res, 2, res.n))
     else
-        __rs_invoke_reply(id, false, tostring(res[2]))
+        __rs_invoke_reply(id, player, false, tostring(res[2]))
     end
 end
 "##;
@@ -9149,11 +9279,9 @@ impl Runtime {
             lua.create_function(|lua, args: MultiValue| {
                 let mut it = args.into_iter();
                 let id = it.next().and_then(|v| num(&v)).unwrap_or(0.0) as u64;
+                let target = it.next().and_then(|v| opt_inst(&v));
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let payload: Vec<Xfer> = it.map(|v| export(&v, 0)).collect();
-                let target = lua
-                    .app_data_mut::<Invokes>()
-                    .and_then(|mut inv| inv.invoke_origin.remove(&id));
                 world(lua)?.outbox.push(RemoteMsg {
                     inst: Ref::none(),
                     kind: RemoteKind::Reply(id, ok),
@@ -9183,7 +9311,10 @@ impl Runtime {
         for a in args {
             match import(lua, a, map) {
                 Ok(v) => vals.push(v),
-                Err(e) => report(lua, &e),
+                Err(e) => {
+                    report(lua, &e);
+                    vals.push(Value::Nil);
+                }
             }
         }
         // Roblox queues reliable RemoteEvent invocations arriving before any
@@ -9241,9 +9372,6 @@ impl Runtime {
         map: &dyn Fn(Ref) -> Option<Ref>,
     ) {
         let lua = &self.lua;
-        if let Some(mut inv) = lua.app_data_mut::<Invokes>() {
-            inv.invoke_origin.insert(id, player);
-        }
         let run = || -> mlua::Result<()> {
             let f: Function = lua.globals().get("__rs_serve_invoke")?;
             let th = domains::assets_cloud::scene::create_thread(lua,f)?;
@@ -9313,10 +9441,16 @@ impl Runtime {
             return;
         };
         if ok {
-            let vals: Vec<Value> = args
-                .iter()
-                .filter_map(|a| import(lua, a, map).ok())
-                .collect();
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                match import(lua, a, map) {
+                    Ok(v) => vals.push(v),
+                    Err(e) => {
+                        report(lua, &e);
+                        vals.push(Value::Nil);
+                    }
+                }
+            }
             crate::script_profiler::with_entry(
                 crate::script_profiler::EntryKind::Remote,
                 || (None, None),
@@ -13136,6 +13270,133 @@ mod luau_scripting_parity_tests {
             assert!(doc::workspace_server_authority(w.d()));
             assert!(doc::doc_id_server_authority(w.d().id));
         }
+        rt.leave();
+    }
+
+    #[test]
+    fn text_label_paired_property_signals_and_brick_colors() {
+        let out = run_play_script(r#"
+            local lbl = Instance.new("TextLabel")
+            local log = {}
+            for _, prop in ipairs({
+                "TextColor3",
+                "TextColor",
+                "BackgroundColor3",
+                "BackgroundColor",
+                "TextScaled",
+                "TextWrapped",
+                "ContentText",
+            }) do
+                lbl:GetPropertyChangedSignal(prop):Connect(function()
+                    log[prop] = (log[prop] or 0) + 1
+                end)
+            end
+            lbl.TextColor3 = Color3.fromRGB(255, 0, 0)
+            lbl.BackgroundColor = BrickColor.new("Bright blue")
+            lbl.TextScaled = true
+            lbl.Text = "<b>hi</b>"
+            lbl.RichText = true
+            task.wait()
+            assert(log.TextColor3 == 1, "TextColor3")
+            assert(log.TextColor == 1, "TextColor")
+            assert(log.BackgroundColor3 == 1, "BackgroundColor3")
+            assert(log.BackgroundColor == 1, "BackgroundColor")
+            assert(lbl.TextWrapped == true, "TextWrapped stored")
+            assert(log.TextWrapped == 1, "TextWrapped signal")
+            assert(log.ContentText == 2, "ContentText signal")
+            assert(typeof(lbl.TextColor) == "BrickColor", "TextColor read")
+            assert(typeof(lbl.BackgroundColor) == "BrickColor", "BackgroundColor read")
+        "#, &[0.05]);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn basepart_paired_signals_and_lowercase_special_signals() {
+        let out = run_play_script(r#"
+            local part = Instance.new("Part")
+            local log = {}
+            for _, prop in ipairs({ "Color", "BrickColor", "CFrame", "Position", "Orientation", "Rotation" }) do
+                part:GetPropertyChangedSignal(prop):Connect(function()
+                    log[prop] = (log[prop] or 0) + 1
+                end)
+            end
+            local name_hits = 0
+            local parent_hits = 0
+            part:GetPropertyChangedSignal("name"):Connect(function()
+                name_hits += 1
+            end)
+            part:GetPropertyChangedSignal("parent"):Connect(function()
+                parent_hits += 1
+            end)
+            part.Color = Color3.fromRGB(0, 255, 0)
+            part.BrickColor = BrickColor.new("Really red")
+            part.CFrame = CFrame.new(10, 20, 30) * CFrame.Angles(0, math.rad(45), 0)
+            part.Name = "Renamed"
+            part.Parent = workspace
+            task.wait()
+            assert(log.Color == 2, "Color")
+            assert(log.BrickColor == 2, "BrickColor")
+            assert(log.CFrame == 1, "CFrame")
+            assert(log.Position == 1, "Position")
+            assert(log.Orientation == 1, "Orientation")
+            assert(log.Rotation == 1, "Rotation")
+            assert(name_hits == 1, "name")
+            assert(parent_hits == 1, "parent")
+        "#, &[0.05]);
+        assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn xfer_roundtrip_extended_datatypes() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let vals: Vec<Value> = rt
+            .lua
+            .load(
+                r#"
+                return {
+                    Content.fromUri("rbxassetid://42"),
+                    Region3int16.new(Vector3int16.new(1, 2, 3), Vector3int16.new(4, 5, 6)),
+                    NumberSequenceKeypoint.new(0.5, 1.5, 0.25),
+                    ColorSequenceKeypoint.new(0.25, Color3.new(1, 0.5, 0)),
+                    FloatCurveKey.new(0.75, 2.0, Enum.KeyInterpolationMode.Linear),
+                    Enum.Material,
+                }
+                "#,
+            )
+            .eval::<Table>()
+            .unwrap()
+            .sequence_values::<Value>()
+            .collect::<mlua::Result<Vec<_>>>()
+            .unwrap();
+        let exported: Vec<Xfer> = vals.iter().map(|v| export(v, 0)).collect();
+        assert!(matches!(exported[0], Xfer::Content(_)));
+        assert!(matches!(exported[1], Xfer::Region3int16(_)));
+        assert!(matches!(exported[2], Xfer::NumberSequenceKeypoint(_)));
+        assert!(matches!(exported[3], Xfer::ColorSequenceKeypoint(_)));
+        assert!(matches!(exported[4], Xfer::FloatCurveKey(_)));
+        assert!(matches!(exported[5], Xfer::Enum(_)));
+        let imported = rt.lua.create_table().unwrap();
+        for (idx, x) in exported.iter().enumerate() {
+            assert!(xfer_byte_size(x) > 0);
+            let v = import(&rt.lua, x, &|r| Some(r)).unwrap();
+            imported.raw_set(idx + 1, v).unwrap();
+        }
+        rt.lua.globals().set("__xfer_in", imported).unwrap();
+        rt.lua
+            .load(
+                r#"
+                assert(typeof(__xfer_in[1]) == "Content" and __xfer_in[1].Uri == "rbxassetid://42")
+                assert(typeof(__xfer_in[2]) == "Region3int16" and __xfer_in[2].Min == Vector3int16.new(1, 2, 3))
+                assert(typeof(__xfer_in[3]) == "NumberSequenceKeypoint" and __xfer_in[3].Time == 0.5)
+                assert(typeof(__xfer_in[4]) == "ColorSequenceKeypoint" and __xfer_in[4].Time == 0.25)
+                assert(typeof(__xfer_in[5]) == "FloatCurveKey" and __xfer_in[5].Value == 2.0)
+                assert(typeof(__xfer_in[6]) == "Enum" and tostring(__xfer_in[6]) == "Material")
+                "#,
+            )
+            .exec()
+            .unwrap();
         rt.leave();
     }
 }

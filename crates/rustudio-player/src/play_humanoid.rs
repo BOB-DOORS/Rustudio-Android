@@ -1343,14 +1343,33 @@ impl Game {
     /// Clears Humanoid.WalkToPart on server and client docs when MoveTo ends or is overridden.
     fn clear_walk_to_part(&mut self, humanoid: Ref) {
         if matches!(self.doc.prop(humanoid, "WalkToPart"), Some(Variant::Ref(r)) if r.is_some()) {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("WalkToPart"), Variant::Ref(Ref::none()));
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "WalkToPart", Variant::Ref(Ref::none()));
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                    inst.properties.insert(ustr("WalkToPart"), Variant::Ref(Ref::none()));
+                }
+                self.doc.mark_prop(humanoid, ustr("WalkToPart"));
             }
-            self.doc.mark_prop(humanoid, ustr("WalkToPart"));
         }
-        if let Some(s) = self.play.as_mut() {
-            if let (Some(c), Some(cd)) = (s.map.s2c.get(&humanoid).copied(), s.other_doc.as_mut()) {
-                if matches!(cd.prop(c, "WalkToPart"), Some(Variant::Ref(r)) if r.is_some()) {
+        let client_ref = self.play.as_ref().and_then(|s| {
+            let c = s.map.s2c.get(&humanoid).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            matches!(cd.prop(c, "WalkToPart"), Some(Variant::Ref(r)) if r.is_some()).then_some(c)
+        });
+        if let Some(c) = client_ref {
+            let set = self
+                .with_side(Side::Client, |rt, _, _| {
+                    rt.apply_prop(c, "WalkToPart", Variant::Ref(Ref::none()));
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(cd) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
                     if let Some(inst) = cd.dom.get_by_ref_mut(c) {
                         inst.properties.insert(ustr("WalkToPart"), Variant::Ref(Ref::none()));
                     }
@@ -1374,16 +1393,55 @@ impl Game {
             .filter(|i| rustudio_core::body::is_body_part_name(&i.name))
             .map(|i| i.referent())
             .collect();
-        for r in limbs {
-            if matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(true))) {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
-                    inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
+        let server_limbs: Vec<Ref> = limbs
+            .iter()
+            .copied()
+            .filter(|&r| matches!(self.doc.prop(r, "CanCollide"), Some(Variant::Bool(true))))
+            .collect();
+        if !server_limbs.is_empty() {
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    for &r in &server_limbs {
+                        rt.apply_prop(r, "CanCollide", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                for r in server_limbs {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
+                        inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(r, ustr("CanCollide"));
                 }
-                self.doc.mark_prop(r, ustr("CanCollide"));
             }
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(c), Some(cd)) = (s.map.s2c.get(&r).copied(), s.other_doc.as_mut()) {
-                    if matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(true))) {
+        }
+        let client_limbs: Vec<Ref> = self
+            .play
+            .as_ref()
+            .and_then(|s| {
+                let cd = s.other_doc.as_ref()?;
+                Some(
+                    limbs
+                        .iter()
+                        .filter_map(|r| s.map.s2c.get(r).copied())
+                        .filter(|&c| matches!(cd.prop(c, "CanCollide"), Some(Variant::Bool(true))))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if !client_limbs.is_empty() {
+            let set = self
+                .with_side(Side::Client, |rt, _, _| {
+                    for &c in &client_limbs {
+                        rt.apply_prop(c, "CanCollide", Variant::Bool(false));
+                    }
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(cd) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                    for c in client_limbs {
                         if let Some(inst) = cd.dom.get_by_ref_mut(c) {
                             inst.properties.insert(ustr("CanCollide"), Variant::Bool(false));
                         }
@@ -1687,25 +1745,45 @@ impl Game {
         let humanoid = out.humanoid;
         if let Some(m) = out.floor_changed {
             let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("FloorMaterial"), v.clone());
+            let set = self
+                .with_side(Side::Server, |rt, _, _| {
+                    rt.apply_prop(humanoid, "FloorMaterial", v.clone());
+                    rt.dispatch();
+                })
+                .is_some();
+            if !set {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                    inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                }
+                self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
             }
-            self.doc.mark_prop(humanoid, ustr("FloorMaterial"));
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(c), Some(cdoc)) = (s.map.s2c.get(&humanoid).copied(), s.other_doc.as_mut()) {
-                    if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
-                        inst.properties.insert(ustr("FloorMaterial"), v.clone());
-                    }
-                    cdoc.mark_prop(c, ustr("FloorMaterial"));
+            self.record(RepOp::Prop(humanoid, "FloorMaterial".into()));
+            let n_clients = self.play.as_ref().map(|p| p.clients.len()).unwrap_or(0);
+            let saved_loaded = self.play.as_ref().map(|p| p.loaded_client).unwrap_or(0);
+            for idx in 0..n_clients {
+                if let Some(s) = self.play.as_mut() {
+                    s.swap_loaded_client(idx);
                 }
-                for client in s.clients.iter_mut().flatten() {
-                    if let (Some(c), Some(cdoc)) = (client.map.s2c.get(&humanoid).copied(), client.doc.as_mut()) {
-                        if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
-                            inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                let ch = self.play.as_ref().and_then(|s| s.map.s2c.get(&humanoid).copied());
+                if let Some(c) = ch {
+                    let cset = self
+                        .with_side(Side::Client, |rt, _, _| {
+                            rt.apply_prop(c, "FloorMaterial", v.clone());
+                            rt.dispatch();
+                        })
+                        .is_some();
+                    if !cset {
+                        if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
+                            if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
+                                inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                            }
+                            cdoc.mark_prop(c, ustr("FloorMaterial"));
                         }
-                        cdoc.mark_prop(c, ustr("FloorMaterial"));
                     }
                 }
+            }
+            if let Some(s) = self.play.as_mut() {
+                s.swap_loaded_client(saved_loaded);
             }
         }
         if fell {

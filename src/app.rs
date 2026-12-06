@@ -5831,18 +5831,32 @@ impl RustudioApp {
                         self.ed.game.doc.trim_history_emergency();
                         rustudio_physics::physics_mesh::clear_shape_cache();
                         rustudio_render::skin::clear_caches();
-                        self.ed.plugin_ui.clear_textures();
-                        self.ed.plugin_bar.clear_textures();
-                        if let Some(lua) = self.ed.plugins.edit_lua() {
-                            let _ = lua.gc_collect();
-                        }
-                        if self.ed.game.play.is_some() {
-                            self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, |rt, _, _| {
-                                let _ = rt.lua.gc_collect();
-                            });
-                            self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, |rt, _, _| {
-                                let _ = rt.lua.gc_collect();
-                            });
+                        if background_critical {
+                            self.ed.plugin_ui.clear_textures();
+                            self.ed.plugin_bar.clear_textures();
+                            if let Some(lua) = self.ed.plugins.edit_lua() {
+                                let _ = lua.gc_collect();
+                            }
+                            if self.ed.game.play.is_some() {
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, |rt, _, _| {
+                                    let _ = rt.lua.gc_collect();
+                                });
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, |rt, _, _| {
+                                    let _ = rt.lua.gc_collect();
+                                });
+                            }
+                        } else {
+                            if let Some(lua) = self.ed.plugins.edit_lua() {
+                                let _ = lua.gc_step();
+                            }
+                            if self.ed.game.play.is_some() {
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, |rt, _, _| {
+                                    let _ = rt.lua.gc_step();
+                                });
+                                self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, |rt, _, _| {
+                                    let _ = rt.lua.gc_step();
+                                });
+                            }
                         }
                     }
                     crate::android::memory::log_trim(level, background_critical);
@@ -7185,7 +7199,6 @@ impl RustudioApp {
             self.watchdog.complete();
             return;
         }
-        let workspace_active = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
         let fps_cap = rustudio_core::rustudio_settings::fps_limit();
         let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
         let high_priority_repaint = ed.drag.is_some()
@@ -7210,8 +7223,7 @@ impl RustudioApp {
             || ed.game.account.busy()
             || ed.asset_picker.busy()
             || ed.plugin_ui.has_queued_input()
-            || ed.plugin_bar.icons.busy()
-            || (workspace_active && ed.plugins.needs_idle_tick());
+            || ed.plugin_bar.icons.busy();
         if high_priority_repaint || fps_cap.is_some() {
             #[cfg(target_os = "android")]
             if let Some(cap) = fps_cap.filter(|&c| c > 0.0 && !has_input && ed.drag.is_none()) {

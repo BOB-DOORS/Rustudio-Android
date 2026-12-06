@@ -163,41 +163,13 @@ struct Root {
     is_core: bool,
 }
 
-fn opaque_core_panels() -> &'static std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>> {
-    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, u64), HashSet<Ref>>>> =
-        std::sync::OnceLock::new();
-    MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn record_opaque_core_hits(d: &Document, rect: Rect, hits: &[Hit], out: &mut HashSet<Ref>) {
-    let max_w = rect.width() * 0.95;
-    let max_h = rect.height() * 0.95;
-    for h in hits {
-        if (!h.painted && !h.scrolling) || h.scrollbar.is_some() {
-            continue;
-        }
-        if !boolp(d, h.r, "Visible", true) {
-            continue;
-        }
-        let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
-        if !h.scrolling && bg_alpha <= 0.01 {
-            continue;
-        }
-        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
-        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
-        for q in h.quad {
-            min_x = min_x.min(q.x);
-            max_x = max_x.max(q.x);
-            min_y = min_y.min(q.y);
-            max_y = max_y.max(q.y);
-        }
-        let w = max_x - min_x;
-        let ht = max_y - min_y;
-        if w >= max_w && ht >= max_h {
-            continue;
-        }
-        out.insert(h.r);
-    }
+fn rect_bits(r: Rect) -> [u32; 4] {
+    [
+        r.min.x.to_bits(),
+        r.min.y.to_bits(),
+        r.max.x.to_bits(),
+        r.max.y.to_bits(),
+    ]
 }
 
 impl Gui {
@@ -453,7 +425,7 @@ impl Gui {
                         self.adorn_roots.remove(t);
                     }
                 }
-                self.adorn_roots.retain(|r| d.exists(*r));
+                self.adorn_roots.retain(|r| d.exists(*r) && under(*r));
             }
             _ => {
                 self.roots_doc = d.id;
@@ -603,7 +575,7 @@ impl Gui {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
             _ => false,
         };
-        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
+        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar && a.opaque_core == b.opaque_core;
         let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
         let (n_shape, n_hit) = if screen {
             (
@@ -1328,7 +1300,9 @@ impl Gui {
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
+        self.image_use_tick = self.image_use_tick.wrapping_add(1).max(1);
         self.hits.clear();
+        self.hits_gen = self.hits_gen.wrapping_add(1);
         self.world_batches.clear();
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
@@ -1537,9 +1511,16 @@ impl Gui {
                                     target: Target::Screen(rect.min),
                                     canvas: [rect.width(), rect.height()],
                                     abs_offset: [0.0, 0.0],
-                            clip_safe: false,
+                                    clip_safe: false,
                                     is_core: true,
                                 });
+                                let mut sub: Vec<Ref> = children(d, g);
+                                sub.reverse();
+                                for c in sub {
+                                    if matches!(d.class_of(c).as_deref(), Some("ScreenGui" | "Folder")) {
+                                        stack.push(c);
+                                    }
+                                }
                             }
                         } else if !doc::is_a(&class, "LayerCollector") && !doc::is_a(&class, "GuiObject") {
                             let mut k = children(d, g);
@@ -1633,7 +1614,6 @@ impl Gui {
         // (No prepared discs: they only speed up small circles; lazily initialized on cache miss.)
         let mut tess: Option<Tessellator> = None;
         let mut out: Vec<Shape> = Vec::new();
-        let mut opaque_core_set: HashSet<Ref> = HashSet::new();
         // World GUI triangles in root order: each world root's own batches,
         // or a SurfaceGui reprojection job run after the loop (on several
         // threads when there are many vertices), appended in this order.
@@ -1795,11 +1775,8 @@ impl Gui {
                 } else if vfs_ok && screen_root {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
-                    let cached_hits_from = self.hits.len();
                     self.hits.extend(c.hits.iter().cloned());
-                    if root.is_core {
-                        record_opaque_core_hits(d, rect, &self.hits[cached_hits_from..], &mut opaque_core_set);
-                    }
+                    self.hits_gen = self.hits_gen.wrapping_add(1);
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -2223,6 +2200,8 @@ impl Gui {
             triangle_counts[2] += n_out;
             drop(project_scope);
             let hit_scope = (!lhits.is_empty()).then(|| rustudio_core::bench::scope("gui_project_hits"));
+            let max_w = rect.width() * 0.95;
+            let max_h = rect.height() * 0.95;
             for h in if !inp.playing || root_active { &lhits[..] } else { &[] } {
                 let corners = [
                     h.rect.left_top(),
@@ -2236,6 +2215,25 @@ impl Gui {
                 let clip = h.clip.and_then(|c| {
                     project_quad([c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom()])
                 });
+                let opaque_core = if root.is_core && (h.painted || h.scrolling) && h.scrollbar.is_none() {
+                    let visible = boolp(d, h.r, "Visible", true);
+                    let bg_alpha = (1.0 - num(d, h.r, "BackgroundTransparency", 0.0)).clamp(0.0, 1.0);
+                    if visible && (h.scrolling || bg_alpha > 0.01) {
+                        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+                        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+                        for q in quad {
+                            min_x = min_x.min(q.x);
+                            max_x = max_x.max(q.x);
+                            min_y = min_y.min(q.y);
+                            max_y = max_y.max(q.y);
+                        }
+                        !(max_x - min_x >= max_w && max_y - min_y >= max_h)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 self.hits.push(Hit {
                     r: h.r,
                     quad,
@@ -2250,12 +2248,13 @@ impl Gui {
                     drag: h.drag,
                     painted: h.painted,
                     scrollbar: h.scrollbar,
+                    opaque_core,
                 });
             }
-            drop(hit_scope);
-            if root.is_core {
-                record_opaque_core_hits(d, rect, &self.hits[hits_from..], &mut opaque_core_set);
+            if self.hits.len() > hits_from {
+                self.hits_gen = self.hits_gen.wrapping_add(1);
             }
+            drop(hit_scope);
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
                 c.citems = citems;
@@ -2298,15 +2297,6 @@ impl Gui {
                         _ => "new or view changed".to_string(),
                     }
                 );
-            }
-        }
-        if !opaque_core_set.is_empty() {
-            let core_key = (self as *const Gui as usize, self.roots_doc);
-            if let Ok(mut map) = opaque_core_panels().lock() {
-                if map.len() > 32 && !map.contains_key(&core_key) {
-                    map.clear();
-                }
-                map.insert(core_key, opaque_core_set);
             }
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
@@ -2434,20 +2424,14 @@ impl Gui {
     /// Whether `pos` lands on an interactive GUI control (`sink` or `ScrollingFrame`)
     /// or a visible, painted, non-fullscreen `CoreGui` panel with `bg_alpha > 0.01`.
     pub fn has_interactive_or_opaque_core_at(&self, pos: egui::Pos2) -> bool {
-        let guard = opaque_core_panels().lock().ok();
-        let core_key = (self as *const Gui as usize, self.roots_doc);
-        let core_set = guard.as_deref().and_then(|m| m.get(&core_key));
         self.hits.iter().rev().any(|h| {
             if !(point_in_quad(&h.quad, pos) && h.clip.is_none_or(|c| point_in_quad(&c, pos))) {
                 return false;
             }
-            if h.button || h.textbox || h.scrollbar.is_some() || h.drag || h.scrolling {
+            if h.button || h.textbox || h.scrollbar.is_some() || h.drag || h.scrolling || h.sink {
                 return true;
             }
-            if h.sink {
-                return true;
-            }
-            (h.painted || h.scrolling) && core_set.is_some_and(|s| s.contains(&h.r))
+            (h.painted || h.scrolling) && h.opaque_core
         })
     }
 
@@ -2999,7 +2983,8 @@ impl Gui {
                             || (b == 1
                                 && (self.dragging.is_some()
                                     || self.scrollbar_drag.is_some()
-                                    || self.tb_selecting.is_some()));
+                                    || self.tb_selecting.is_some()
+                                    || super::share().adorn_hot));
                         if !had_active {
                             continue;
                         }
@@ -3892,6 +3877,12 @@ impl Gui {
     /// (UIDragDetectors, scrollbars, and compact buttons/sliders) so touch input
     /// can route drags on them directly into `Mode::Press` instead of `Mode::Scroll`.
     pub fn direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.drag_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
         let mut out = Vec::new();
         let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
         let scrolling_hits: Vec<(&Hit, Rect)> = self
@@ -3958,17 +3949,20 @@ impl Gui {
             }
             out.push(r);
         }
+        *self.drag_rects_cache.borrow_mut() = Some((key, out.clone()));
         out
     }
 
     pub fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.core_drag_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
         let mut out = self.direct_drag_rects(clip_rect);
-        let guard = opaque_core_panels().lock().ok();
-        let core_key = (self as *const Gui as usize, self.roots_doc);
-        let Some(core_set) = guard.as_deref().and_then(|m| m.get(&core_key)) else {
-            return out;
-        };
-        if core_set.is_empty() {
+        if !self.hits.iter().any(|h| h.opaque_core) {
+            *self.core_drag_rects_cache.borrow_mut() = Some((key, out.clone()));
             return out;
         }
         let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
@@ -4001,7 +3995,7 @@ impl Gui {
             {
                 continue;
             }
-            if !h.painted || !core_set.contains(&h.r) {
+            if !h.painted || !h.opaque_core {
                 continue;
             }
             let mut r = Rect::NOTHING;
@@ -4030,11 +4024,18 @@ impl Gui {
             }
             out.push(r);
         }
+        *self.core_drag_rects_cache.borrow_mut() = Some((key, out.clone()));
         out
     }
 
     /// Screen-space bounding rects of visible `ScrollingFrame`s (clipped to `clip_rect`).
     pub fn scrolling_frame_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let key = (self.hits_gen, rect_bits(clip_rect));
+        if let Some((k, cached)) = self.scroll_rects_cache.borrow().as_ref() {
+            if *k == key {
+                return cached.clone();
+            }
+        }
         let mut out = Vec::new();
         for h in &self.hits {
             if !h.scrolling || h.scrollbar.is_some() {
@@ -4056,6 +4057,7 @@ impl Gui {
                 out.push(r);
             }
         }
+        *self.scroll_rects_cache.borrow_mut() = Some((key, out.clone()));
         out
     }
 }
@@ -4928,6 +4930,7 @@ mod touch_scroll_tests {
             drag: false,
             painted: true,
             scrollbar: None,
+            opaque_core: false,
         }
     }
 
@@ -5097,6 +5100,7 @@ mod direct_drag_rects_tests {
             drag: false,
             painted: true,
             scrollbar: None,
+            opaque_core: false,
         }
     }
 

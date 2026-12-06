@@ -88,6 +88,24 @@ impl egui::Plugin for VirtualCursorPlugin {
     }
 }
 
+fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
+    if rustudio_engine::touch_input::is_modal_open() {
+        return false;
+    }
+    if ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background) {
+        return false;
+    }
+    let Some((vp_rect, blocked)) = ctx.data(|d| {
+        d.get_temp::<(egui::Rect, Vec<egui::Rect>)>(egui::Id::new("rustudio_vm_viewport_zones"))
+    }) else {
+        return true;
+    };
+    if !vp_rect.is_positive() || !vp_rect.contains(pos) {
+        return false;
+    }
+    !blocked.iter().any(|r| r.contains(pos))
+}
+
 fn paint_virtual_cursor(ctx: &egui::Context) {
     let (active, locked, pos) = {
         let vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -832,6 +850,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
 
                 let right_held = (new_buttons & BUTTON_SECONDARY) != 0
                     && (vm.buttons & BUTTON_SECONDARY) != 0;
+                let lock_pos = right_held && vm.locked_look;
 
                 if !is_captured && abs_x >= 0.0 && abs_y >= 0.0 {
                     let mut target = Pos2::new(abs_x / ppp, abs_y / ppp);
@@ -842,14 +861,14 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
                         raw.events.push(Event::MouseMoved(raw_delta));
                     }
-                    if !right_held && !vm.cursor_hidden && (target != vm.pos || ui_delta.x != 0.0 || ui_delta.y != 0.0) {
+                    if !lock_pos && !vm.cursor_hidden && (target != vm.pos || ui_delta.x != 0.0 || ui_delta.y != 0.0) {
                         vm.pos = target;
                         vm.drag_pos = vm.pos;
                         raw.events.push(Event::PointerMoved(vm.pos));
                     }
                 } else if raw_delta.x != 0.0 || raw_delta.y != 0.0 {
                     raw.events.push(Event::MouseMoved(raw_delta));
-                    if !right_held && !vm.cursor_hidden {
+                    if !lock_pos && !vm.cursor_hidden {
                         vm.pos += ui_delta;
                         if screen_rect.is_positive() {
                             vm.pos.x = vm.pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
@@ -858,9 +877,6 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                         vm.drag_pos = vm.pos;
                         raw.events.push(Event::PointerMoved(vm.pos));
                     }
-                    // When right_held or cursor_hidden (camera orbit / FPS LockCenter):
-                    // keep vm.pos and egui's pointer strictly locked at anchor while
-                    // Event::MouseMoved(delta) feeds raw_mouse_delta() for infinite 360 look.
                 }
 
                 let prev_buttons = vm.buttons;
@@ -889,9 +905,10 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                 continue;
                             }
                             if mask == BUTTON_SECONDARY && now {
-                                vm.right_press_pos = Some(vm.pos);
+                                let can_lock = is_over_unobstructed_viewport(ctx, vm.pos);
+                                vm.right_press_pos = can_lock.then_some(vm.pos);
                                 vm.drag_pos = vm.pos;
-                                vm.locked_look = true;
+                                vm.locked_look = can_lock;
                             }
                             let event_pos = vm.pos;
                             raw.events.push(Event::PointerMoved(event_pos));

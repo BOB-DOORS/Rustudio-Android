@@ -166,6 +166,11 @@ impl Painter {
             && !surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
         {
             wgpu::PresentMode::Fifo
+        } else if present_mode == wgpu::PresentMode::AutoNoVsync
+            && !surface_state.present_modes.contains(&wgpu::PresentMode::Immediate)
+            && surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
         } else {
             present_mode
         };

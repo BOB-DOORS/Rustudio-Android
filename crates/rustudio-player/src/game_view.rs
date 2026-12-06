@@ -2433,7 +2433,7 @@ impl Game {
             if px > POWERVR_MAX_PX {
                 scale = (POWERVR_MAX_PX / px).sqrt().clamp(0.35, 1.0);
             }
-        } else if cfg!(target_os = "android") && self.is_playing() && scale >= 0.999 {
+        } else if cfg!(target_os = "android") && scale >= 0.999 {
             let px = (size[0] as f32) * (size[1] as f32);
             const MOBILE_PLAY_MAX_PX: f32 = 1_250_000.0;
             if px > MOBILE_PLAY_MAX_PX {
@@ -2745,6 +2745,16 @@ impl Game {
     }
 
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, rect: Rect, dt: f32) {
+        self.finish_view_gui_with_extra(ctx, rect, dt, &[]);
+    }
+
+    pub fn finish_view_gui_with_extra(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        dt: f32,
+        extra_world_batches: &[rustudio_render::world_gui::GuiBatch],
+    ) {
         // ParticleEmitters, Beams and Trails: triangles in the same pass, after
         // the GUIs (round 25).
         // (RUSTUDIO_NO_FX leaves them out, to measure their cost.)
@@ -2787,7 +2797,14 @@ impl Game {
             let _g = rustudio_core::bench::scope("gui_world_pass");
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
             let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
-            r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+            if extra_world_batches.is_empty() {
+                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+            } else {
+                let mut combined = Vec::with_capacity(self.gui.world_batches.len() + extra_world_batches.len());
+                combined.extend_from_slice(&self.gui.world_batches);
+                combined.extend_from_slice(extra_world_batches);
+                r.draw_world_gui(rs, ctx.font_texture_update(), &combined, self.effects.drawn(), curve);
+            }
             // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
             r.draw_adorn(rs, &self.extra_adorn);
             // Highlights last, over the finished image (highlight.rs).

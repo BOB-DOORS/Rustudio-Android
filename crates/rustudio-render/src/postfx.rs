@@ -1398,6 +1398,7 @@ impl PostFx {
         let bloom_on = allow_expensive_fx
             && !bypass
             && params.bloom_allowed
+            && (!cfg!(target_os = "android") || params.bloom_effect_enabled)
             && params.bloom_intensity > 0.0001;
         let sr_on = allow_expensive_fx
             && !bypass

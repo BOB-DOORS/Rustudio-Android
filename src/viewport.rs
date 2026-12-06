@@ -1758,11 +1758,47 @@ impl Editor {
             }
         }
         let vp_pick = rustudio_core::bench::scope("vp_pick");
-        let pointer = resp.hover_pos().or_else(|| {
-            (self.drag.is_some() || gui_drag_active())
-                .then(|| ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten()))
-                .flatten()
-        });
+        let pointer = resp
+            .hover_pos()
+            .or_else(|| {
+                (self.drag.is_some() || gui_drag_active())
+                    .then(|| ctx.input(|i| i.pointer.primary_down().then(|| i.pointer.interact_pos()).flatten()))
+                    .flatten()
+            })
+            .or_else(|| {
+                if self.plugins.is_idle() {
+                    return None;
+                }
+                ctx.input(|i| {
+                    let primary_press_pos = i.events.iter().find_map(|e| match e {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } if rect.contains(*pos) => Some(*pos),
+                        _ => None,
+                    });
+                    let interact_pos = if self.plugin_ui.view_buttons[0]
+                        || i.pointer.any_down()
+                        || i.pointer.any_pressed()
+                        || i.pointer.any_released()
+                    {
+                        i.pointer.interact_pos()
+                    } else {
+                        None
+                    };
+                    let event_pos = i.events.iter().rev().find_map(|e| match e {
+                        egui::Event::PointerButton { pos, .. } => Some(*pos),
+                        egui::Event::Touch { pos, .. } => Some(*pos),
+                        _ => None,
+                    });
+                    primary_press_pos
+                        .or(interact_pos)
+                        .or(event_pos)
+                        .filter(|p| rect.contains(*p))
+                })
+            });
         let terrain_tool_owns_pointer = !self.game.is_playing()
             && !modal_open
             && !alt
@@ -1808,6 +1844,7 @@ impl Editor {
         // Where fingers land this frame (src/touch_input.rs): the view, the
         // movement stick and jump button while the game has the input, a
         // handle under the pointer (dragged at once, no hold).
+        let mut core_direct_drag: Option<Vec<egui::Rect>> = None;
         {
             // With touch identity the game has the fingers on the view
             // (its own thumbstick and jump button, its GUIs' touch events:
@@ -1857,12 +1894,14 @@ impl Editor {
                         );
                     }
                     if self.ui.show_gui && !self.plugins.is_idle() {
+                        let rects = self.plugin_ui.core_direct_drag_rects(visible);
                         direct_drag.extend(
-                            self.plugin_ui
-                                .core_direct_drag_rects(visible)
-                                .into_iter()
+                            rects
+                                .iter()
+                                .copied()
                                 .filter(|r| (r.width() * r.height()) <= vp_area * 0.75),
                         );
+                        core_direct_drag = Some(rects);
                     }
                     let sel_guis = self.selected_gui_objects_oriented(rect);
                     if !sel_guis.is_empty() {
@@ -1932,6 +1971,22 @@ impl Editor {
                 virtual_mouse_pill: self.game.touch.zones.virtual_mouse_pill,
                 frame: self.game.frame_no,
             };
+            let mut vm_blocked = Vec::with_capacity(
+                self.game.touch.zones.ui.len()
+                    + self.game.touch.zones.direct_drag.len()
+                    + self.game.touch.zones.core_scroll.len()
+                    + core_direct_drag.as_ref().map_or(0, Vec::len),
+            );
+            vm_blocked.extend_from_slice(&self.game.touch.zones.ui);
+            vm_blocked.extend_from_slice(&self.game.touch.zones.direct_drag);
+            vm_blocked.extend_from_slice(&self.game.touch.zones.core_scroll);
+            if let Some(rects) = &core_direct_drag {
+                vm_blocked.extend_from_slice(rects);
+            }
+            let vm_vp = self.game.touch.zones.viewport;
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("rustudio_vm_viewport_zones"), (vm_vp, vm_blocked));
+            });
         }
         // (No hover outline while playing the game, as in Studio.)
         let in_play = self.game
@@ -2067,7 +2122,7 @@ impl Editor {
                 }
             }
         }
-        self.game.finish_view_gui(&ctx, rect, dt);
+        self.game.finish_view_gui_with_extra(&ctx, rect, dt, self.plugin_ui.core_world_batches());
 
         // Team Create collaborator camera name labels (Studio 0.748        // CloudEditAdornable): projected sphere center,
         // zero offset, centered X/Y, 14px, white text with black outline, no
@@ -2132,11 +2187,9 @@ impl Editor {
         // -------------------------------------------------- 2D GUI editor drag
         let allow_gui_drag = gui_drag_active() || (!pointer_on_overlay && !pointer_on_mobile_win);
         let native_gui_selected = gui_drag_active() || !self.selected_gui_objects_oriented(rect).is_empty();
-        let pointer_on_core_widget = pointer.is_some_and(|p| {
-            self.plugin_ui
-                .core_direct_drag_rects(visible)
-                .iter()
-                .any(|r| r.contains(p))
+        let pointer_on_core_widget = pointer.is_some_and(|p| match &core_direct_drag {
+            Some(rects) => rects.iter().any(|r| r.contains(p)),
+            None => self.plugin_ui.core_direct_drag_rects(visible).iter().any(|r| r.contains(p)),
         });
         let blocked_by_plugin = (plugin_took || press_taken) && (!native_gui_selected || pointer_on_core_widget);
         let gui_drag_took = if !playing

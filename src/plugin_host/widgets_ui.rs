@@ -438,7 +438,7 @@ pub struct PluginUi {
     xdrag_over: Option<Ref>,
     xdrag_dead: bool,
     /// Buttons held over the viewport (the PluginMouse's Button1Up etc.).
-    view_buttons: [bool; 2],
+    pub(crate) view_buttons: [bool; 2],
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
     layout_sent_sig: (usize, u64, u64),
@@ -505,6 +505,10 @@ impl PluginUi {
     }
 
     /// True when the pointer is over an interactive CoreGui object (Active, button, TextBox, etc.).
+    pub(crate) fn core_world_batches(&self) -> &[rustudio_render::world_gui::GuiBatch] {
+        &self.core.world_batches
+    }
+
     pub(crate) fn core_pointer_over_sink(&self) -> bool {
         self.core.pointer_over_sink()
     }
@@ -1480,10 +1484,10 @@ impl Editor {
         // The active plugin's PluginMouse (F57: not over interactive CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let exclusive = self.plugins.active_plugin_exclusive_mouse();
-        let sync_adorn_hit = pointer.is_some_and(|p| self.plugin_touch_hits_adornment(rect, p));
+        let (sync_adorn_hit, sync_handles_hit) = pointer.map_or((false, false), |p| self.plugin_touch_hits_adornment_detail(rect, p));
         let (adorn_hot, adorn_handles) = {
             let s = rustudio_engine::gui::share();
-            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_adorn_hit)
+            (s.adorn_hot || sync_adorn_hit, s.adorn_handles || sync_handles_hit)
         };
         let mut took = gui_took
             || (over_gui && ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()))
@@ -2529,6 +2533,10 @@ impl Editor {
     /// under `Workspace` or `CoreGui`, including adornments whose `Adornee` is
     /// a `Model` (resolved via its world bounding box).
     pub(crate) fn plugin_touch_hits_adornment(&self, rect: egui::Rect, pos: egui::Pos2) -> bool {
+        self.plugin_touch_hits_adornment_detail(rect, pos).0
+    }
+
+    pub(crate) fn plugin_touch_hits_adornment_detail(&self, rect: egui::Rect, pos: egui::Pos2) -> (bool, bool) {
         const ADORN_TOUCH_PX: f32 = 32.0;
         const HANDLE_R: f32 = 0.55;
         let doc = &self.game.doc;
@@ -2558,6 +2566,16 @@ impl Editor {
                 return Some((rustudio_core::attachment::world(doc, target_ref, false)?, glam::Vec3::ZERO));
             }
             if target_cls == "Model" {
+                let basis_rot = match doc.prop(target_ref, "PrimaryPart") {
+                    Some(Variant::Ref(pp)) if pp.is_some() && doc.exists(pp) => {
+                        match doc.prop(pp, "CFrame") {
+                            Some(Variant::CFrame(pcf)) => rustudio_core::math::Xform::from_cframe(&pcf).rot,
+                            _ => glam::Mat3::IDENTITY,
+                        }
+                    }
+                    _ => glam::Mat3::IDENTITY,
+                };
+                let inv_rot = basis_rot.transpose();
                 let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
                 for sub in doc.subtree(target_ref) {
                     if doc.class_of(sub).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
@@ -2566,19 +2584,21 @@ impl Editor {
                         {
                             let x = rustudio_core::math::Xform::from_cframe(&c);
                             let sv = rustudio_core::math::v3(s);
-                            let e = x.rot.x_axis.abs() * sv.x * 0.5
-                                + x.rot.y_axis.abs() * sv.y * 0.5
-                                + x.rot.z_axis.abs() * sv.z * 0.5;
-                            lo = lo.min(x.pos - e);
-                            hi = hi.max(x.pos + e);
+                            let local_pos = inv_rot * x.pos;
+                            let local_rot = inv_rot * x.rot;
+                            let e = local_rot.x_axis.abs() * sv.x * 0.5
+                                + local_rot.y_axis.abs() * sv.y * 0.5
+                                + local_rot.z_axis.abs() * sv.z * 0.5;
+                            lo = lo.min(local_pos - e);
+                            hi = hi.max(local_pos + e);
                         }
                     }
                 }
                 if lo.x <= hi.x {
                     return Some((
                         rustudio_core::math::Xform {
-                            pos: (lo + hi) * 0.5,
-                            rot: glam::Mat3::IDENTITY,
+                            pos: basis_rot * ((lo + hi) * 0.5),
+                            rot: basis_rot,
                         },
                         hi - lo,
                     ));
@@ -2652,8 +2672,10 @@ impl Editor {
         } else if !fallback_refs.is_empty() {
             Box::new(fallback_refs.iter().copied())
         } else {
-            return false;
+            return (false, false);
         };
+        let mut hit_any = false;
+        let mut hit_handles = false;
         for r in adorn_iter {
             let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();
@@ -2810,13 +2832,17 @@ impl Editor {
                                 }
                             };
                             if hit {
-                                return true;
+                                hit_any = true;
+                                if matches!(cls, "Handles" | "ArcHandles") {
+                                    hit_handles = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
         }
-        false
+        (hit_any, hit_handles)
     }
 
     /// True when a touch landing at `pos` inside `rect` hits an interactive
@@ -3619,6 +3645,85 @@ mod tests {
             ed.plugin_touch_hits_3d_target(rect, center),
             "AnimationClipEditor 3D handle adornments must remain draggable"
         );
+    }
+
+    #[test]
+    fn plugin_touch_hits_adornment_detail_distinguishes_handles_from_handle_adornments() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            Some(false),
+            None,
+            crate::app::Harness::interactive(),
+            false,
+        );
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_ref = ed.game.doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part")
+                .with_name("RigPart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property(
+                    "CFrame",
+                    rustudio_core::math::Xform {
+                        pos: glam::Vec3::new(0.0, 2.0, 0.0),
+                        rot: glam::Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+        );
+        ed.game.cam.pos = glam::Vec3::new(0.0, 2.0, 14.0);
+        ed.game.cam.focus = glam::Vec3::new(0.0, 2.0, 0.0);
+        ed.game.cam.set_rotation(glam::Mat3::IDENTITY);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let center = Pos2::new(400.0, 300.0);
+
+        let cone = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ConeHandleAdornment")
+                .with_name("GizmoCone")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Height", 2.0f32)
+                .with_property("Radius", 0.5f32)
+                .with_property("Visible", true),
+        );
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, center), (true, false));
+        assert!(ed.plugin_touch_hits_adornment(rect, center));
+
+        ed.game.doc.dom.destroy(cone);
+        let handles = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("Handles")
+                .with_name("MoveHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let handle_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(3.0, 2.0, 0.0))
+            .expect("projected Handles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, handle_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, handle_pos));
+
+        ed.game.doc.dom.destroy(handles);
+        let _arc = ed.game.doc.dom.insert(
+            part_ref,
+            rbx_dom_weak::InstanceBuilder::new("ArcHandles")
+                .with_name("RotateHandles")
+                .with_property("Adornee", rbx_dom_weak::types::Variant::Ref(part_ref))
+                .with_property("Visible", true),
+        );
+        let radius = (glam::Vec3::new(2.0, 2.0, 2.0) * 0.5).length() + 2.0;
+        let arc_pos = ed
+            .game
+            .cam
+            .project(rect, glam::Vec3::new(0.0, 2.0 + radius, 0.0))
+            .expect("projected ArcHandles position");
+        assert_eq!(ed.plugin_touch_hits_adornment_detail(rect, arc_pos), (true, true));
+        assert!(ed.plugin_touch_hits_adornment(rect, arc_pos));
     }
 }
 

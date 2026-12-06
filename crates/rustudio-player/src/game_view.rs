@@ -880,10 +880,10 @@ impl Game {
                     // BaseParts: its skinned mesh, deformed by current frames
                     // (skin.rs).
                     let _skin_scope = rustudio_core::bench::scope("sd_skin");
-                    let try_skin = asset.fit_to_part
-                        && (rustudio_render::skin::part_has_bones(&self.doc, sp.r, &asset.id)
-                            || (meshes.has_skin(mesh_id)
-                                && rustudio_render::skin::part_in_jointed_model(&self.doc, sp.r)));
+                    let try_skin = rustudio_render::skin::part_has_bones(&self.doc, sp.r, &asset.id)
+                        || (asset.fit_to_part
+                            && meshes.has_skin(mesh_id)
+                            && rustudio_render::skin::part_in_jointed_model(&self.doc, sp.r));
                     if try_skin {
                         // (the parsed base once there is one: no fetch of the bytes per redo)
                         let base = rustudio_render::skin::cached_base(&asset.id).or_else(|| match assets.content(&asset.id, dir) {
@@ -955,6 +955,39 @@ impl Game {
                         d.alpha = 0.0;
                         d.placeholder = false;
                         alpha_forced = true;
+                    }
+                }
+            } else if rustudio_render::skin::has_bones(&self.doc, sp.r) {
+                if let Some((key, base)) = rustudio_render::skin::primitive_base(&self.doc, sp.r, d.mesh) {
+                    if !sp.skinned && rustudio_render::skin::lookup(&self.doc, sp.r, &base).any {
+                        refresh_skin_deps.push(sp.r);
+                    }
+                    skin_base = Some((key.to_string(), base.clone()));
+                    if rustudio_render::skin::cpu_skinning() || !renderer.caps().compute() {
+                        if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                            skin_pose = Some(Some((palette.clone(), scale, origin)));
+                            let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+                            let have = rustudio_render::skin::slot_of(sp.r, p.len());
+                            let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
+                            rustudio_render::skin::set_slot(sp.r, idx, p.len());
+                            d.custom_mesh = Some(idx);
+                        }
+                    } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                        skin_pose = Some(Some((palette.clone(), scale, origin)));
+                        let corners = base.positions.len();
+                        let have = rustudio_render::skin::slot_of(sp.r, corners);
+                        let idx = match have {
+                            Some(i) if rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin) => i,
+                            _ => {
+                                if have.is_none() {
+                                    rustudio_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
+                                }
+                                let req = rustudio_render::skin_gpu::Request { key, base: &base, palette: &palette, scale, origin };
+                                renderer.skin_mesh(&device, &queue, have, &req)
+                            }
+                        };
+                        rustudio_render::skin::set_slot(sp.r, idx, corners);
+                        d.custom_mesh = Some(idx);
                     }
                 }
             }

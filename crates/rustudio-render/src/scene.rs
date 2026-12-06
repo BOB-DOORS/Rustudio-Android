@@ -887,11 +887,7 @@ impl Scene {
         if rig {
             crate::skin::rig_changed();
             for p in &self.parts {
-                if p.skinned
-                    || (p.mesh_asset.is_some()
-                        && doc.class_of(p.r).is_some_and(|c| c == "MeshPart")
-                        && crate::skin::has_bones(doc, p.r))
-                {
+                if p.skinned || crate::skin::has_bones(doc, p.r) {
                     full.insert(p.r);
                 }
             }
@@ -1605,7 +1601,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     } else {
         0
     };
-    let skin_deps = (class == "MeshPart")
+    let skin_deps = (class == "MeshPart" || mesh_asset.is_some() || crate::skin::has_bones(doc, r))
         .then(|| crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str())));
     Some(ScenePart {
         layer: None,
@@ -1626,12 +1622,12 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
         skinned: skin_deps.as_ref().is_some_and(|d| !d.is_empty()),
-        deps: if class == "MeshPart" {
+        deps: {
             let mut deps = deps;
-            deps.extend(skin_deps.unwrap_or_default());
-            // The body part that draws a fitted garment redraws when the
-            // other body parts move (the garment is skinned to them, wrap.rs).
-            if crate::wrap::draws_garment(doc, inst.parent(), r) {
+            if let Some(sd) = skin_deps {
+                deps.extend(sd);
+            }
+            if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
                 if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
                     for c in m.children() {
                         if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
@@ -1640,8 +1636,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                     }
                 }
             }
-            deps
-        } else {
             deps
         },
         draw_offset,

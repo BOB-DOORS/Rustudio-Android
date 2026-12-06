@@ -70,7 +70,38 @@ struct AutoRigDesc {
     signature: u64,
     size: Vec3,
     initial_size: Option<Vec3>,
+    mesh_scale: Option<Vec3>,
+    mesh_offset: Vec3,
     bones: Vec<AutoBoneDesc>,
+}
+
+fn special_mesh_transform(doc: &Document, part: Ref) -> Option<(Vec3, Vec3)> {
+    let inst = doc.dom.get_by_ref(part)?;
+    if inst.class == "MeshPart" || inst.class.ends_with("Operation") {
+        return None;
+    }
+    for &c in inst.children() {
+        let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+        if ci.class == "SpecialMesh" {
+            let mesh_type = match doc.prop(c, "MeshType") {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::Int32(n)) => n as u32,
+                _ => 0,
+            };
+            if mesh_type == 5 {
+                let scale = match doc.prop(c, "Scale") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::ONE,
+                };
+                let offset = match doc.prop(c, "Offset") {
+                    Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                    _ => Vec3::ZERO,
+                };
+                return Some((scale, offset));
+            }
+        }
+    }
+    None
 }
 
 /// Synthetic anchor bone name pinned rigidly to the MeshPart (index 0 in auto-skinned `Base`).
@@ -183,6 +214,10 @@ fn extract_auto_rig(doc: &Document, part: Ref) -> Option<AutoRigDesc> {
     };
     let size = v("Size").unwrap_or(Vec3::ONE);
     let initial_size = v("InitialSize").or_else(|| v("MeshSize"));
+    let (mesh_scale, mesh_offset) = match special_mesh_transform(doc, part) {
+        Some((sc, off)) => (Some(sc), off),
+        None => (None, Vec3::ZERO),
+    };
 
     let mut sig: u64 = 0xcbf29ce484222325;
     hash_f32_q(&mut sig, size.x);
@@ -193,6 +228,17 @@ fn extract_auto_rig(doc: &Document, part: Ref) -> Option<AutoRigDesc> {
         hash_f32_q(&mut sig, is.x);
         hash_f32_q(&mut sig, is.y);
         hash_f32_q(&mut sig, is.z);
+    } else {
+        hash_bytes(&mut sig, &[0]);
+    }
+    if let Some(ms) = mesh_scale {
+        hash_bytes(&mut sig, &[2]);
+        hash_f32_q(&mut sig, ms.x);
+        hash_f32_q(&mut sig, ms.y);
+        hash_f32_q(&mut sig, ms.z);
+        hash_f32_q(&mut sig, mesh_offset.x);
+        hash_f32_q(&mut sig, mesh_offset.y);
+        hash_f32_q(&mut sig, mesh_offset.z);
     } else {
         hash_bytes(&mut sig, &[0]);
     }
@@ -208,7 +254,7 @@ fn extract_auto_rig(doc: &Document, part: Ref) -> Option<AutoRigDesc> {
             hash_f32_q(&mut sig, col.z);
         }
     }
-    Some(AutoRigDesc { signature: sig, size, initial_size, bones })
+    Some(AutoRigDesc { signature: sig, size, initial_size, mesh_scale, mesh_offset, bones })
 }
 
 #[inline]
@@ -227,9 +273,12 @@ fn dist_sq_point_to_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 /// per vertex, with smooth Gaussian + inverse-distance falloff along bone
 /// segments and clean root anchoring so the top of a cape/hair stays pinned.
 fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
-    let scale = match rig.initial_size {
-        Some(i) if i.min_element() > 1e-4 => rig.size / i,
-        _ => rig.size / raw.extent,
+    let scale = match rig.mesh_scale {
+        Some(ms) => ms,
+        None => match rig.initial_size {
+            Some(i) if i.min_element() > 1e-4 => rig.size / i,
+            _ => rig.size / raw.extent,
+        },
     };
     let safe_scale = Vec3::new(
         if scale.x.abs() > 1e-6 { scale.x } else { 1.0 },
@@ -237,10 +286,10 @@ fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
         if scale.z.abs() > 1e-6 { scale.z } else { 1.0 },
     );
     let to_part = raw.extent * scale;
+    let off = rig.mesh_offset;
 
     let m = rig.bones.len();
     let mut skin_bones = Vec::with_capacity(m + 1);
-    // Index 0: rigid anchor pinned to the MeshPart (always identity in `matrices`).
     skin_bones.push(rustudio_core::mesh::SkinBone {
         name: AUTO_SKIN_ANCHOR_BONE.to_string(),
         parent: None,
@@ -252,7 +301,7 @@ fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
             name: b.name.clone(),
             parent: Some(b.parent.map_or(0, |pi| pi + 1)),
             rot: b.rest_in_part.rot,
-            pos: raw.center + b.rest_in_part.pos / safe_scale,
+            pos: raw.center + (b.rest_in_part.pos - off) / safe_scale,
         });
     }
 
@@ -268,11 +317,11 @@ fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
     let mut seg_len_sum = 0.0f32;
     let mut seg_len_count = 0usize;
     for (idx, b) in rig.bones.iter().enumerate() {
-        let a = b.rest_in_part.pos;
+        let a = b.rest_in_part.pos - off;
         let mut segs = Vec::new();
         if !children[idx].is_empty() {
             for &ch in &children[idx] {
-                let c = rig.bones[ch].rest_in_part.pos;
+                let c = rig.bones[ch].rest_in_part.pos - off;
                 let len = a.distance(c);
                 if len > 1e-4 {
                     seg_len_sum += len;
@@ -281,8 +330,7 @@ fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
                 segs.push((a, c));
             }
         } else if let Some(p) = b.parent {
-            // Leaf / tip bone: extend slightly past the tip along the incoming bone direction.
-            let dir = a - rig.bones[p].rest_in_part.pos;
+            let dir = a - (rig.bones[p].rest_in_part.pos - off);
             segs.push((a, a + dir * 0.5));
         } else {
             segs.push((a, a));
@@ -295,10 +343,10 @@ fn build_auto_skin_base(raw: &RawMesh, rig: &AutoRigDesc) -> Arc<Base> {
     let mut root_anchors: Vec<(Vec3, Vec3, f32)> = Vec::new();
     for (idx, b) in rig.bones.iter().enumerate() {
         if b.parent.is_none() && !children[idx].is_empty() {
-            let root_pos = b.rest_in_part.pos;
+            let root_pos = b.rest_in_part.pos - off;
             let mut avg_child = Vec3::ZERO;
             for &ch in &children[idx] {
-                avg_child += rig.bones[ch].rest_in_part.pos;
+                avg_child += rig.bones[ch].rest_in_part.pos - off;
             }
             avg_child /= children[idx].len() as f32;
             let seg = avg_child - root_pos;
@@ -1321,10 +1369,16 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
     let n = base.skin.bones.len();
     let facs = base.facs.is_some().then(|| facs_offsets(doc, part, base, scale));
     let cfk = cf_key();
-    let part_cf = doc.dom.get_by_ref(part).map_or(
+    let raw_part_cf = doc.dom.get_by_ref(part).map_or(
         Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
         |inst| inst_cf(inst, cfk),
     );
+    let part_cf = match special_mesh_transform(doc, part) {
+        Some((_, off)) if off.length_squared() > 1e-10 => {
+            mul(&raw_part_cf, &Xform { pos: off, rot: Mat3::IDENTITY })
+        }
+        _ => raw_part_cf,
+    };
     let part_inv = inv(&part_cf);
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     let mut mats: Vec<Xform> = vec![ident; n];
@@ -1506,11 +1560,20 @@ fn deform_positions(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> V
 
 /// The world origin in a part's space (studs).
 pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
-    inv(&cf(doc, part, "CFrame")).pos
+    let base_cf = cf(doc, part, "CFrame");
+    let shifted = match special_mesh_transform(doc, part) {
+        Some((_, off)) if off.length_squared() > 1e-10 => {
+            mul(&base_cf, &Xform { pos: off, rot: Mat3::IDENTITY })
+        }
+        _ => base_cf,
+    };
+    inv(&shifted).pos
 }
 
-/// The part's Size / InitialSize (mesh units → studs), else Size / extent.
 pub fn scale_of(doc: &Document, part: Ref, base: &Base) -> Vec3 {
+    if let Some((sc, _)) = special_mesh_transform(doc, part) {
+        return sc;
+    }
     let v = |k: &str| match doc.prop(part, k) {
         Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
         _ => None,
@@ -1520,6 +1583,71 @@ pub fn scale_of(doc: &Document, part: Ref, base: &Base) -> Vec3 {
         Some(i) if i.min_element() > 1e-4 => size / i,
         _ => size / base.extent,
     }
+}
+
+fn build_subdivided_box_raw(nx: usize, ny: usize, nz: usize) -> Arc<RawMesh> {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut push_tri = |a: Vec3, b: Vec3, c: Vec3, n: Vec3, ua: Vec2, ub: Vec2, uc: Vec2| {
+        positions.push(a);
+        positions.push(b);
+        positions.push(c);
+        normals.push(n);
+        normals.push(n);
+        normals.push(n);
+        uvs.push(ua);
+        uvs.push(ub);
+        uvs.push(uc);
+    };
+    let mut push_face = |origin: Vec3, u_axis: Vec3, v_axis: Vec3, n: Vec3, su: usize, sv: usize| {
+        for iu in 0..su {
+            let u0 = iu as f32 / su as f32;
+            let u1 = (iu + 1) as f32 / su as f32;
+            for iv in 0..sv {
+                let v0 = iv as f32 / sv as f32;
+                let v1 = (iv + 1) as f32 / sv as f32;
+                let p00 = origin + u_axis * u0 + v_axis * v0;
+                let p10 = origin + u_axis * u1 + v_axis * v0;
+                let p11 = origin + u_axis * u1 + v_axis * v1;
+                let p01 = origin + u_axis * u0 + v_axis * v1;
+                push_tri(p00, p10, p11, n, Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1));
+                push_tri(p00, p11, p01, n, Vec2::new(u0, v0), Vec2::new(u1, v1), Vec2::new(u0, v1));
+            }
+        }
+    };
+    push_face(Vec3::new(-0.5, -0.5, 0.5), Vec3::X, Vec3::Y, Vec3::Z, nx, ny);
+    push_face(Vec3::new(0.5, -0.5, -0.5), -Vec3::X, Vec3::Y, -Vec3::Z, nx, ny);
+    push_face(Vec3::new(0.5, -0.5, 0.5), -Vec3::Z, Vec3::Y, Vec3::X, nz, ny);
+    push_face(Vec3::new(-0.5, -0.5, -0.5), Vec3::Z, Vec3::Y, -Vec3::X, nz, ny);
+    push_face(Vec3::new(-0.5, 0.5, 0.5), Vec3::X, -Vec3::Z, Vec3::Y, nx, nz);
+    push_face(Vec3::new(-0.5, -0.5, -0.5), Vec3::X, Vec3::Z, -Vec3::Y, nx, nz);
+    let colors = Vec::new();
+    Arc::new(RawMesh {
+        positions,
+        normals,
+        uvs,
+        colors,
+        extent: Vec3::ONE,
+        center: Vec3::ZERO,
+    })
+}
+
+pub fn primitive_base(doc: &Document, part: Ref, kind: crate::render::MeshKind) -> Option<(&'static str, Arc<Base>)> {
+    if !has_bones(doc, part) {
+        return None;
+    }
+    let rig = extract_auto_rig(doc, part)?;
+    static PRIM_BOX: std::sync::OnceLock<Arc<RawMesh>> = std::sync::OnceLock::new();
+    let key = match kind {
+        crate::render::MeshKind::Wedge => "__prim_wedge",
+        crate::render::MeshKind::CornerWedge => "__prim_corner_wedge",
+        crate::render::MeshKind::Cylinder => "__prim_cylinder",
+        crate::render::MeshKind::Ball => "__prim_ball",
+        _ => "__prim_block",
+    };
+    let raw = PRIM_BOX.get_or_init(|| build_subdivided_box_raw(6, 12, 2));
+    Some((key, get_or_build_auto_base(key, raw, &rig)))
 }
 
 /// Per-part mesh slots holding deformed copies (index, corner count), by
@@ -2179,6 +2307,111 @@ mod tests {
         let (mats, scale, origin) = pose(&doc, part, &b).expect("SmartBone_1 must deform mismatched mesh");
         let (deformed, _) = deform(&b, &mats, scale, origin);
         assert!(deformed[2].distance(b.positions[2]) > 0.1, "tip vertex did not move");
+    }
+
+    #[test]
+    fn special_mesh_accessory_with_smart_bones_deforms_with_scale_and_offset() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let acc = doc.dom.insert(ws, InstanceBuilder::new("Accessory").with_name("CapeAcc"));
+        let handle = doc.dom.insert(
+            acc,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        doc.dom.insert(
+            handle,
+            InstanceBuilder::new("SpecialMesh")
+                .with_property("MeshType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(5)))
+                .with_property("MeshId", "rbxassetid://999888777")
+                .with_property("Scale", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property("Offset", rbx_dom_weak::types::Vector3::new(0.0, -0.5, 0.0)),
+        );
+        let b1 = doc.dom.insert(
+            handle,
+            InstanceBuilder::new("Bone")
+                .with_name("SmartBone_1")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let _b2 = doc.dom.insert(
+            b1,
+            InstanceBuilder::new("Bone")
+                .with_name("SmartBone_2")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, -2.5, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        rig_changed();
+
+        let mesh_id = "test://special_mesh_cape_smartbones.mesh";
+        let mesh_text = "version 1.00\n2\n[-0.5,1.0,0][0,0,1][0,0,0][0.5,1.0,0][0,0,1][1,0,0][-0.5,-1.0,0][0,0,1][0,1,0][0.5,1.0,0][0,0,1][1,0,0][0.5,-1.0,0][0,0,1][1,1,0][-0.5,-1.0,0][0,0,1][0,1,0]";
+
+        assert!(part_has_bones(&doc, handle, mesh_id));
+        let auto_base = crate::skin::base(mesh_id, mesh_text.as_bytes()).expect("special mesh auto-skin");
+        assert!(pose(&doc, handle, &auto_base).is_none());
+
+        let rot = Mat3::from_rotation_x(std::f32::consts::FRAC_PI_4);
+        doc.dom.get_by_ref_mut(b1).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Transform"),
+            Variant::CFrame(Xform { pos: Vec3::ZERO, rot }.to_cframe()),
+        );
+        doc.revision += 1;
+
+        let (mats, scale, origin) = pose(&doc, handle, &auto_base).expect("rotated bone must deform special mesh");
+        assert!((scale - Vec3::splat(2.0)).length() < 1e-4);
+        let (deformed, _) = deform(&auto_base, &mats, scale, origin);
+        assert!(deformed[2].distance(auto_base.positions[2]) > 0.1);
+    }
+
+    #[test]
+    fn plain_part_with_smart_bones_deforms_via_primitive_base() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("CapePart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 4.0, 0.2))
+                .with_property("CFrame", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let b1 = doc.dom.insert(
+            part,
+            InstanceBuilder::new("Bone")
+                .with_name("SmartBone_1")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, 1.8, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let _b2 = doc.dom.insert(
+            b1,
+            InstanceBuilder::new("Bone")
+                .with_name("SmartBone_2")
+                .with_property("CFrame", Xform { pos: Vec3::new(0.0, -3.2, 0.0), rot: Mat3::IDENTITY }.to_cframe())
+                .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        rig_changed();
+
+        let (_key, base) = primitive_base(&doc, part, crate::render::MeshKind::Block).expect("primitive base");
+        assert!(pose(&doc, part, &base).is_none());
+
+        let rot = Mat3::from_rotation_x(std::f32::consts::FRAC_PI_4);
+        doc.dom.get_by_ref_mut(b1).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Transform"),
+            Variant::CFrame(Xform { pos: Vec3::ZERO, rot }.to_cframe()),
+        );
+        doc.revision += 1;
+
+        let (mats, scale, origin) = pose(&doc, part, &base).expect("rotated bone must deform primitive part");
+        let (deformed, _) = deform(&base, &mats, scale, origin);
+        let max_delta = deformed
+            .iter()
+            .zip(base.positions.iter())
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0f32, f32::max);
+        assert!(max_delta > 0.1, "primitive vertices did not move ({max_delta})");
     }
 }
 

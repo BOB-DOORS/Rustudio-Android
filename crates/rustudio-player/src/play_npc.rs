@@ -726,6 +726,11 @@ impl Game {
     /// After the world steps: each character's pose in both DataModels and
     /// its FloorMaterial.
     pub(super) fn npc_post(&mut self) {
+        if let Some(s) = self.play.as_mut() {
+            for npc in s.npcs.by_model.values_mut() {
+                npc.rig.refresh_bone_attachments(&self.doc);
+            }
+        }
         let Some(s) = self.play.as_ref() else { return };
         let fallen_height = s.physics.fallen_height;
         let poses = {

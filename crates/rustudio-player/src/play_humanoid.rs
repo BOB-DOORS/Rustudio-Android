@@ -126,15 +126,19 @@ pub(super) fn sync_character_accessories(doc: &mut Document, model: Ref, rig_typ
 
     let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
     for &p in &body_parts {
-        let kids: Vec<Ref> = doc
-            .dom
-            .get_by_ref(p)
-            .map(|i| i.children().to_vec())
-            .unwrap_or_default();
-        for c in kids {
-            if let Some(i) = doc.dom.get_by_ref(c) {
-                if i.class == "Attachment" {
-                    body_atts.insert(i.name.clone(), (p, cframe_of(doc, c, "CFrame")));
+        let mut stack = vec![p];
+        while let Some(cur) = stack.pop() {
+            let Some(inst) = doc.dom.get_by_ref(cur) else { continue };
+            for &c in inst.children() {
+                let Some(ci) = doc.dom.get_by_ref(c) else { continue };
+                if ci.class == "Attachment" {
+                    let xf = rustudio_core::attachment::in_part(doc, c, true)
+                        .map(|(_, x)| x)
+                        .unwrap_or_else(|| cframe_of(doc, c, "CFrame"));
+                    body_atts.entry(ci.name.clone()).or_insert((p, xf));
+                    stack.push(c);
+                } else if ci.class == "Bone" {
+                    stack.push(c);
                 }
             }
         }
@@ -652,6 +656,7 @@ impl Game {
         if server_root.is_some() {
             ch.dynamic.deferred_server_root = server_root;
         }
+        ch.rig.refresh_bone_attachments(&self.doc);
         let mut pose = ch.rig.solve(xf, &ch.dynamic.transforms);
         let server_pose = server_root.map(|xf| ch.rig.solve(xf, &ch.dynamic.transforms));
         pose.extend(self.tool_pose(&pose));
@@ -1697,6 +1702,7 @@ impl Game {
                 ch.dynamic.deferred_server_root = Some(xf);
             }
         }
+        ch.rig.refresh_bone_attachments(&self.doc);
         let pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
         // (the server copy keeps a server write until the body has gone there,
         // `hum_server_root`; the stepped pose is the client's)

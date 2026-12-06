@@ -524,7 +524,7 @@ impl SunShadows {
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
             let stale_dyn = self.drawn_dyn[i] != dyn_gen;
-            let turn = moving && if cfg!(target_os = "android") {
+            let turn = moving && stale_dyn && if cfg!(target_os = "android") {
                 [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i]
             } else {
                 [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i]

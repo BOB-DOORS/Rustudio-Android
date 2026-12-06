@@ -1089,6 +1089,8 @@ impl Editor {
         self.ui.anim = Default::default();
         self.game.reset_place_resources();
         self.toolbox.thumbs.clear_mem();
+        self.plugin_ui.clear_textures();
+        self.plugin_bar.clear_textures();
         self.game.doc = doc;
         rustudio_engine::bytecode_cache::prewarm(
             rustudio_engine::bytecode_cache::collect_script_sources(&self.game.doc),
@@ -3230,23 +3232,19 @@ impl Editor {
                             self.beta_features_changed = true;
                         }
 
-                        let mut vsync = crate::studio_settings::flag("Rendering", "VSync", true);
+                        let mut vsync = matches!(rs::performance_value("present"), "fifo" | "vsync");
                         if card(
                             ui,
                             &mut vsync,
                             "VSync",
-                            "Synchronizes frame presentation to display refresh (AutoVsync) to prevent tearing. Turn off for uncapped AutoNoVsync / Immediate FPS. Requires restart.",
+                            "Synchronizes frame presentation to display refresh (AutoVsync) to prevent tearing. Turn off for uncapped AutoNoVsync / Immediate FPS.",
                         ) {
-                            crate::studio_settings::set(
-                                "Rendering",
-                                "VSync",
-                                crate::studio_settings::Val::Bool(vsync),
-                            );
                             rs::set_choice(
                                 "present",
                                 if vsync { "fifo" } else { "novsync" },
                                 if cfg!(target_os = "android") { "novsync" } else { "mailbox" },
                             );
+                            eframe::egui_wgpu::winit::set_runtime_present_mode(crate::offscreen::present_mode(false));
                             self.beta_features_changed = true;
                         }
 
@@ -4173,29 +4171,25 @@ impl Editor {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
                 ui.separator();
-                let mut vsync = crate::studio_settings::flag("Rendering", "VSync", true);
+                let mut vsync = matches!(rustudio_core::rustudio_settings::performance_value("present"), "fifo" | "vsync");
                 let resp = ui
                     .checkbox(&mut vsync, RichText::new("VSync").small().color(theme::current().text_dim))
                     .on_hover_text(if vsync {
-                        "VSync: On (AutoVsync / FIFO). Click to switch to uncapped AutoNoVsync (applies on restart)."
+                        "VSync: On (AutoVsync / FIFO). Click to switch to uncapped AutoNoVsync."
                     } else {
-                        "VSync: Off (AutoNoVsync / Uncapped). Click to enable AutoVsync (applies on restart)."
+                        "VSync: Off (AutoNoVsync / Uncapped). Click to enable AutoVsync."
                     });
                 if resp.changed() {
-                    crate::studio_settings::set(
-                        "Rendering",
-                        "VSync",
-                        crate::studio_settings::Val::Bool(vsync),
-                    );
                     rustudio_core::rustudio_settings::set_choice(
                         "present",
                         if vsync { "fifo" } else { "novsync" },
                         if cfg!(target_os = "android") { "novsync" } else { "mailbox" },
                     );
+                    eframe::egui_wgpu::winit::set_runtime_present_mode(crate::offscreen::present_mode(false));
                     self.info(if vsync {
-                        "VSync enabled (AutoVsync). Restart to apply presentation mode."
+                        "VSync enabled (AutoVsync)."
                     } else {
-                        "VSync disabled (AutoNoVsync / Uncapped). Restart to apply presentation mode."
+                        "VSync disabled (AutoNoVsync / Uncapped)."
                     });
                 }
             });
@@ -5321,11 +5315,11 @@ impl eframe::App for RustudioApp {
         if let Some(s) = self.layout.as_mut() {
             s.save(&self.dock, &self.panels, &self.mobile_windows, &self.ed);
         }
-        let is_start = self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id;
-        if !is_start {
-            self.ed.autosave.flush_sync(&self.ed.game.doc, self.ed.game.play.is_some());
-        }
         if crate::android::lifecycle::is_backgrounded() {
+            let is_start = self.ed.start.visible && self.ed.game.doc.id == self.ed.start.doc_id;
+            if !is_start {
+                self.ed.autosave.flush_sync(&self.ed.game.doc, self.ed.game.play.is_some());
+            }
             self.watchdog.hidden();
             if let (Some(r), Some(rs)) = (self.ed.game.renderer.as_mut(), self.ed.game.render_state.as_ref()) {
                 r.release_transient_targets(rs);
@@ -5364,6 +5358,7 @@ impl eframe::App for RustudioApp {
             // pastes come with their text)
             crate::android::clipboard::before_frame(raw);
             crate::android::ime_bridge::before_frame(ctx, raw);
+            coalesce_pointer_moves(&mut raw.events);
             self.text_menu.before_frame(raw);
             self.text_bar.before_frame(raw);
             if !self.ed.scripts.portrait_queued_events.is_empty() {
@@ -5832,6 +5827,24 @@ impl RustudioApp {
                     let rs = self.ed.game.render_state.clone();
                     self.ed.game.trim_memory(rs.as_ref(), background_critical);
                     self.ed.toolbox.thumbs.clear_mem();
+                    if level >= 15 {
+                        self.ed.game.doc.trim_history_emergency();
+                        rustudio_physics::physics_mesh::clear_shape_cache();
+                        rustudio_render::skin::clear_caches();
+                        self.ed.plugin_ui.clear_textures();
+                        self.ed.plugin_bar.clear_textures();
+                        if let Some(lua) = self.ed.plugins.edit_lua() {
+                            let _ = lua.gc_collect();
+                        }
+                        if self.ed.game.play.is_some() {
+                            self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Client, |rt, _, _| {
+                                let _ = rt.lua.gc_collect();
+                            });
+                            self.ed.game.queue_play_side(rustudio_engine::runtime::Side::Server, |rt, _, _| {
+                                let _ = rt.lua.gc_collect();
+                            });
+                        }
+                    }
                     crate::android::memory::log_trim(level, background_critical);
                 }
             }
@@ -7178,8 +7191,12 @@ impl RustudioApp {
         let high_priority_repaint = ed.drag.is_some()
             || ed.game.play.is_some()
             || ed.game.is_starting_play()
+            || ed.place_loading()
             || ed.ui.anim.playing
             || ed.ui.smart_bones.shake.active
+            || ed.editor_joystick.is_active()
+            || ed.editor_joystick.velocity().length_squared() > 1e-4
+            || ed.touch_look.is_rotating()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.game.textures.decoding()
@@ -7192,11 +7209,10 @@ impl RustudioApp {
             || ed.harness.selftest.is_some()
             || ed.game.account.busy()
             || ed.asset_picker.busy()
+            || ed.plugin_ui.has_queued_input()
+            || ed.plugin_bar.icons.busy()
             || (workspace_active && ed.plugins.needs_idle_tick());
-        if high_priority_repaint || workspace_active || fps_cap.is_some() {
-            // Keep Playtest, animations/Test Shake, active plugins, configured FPS caps,
-            // and the visible Workspace viewport continuously ticking so the scene never
-            // drops to idle or freezes when there is no pointer/touch input.
+        if high_priority_repaint || fps_cap.is_some() {
             #[cfg(target_os = "android")]
             if let Some(cap) = fps_cap.filter(|&c| c > 0.0 && !has_input && ed.drag.is_none()) {
                 let period = std::time::Duration::from_secs_f32((1.0 / cap).clamp(0.001, 0.2));
@@ -8137,6 +8153,24 @@ pub(crate) fn coalesce_touch_moves(events: &mut Vec<egui::Event>) {
                 out.push(ev);
             }
             other => out.push(other),
+        }
+    }
+    *events = out;
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn coalesce_pointer_moves(events: &mut Vec<egui::Event>) {
+    if events.len() <= 1 {
+        return;
+    }
+    let mut out: Vec<egui::Event> = Vec::with_capacity(events.len());
+    for ev in events.drain(..) {
+        if matches!(ev, egui::Event::PointerMoved(_))
+            && matches!(out.last(), Some(egui::Event::PointerMoved(_)))
+        {
+            *out.last_mut().unwrap() = ev;
+        } else {
+            out.push(ev);
         }
     }
     *events = out;

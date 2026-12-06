@@ -543,6 +543,13 @@ impl PluginUi {
         self.core_text_focus_visible = false;
     }
 
+    pub fn clear_textures(&mut self) {
+        self.core.clear_textures();
+        for s in &mut self.slots {
+            s.gui.clear_textures();
+        }
+    }
+
     /// ViewportFrames drawn inside edit plugin widgets or CoreGui.
     pub fn collect_viewport_frames(&self, out: &mut HashSet<Ref>) {
         out.extend(self.core.viewport_frames().iter().copied());

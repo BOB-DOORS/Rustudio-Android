@@ -1489,7 +1489,7 @@ impl Editor {
             },
         );
         let context_menu_open = resp.context_menu_opened();
-        let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        let dt = ctx.input(|i| i.unstable_dt).min(0.1);
         let vp_input = rustudio_core::bench::scope("vp_input");
 
         if !self.game.is_playing() && self.game.cam.advance_view(dt) { ctx.request_repaint(); }
@@ -1524,9 +1524,15 @@ impl Editor {
         } else if !modal_open && !press_started_on_overlay && !hover_on_overlay && !context_menu_open && !over_selector && !ui_pointer && !(self.ui.show_gui && resp.hover_pos().is_some_and(|p| self.plugin_ui.core_sinks_wheel_at(p))) && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
-                let hit = self.ray_distance(&ray);
+                let hit = if self.harness.selftest.is_some() {
+                    self.ray_distance(&ray)
+                } else {
+                    None
+                };
                 self.game.cam.zoom_toward(ray.dir, notches, shift, &crate::studio_settings::camera_prefs());
-                self.last_zoom = Some((ray.dir, hit));
+                if self.harness.selftest.is_some() {
+                    self.last_zoom = Some((ray.dir, hit));
+                }
             }
         }
         if (modal_open || press_started_on_overlay) && self.game.look_grab.is_some() {
@@ -1645,9 +1651,15 @@ impl Editor {
                     let prefs = crate::studio_settings::camera_prefs();
                     if notches.abs() > 1e-4 {
                         let ray = self.game.cam.ray(rect, mt.center_pos);
-                        let hit = self.ray_distance(&ray);
+                        let hit = if self.harness.selftest.is_some() {
+                            self.ray_distance(&ray)
+                        } else {
+                            None
+                        };
                         self.game.cam.zoom_toward(ray.dir, notches, shift, &prefs);
-                        self.last_zoom = Some((ray.dir, hit));
+                        if self.harness.selftest.is_some() {
+                            self.last_zoom = Some((ray.dir, hit));
+                        }
                     }
                     let t = mt.translation_delta;
                     if t != Vec2::ZERO {
@@ -1769,13 +1781,26 @@ impl Editor {
         }
         let pre_interaction_rev = self.game.doc.revision;
         let pre_interaction_cam = (self.game.cam.pos, self.game.cam.yaw, self.game.cam.pitch);
-        let handles_computed = !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary));
+        let camera_moving = self.game.look_grab.is_some()
+            || resp.dragged_by(PointerButton::Middle)
+            || (alt && resp.dragged_by(PointerButton::Primary))
+            || moving
+            || self.editor_joystick.is_active()
+            || self.game.touch.mode().is_some_and(|m| {
+                matches!(
+                    m,
+                    rustudio_engine::touch_input::Mode::Look
+                        | rustudio_engine::touch_input::Mode::Multi
+                )
+            })
+            || ctx.input(|i| i.multi_touch().is_some());
+        let handles_computed = !camera_moving && !plugin_owns_viewport && !terrain_tool_owns_pointer && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary));
         let handles = if handles_computed {
             self.handles(rect)
         } else {
             Vec::new()
         };
-        let hover_handle = if self.drag.is_none() {
+        let hover_handle = if !camera_moving && self.drag.is_none() {
             pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
             None
@@ -1923,7 +1948,8 @@ impl Editor {
             .is_some_and(|orig| joystick_zone.is_some_and(|jr| jr.contains(orig)));
         let pointer_on_mobile_win = pointer.is_some_and(|p| self.mobile_window_rects.iter().any(|r| r.contains(p)));
         let pointer_on_overlay = pointer.is_some_and(|p| self.is_on_viewport_overlay(&ctx, p));
-        self.hover = if hover_handle.is_none()
+        self.hover = if !camera_moving
+            && hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
             && !in_play

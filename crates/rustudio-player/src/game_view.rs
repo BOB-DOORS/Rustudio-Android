@@ -28,7 +28,14 @@ impl Game {
             index.list().to_vec()
         };
         let d = &self.doc;
+        let scene = &self.scene;
         let Some(ws) = d.workspace() else { return Vec::new() };
+        let cache = &mut self.draw_cache.highlight_adornees;
+        if cache.0 != d.id || cache.1 != d.tree_revision {
+            cache.0 = d.id;
+            cache.1 = d.tree_revision;
+            cache.2.clear();
+        }
         let color = |r: Ref, k: &str, dflt: [f32; 3]| match d.prop(r, k) {
             Some(V::Color3(c)) => [c.r, c.g, c.b],
             Some(V::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
@@ -54,10 +61,16 @@ impl Game {
             if adornee.is_none() || !d.is_ancestor(ws, adornee) {
                 continue;
             }
-            let items: Vec<Ref> = std::iter::once(adornee)
-                .chain(d.dom.descendants_of(adornee).map(|i| i.referent()))
-                .filter(|r| self.scene.get(*r).is_some())
-                .collect();
+            let items = cache
+                .2
+                .entry(adornee)
+                .or_insert_with(|| {
+                    std::iter::once(adornee)
+                        .chain(d.dom.descendants_of(adornee).map(|i| i.referent()))
+                        .filter(|r| scene.get(*r).is_some())
+                        .collect()
+                })
+                .clone();
             if items.is_empty() {
                 continue;
             }
@@ -2212,16 +2225,17 @@ impl Game {
             self.terrain_grass_built.remove(&k);
             renderer.set_terrain_grass(&device, k, &[]);
         }
-        let mut pending: Vec<_> = self
+        let dist2 = |k: &[i32; 3]| {
+            let lo = Vec3::new(k[0] as f32, k[1] as f32, k[2] as f32) * chunk;
+            (self.cam.pos - self.cam.pos.clamp(lo, lo + Vec3::splat(chunk))).length_squared()
+        };
+        if let Some(k) = self
             .terrain_grass_chunks
             .iter()
             .filter(|k| !self.terrain_grass_built.contains(*k) && near(k, mech::GRASS_RADIUS * radius_scale))
             .copied()
-            .collect();
-        // Complete the visible working set before drawing this camera. Building
-        // one chunk per frame leaves holes after a teleport or a length edit.
-        pending.sort_unstable();
-        for k in pending {
+            .min_by(|a, b| dist2(a).total_cmp(&dist2(b)).then_with(|| a.cmp(b)))
+        {
             let blades = rustudio_core::terrain::grass_geometry_density(voxels, k, length, density);
             renderer.set_terrain_grass_geometry(&device, k, blades);
             self.terrain_grass_built.insert(k);
@@ -3491,7 +3505,25 @@ impl Game {
             }
         }
         let voxel = rustudio_render::lightocc::voxel_size(rustudio_render::lighting::soft_style(&self.doc));
-        let origin = rustudio_render::lightocc::origin_for(self.cam.pos, self.cam.forward(), voxel);
+        let origin = match st.lightocc_origin {
+            Some((prev_origin, prev_voxel, prev_doc))
+                if prev_voxel.to_bits() == voxel.to_bits() && prev_doc == self.doc.id =>
+            {
+                let dims = rustudio_render::lightocc::dims();
+                let prev_center = Vec3::new(
+                    (prev_origin[0] as f32 + dims[0] as f32 * 0.5) * voxel,
+                    (prev_origin[1] as f32 + dims[1] as f32 * 0.5) * voxel,
+                    (prev_origin[2] as f32 + dims[2] as f32 * 0.5) * voxel,
+                );
+                let step = mech::LIGHTOCC_SNAP as f32 * voxel;
+                if (self.cam.pos - prev_center).abs().max_element() < step * 1.25 {
+                    prev_origin
+                } else {
+                    rustudio_render::lightocc::origin_for(self.cam.pos, Vec3::ZERO, voxel)
+                }
+            }
+            _ => rustudio_render::lightocc::origin_for(self.cam.pos, Vec3::ZERO, voxel),
+        };
         let key = (origin, voxel, self.doc.id);
         let moved = st.lightocc_origin != Some(key);
         let stale = st.lightocc_dirty
@@ -3721,6 +3753,7 @@ pub struct DrawCache {
     /// Waiting parts held up only by these textures.
     wait_tex: std::collections::HashMap<Ref, Vec<String>>,
     totals: [usize; 4],
+    highlight_adornees: (u64, u64, std::collections::HashMap<Ref, Vec<Ref>>),
 }
 
 impl DrawCache {

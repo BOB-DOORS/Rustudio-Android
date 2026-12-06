@@ -1495,19 +1495,8 @@ pub fn run() -> eframe::Result<()> {
     if std::env::var_os("RUSTUDIO_CONTROL").is_some() {
         viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
     }
-    let vsync = crate::studio_settings::flag("Rendering", "VSync", true);
-    let no_vsync = (bench_mode && !(bench_vsync && harness.run.bench.is_some())) || !vsync;
-    let mut wgpu_options = offscreen::wgpu_options_with(no_vsync, wgpu_setup);
-    if !bench_mode
-        && std::env::var_os("RUSTUDIO_PRESENT").is_none()
-        && std::env::var_os("RUSTUDIO_PERF_PRESENT").is_none()
-    {
-        wgpu_options.surface.present_mode = if vsync {
-            eframe::egui_wgpu::wgpu::PresentMode::AutoVsync
-        } else {
-            eframe::egui_wgpu::wgpu::PresentMode::AutoNoVsync
-        };
-    }
+    let no_vsync = bench_mode && !(bench_vsync && harness.run.bench.is_some());
+    let wgpu_options = offscreen::wgpu_options_with(no_vsync, wgpu_setup);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];

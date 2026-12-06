@@ -255,17 +255,7 @@ pub fn run(app: AndroidApp) {
     // content: URI): copied into the app's folder and opened.
     let open = storage::launch_file(&app);
 
-    let vsync = crate::studio_settings::flag("Rendering", "VSync", true);
-    let mut wgpu_options = crate::offscreen::wgpu_options_with(!vsync, crate::wgpu_setup);
-    if std::env::var_os("RUSTUDIO_PRESENT").is_none()
-        && std::env::var_os("RUSTUDIO_PERF_PRESENT").is_none()
-    {
-        wgpu_options.surface.present_mode = if vsync {
-            eframe::egui_wgpu::wgpu::PresentMode::AutoVsync
-        } else {
-            eframe::egui_wgpu::wgpu::PresentMode::AutoNoVsync
-        };
-    }
+    let wgpu_options = crate::offscreen::wgpu_options_with(false, crate::wgpu_setup);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_title("rustudio").with_app_id("rustudio"),

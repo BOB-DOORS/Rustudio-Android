@@ -8061,9 +8061,14 @@ impl Runtime {
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
         let used = lua.used_memory();
+        let gc_threshold = if cfg!(target_os = "android") {
+            8 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
         let Some(busy) = lua
             .app_data_ref::<World>()
-            .filter(|w| w.doc.is_some() && (!w.orphans.is_empty() || used > 32 * 1024 * 1024))
+            .filter(|w| w.doc.is_some() && (!w.orphans.is_empty() || used > gc_threshold))
             .map(|w| w.gc_busy)
         else {
             return;

@@ -756,6 +756,25 @@ impl Scene {
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
+        let material_service_changed = marks.iter().any(|m| match *m {
+            doc::Mark::Prop(r, _) => doc
+                .class_any(r)
+                .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant")),
+            doc::Mark::Tree(r) => {
+                doc.class_any(r)
+                    .is_some_and(|c| matches!(c.as_str(), "MaterialService" | "MaterialVariant"))
+                    || doc.subtree(r).into_iter().any(|d| {
+                        doc.class_any(d).is_some_and(|c| {
+                            matches!(c.as_str(), "MaterialService" | "MaterialVariant")
+                        })
+                    })
+            }
+        });
+        if material_service_changed {
+            self.rebuild(doc);
+            self.terrain_dirty = true;
+            return;
+        }
         let mut full = std::mem::take(&mut self.scratch_full);
         let mut moved = std::mem::take(&mut self.scratch_moved);
         let mut restyled = std::mem::take(&mut self.scratch_restyled);

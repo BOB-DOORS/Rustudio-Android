@@ -1753,10 +1753,19 @@ impl Game {
         self.vf_draw_cache = Default::default();
         self.draw_cache = Default::default();
         self.effects = Default::default();
+        if let Some(renderer) = self.renderer.as_mut() {
+            if let Some(rs) = rs.as_ref() {
+                renderer.release_transient_targets(rs);
+            }
+            renderer.clear_items();
+        }
         self.gui.clear_textures();
         self.gui.on_document_changed();
         self.assets.clear_memory();
         self.textures.trim();
+        rustudio_render::skin::clear_caches();
+        rustudio_physics::physics_mesh::clear_shape_cache();
+        rustudio_core::assets::clear_place_generated();
         rustudio_engine::runtime::clear_engine_caches();
         host.document_changed(&self.doc);
         if !teleporting {

@@ -607,7 +607,9 @@ impl Renderer {
                 &self.probe.slot_views[self.probe.cur],
                 &self.probe.slot_views[self.probe.next()],
                 &self.brdf_view,
-                &self.lshadow,
+                self.lshadow.as_ref().map_or(&self.lshadow_dummy_view, |ls| &ls.moments_view),
+                &self.lshadow_sampler,
+                &self.lshadow_slots_buf,
                 self.reduced,
             );
             self.vf.targets.get_mut(&vf).unwrap().globals_bg = Some((bg_key.0, bg_key.1, bg_key.2, bg_key.3, bg));

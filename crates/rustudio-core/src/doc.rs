@@ -2226,6 +2226,42 @@ impl Document {
         }
     }
 
+    fn limbo_subtree_bytes(&self, r: Ref) -> usize {
+        let mut total = 0usize;
+        let mut stack = vec![r];
+        while let Some(cur) = stack.pop() {
+            if let Some(inst) = self.limbo.get_by_ref(cur) {
+                total = total
+                    .saturating_add(std::mem::size_of::<rbx_dom_weak::Instance>())
+                    .saturating_add(inst.name.len());
+                for (k, v) in &inst.properties {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(estimate_variant_bytes(v));
+                }
+                stack.extend_from_slice(inst.children());
+            }
+        }
+        total
+    }
+
+    fn command_bytes(&self, cmd: &Command) -> usize {
+        let mut bytes = estimate_command_bytes(cmd);
+        let mut seen = std::collections::HashSet::new();
+        for c in &cmd.changes {
+            let r = match c {
+                Change::Create { r, .. }
+                | Change::Remove { r, .. }
+                | Change::Destroy { r } => *r,
+                _ => continue,
+            };
+            if seen.insert(r) && self.limbo.get_by_ref(r).is_some() {
+                bytes = bytes.saturating_add(self.limbo_subtree_bytes(r));
+            }
+        }
+        bytes
+    }
+
     pub(super) fn enforce_history_budget(&mut self, force_gc: bool) {
         let mut evicted = false;
         while self.undo.len() > mech::UNDO_LIMIT {
@@ -2236,11 +2272,16 @@ impl Document {
             .undo
             .iter()
             .chain(self.redo.iter())
-            .map(estimate_command_bytes)
+            .map(|c| self.command_bytes(c))
             .sum();
         while total_bytes > mech::UNDO_BYTE_BUDGET && self.undo.len() > 1 {
             let removed = self.undo.remove(0);
-            total_bytes = total_bytes.saturating_sub(estimate_command_bytes(&removed));
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
+            evicted = true;
+        }
+        while total_bytes > mech::UNDO_BYTE_BUDGET && !self.redo.is_empty() {
+            let removed = self.redo.remove(0);
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
             evicted = true;
         }
         if evicted || force_gc {
@@ -2248,9 +2289,6 @@ impl Document {
         }
     }
 
-    /// Emergency memory trim (e.g. Android `onTrimMemory`): clears redo,
-    /// truncates undo to at most the last 20 steps within a 16 MiB budget,
-    /// and garbage-collects unreachable limbo instances.
     pub fn trim_history_emergency(&mut self) {
         const MAX_STEPS: usize = 20;
         const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -2259,10 +2297,10 @@ impl Document {
             let drop_count = self.undo.len() - MAX_STEPS;
             self.undo.drain(0..drop_count);
         }
-        let mut total_bytes: usize = self.undo.iter().map(estimate_command_bytes).sum();
+        let mut total_bytes: usize = self.undo.iter().map(|c| self.command_bytes(c)).sum();
         while total_bytes > MAX_BYTES && !self.undo.is_empty() {
             let removed = self.undo.remove(0);
-            total_bytes = total_bytes.saturating_sub(estimate_command_bytes(&removed));
+            total_bytes = total_bytes.saturating_sub(self.command_bytes(&removed));
         }
         self.gc_limbo();
     }

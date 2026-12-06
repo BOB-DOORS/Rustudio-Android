@@ -237,7 +237,7 @@ fn path_map(
 /// Content made while the program runs (meshes and textures from imported
 /// FBX models), under `rbxtemp://rustudio/...` ids.
 #[cfg(target_os = "android")]
-const GENERATED_MAX_BYTES: usize = 128 << 20;
+const GENERATED_MAX_BYTES: usize = 32 << 20;
 #[cfg(not(target_os = "android"))]
 const GENERATED_MAX_BYTES: usize = 192 << 20;
 const IMPORT_GENERATED_PREFIX: &str = "rbxtemp://rustudio/import/";
@@ -316,37 +316,33 @@ fn should_warn_missing_import_asset(id: &str) -> bool {
         .insert(id.to_string())
 }
 
+fn evict_generated_for(
+    map: &mut HashMap<String, Arc<Vec<u8>>>,
+    keep_id: &str,
+    incoming_bytes: usize,
+) {
+    let mut total: usize = map.values().map(|v| v.len()).sum();
+    if total.saturating_add(incoming_bytes) <= GENERATED_MAX_BYTES {
+        return;
+    }
+    let mut evictable: Vec<(String, usize)> = map
+        .iter()
+        .filter(|(k, v)| k.as_str() != keep_id && Arc::strong_count(v) == 1)
+        .map(|(k, v)| (k.clone(), v.len()))
+        .collect();
+    evictable.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, sz) in evictable {
+        if total.saturating_add(incoming_bytes) <= GENERATED_MAX_BYTES {
+            break;
+        }
+        if map.remove(&k).is_some() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
 pub fn register_generated(id: &str, bytes: Vec<u8>) {
     let arc = Arc::new(bytes);
-    {
-        let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        // Evict only unreferenced entries (strong_count == 1) when above the soft budget,
-        // protecting `rbxtemp://rustudio/import/` entries from mid-import eviction so live
-        // imported scene meshes/textures/sounds are never wiped out from under the user.
-        let mut total: usize = map.values().map(|v| v.len()).sum();
-        if total.saturating_add(arc.len()) > GENERATED_MAX_BYTES {
-            let mut evictable: Vec<(String, usize)> = map
-                .iter()
-                .filter(|(k, v)| {
-                    k.as_str() != id
-                        && !k.starts_with(IMPORT_GENERATED_PREFIX)
-                        && Arc::strong_count(v) == 1
-                })
-                .map(|(k, v)| (k.clone(), v.len()))
-                .collect();
-            evictable.sort_by(|a, b| b.1.cmp(&a.1));
-            for (k, sz) in evictable {
-                if total.saturating_add(arc.len()) <= GENERATED_MAX_BYTES {
-                    break;
-                }
-                if map.remove(&k).is_some() {
-                    total = total.saturating_sub(sz);
-                }
-            }
-        }
-        map.insert(id.to_string(), arc.clone());
-    }
     if id.starts_with(IMPORT_GENERATED_PREFIX) {
         if let Ok(mut w) = WARNED_MISSING_IMPORT_ASSETS.lock() {
             if let Some(set) = w.as_mut() {
@@ -355,6 +351,10 @@ pub fn register_generated(id: &str, bytes: Vec<u8>) {
         }
         persist_import_generated(id, &arc);
     }
+    let mut g = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    evict_generated_for(map, id, arc.len());
+    map.insert(id.to_string(), arc);
 }
 
 /// Release content whose owning Play DataModel has ended.
@@ -387,8 +387,9 @@ pub fn generated(id: &str) -> Option<Arc<Vec<u8>>> {
         if let Ok(bytes) = std::fs::read(&path) {
             let arc = Arc::new(bytes);
             if let Ok(mut g) = GENERATED.lock() {
-                g.get_or_insert_with(HashMap::new)
-                    .insert(id.to_string(), arc.clone());
+                let map = g.get_or_insert_with(HashMap::new);
+                evict_generated_for(map, id, arc.len());
+                map.insert(id.to_string(), arc.clone());
             }
             return Some(arc);
         }

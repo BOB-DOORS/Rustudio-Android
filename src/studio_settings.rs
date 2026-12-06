@@ -2128,6 +2128,11 @@ impl Dialog {
                                 });
                             if let Some(n) = picked {
                                 rs::set_choice(o.key, items[n].0, items[0].0);
+                                if o.key == "present" {
+                                    eframe::egui_wgpu::winit::set_runtime_present_mode(
+                                        crate::offscreen::present_mode(false),
+                                    );
+                                }
                             }
                         }
                         (OptKind::Path, Shown::Path(path)) => {

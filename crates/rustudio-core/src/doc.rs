@@ -581,7 +581,11 @@ fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -
         return None;
     };
     if value.ty() == expected {
-        return None;
+        return match value {
+            Variant::ColorSequence(cs) => normalize_color_sequence_variant(cs).map(Variant::ColorSequence),
+            Variant::NumberSequence(ns) => normalize_number_sequence_variant(ns).map(Variant::NumberSequence),
+            _ => None,
+        };
     }
     match (expected, value) {
         (VariantType::Content, Variant::String(s)) => Some(Variant::Content(if s.is_empty() {
@@ -631,8 +635,87 @@ fn coerce_property_for_serialization(class: &str, name: &str, value: &Variant) -
             c.g as f32 / 255.0,
             c.b as f32 / 255.0,
         ))),
+        (VariantType::Float32, Variant::Float64(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float32, Variant::Int32(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float32, Variant::Int64(v)) => Some(Variant::Float32(*v as f32)),
+        (VariantType::Float64, Variant::Float32(v)) => Some(Variant::Float64(f64::from(*v))),
+        (VariantType::Float64, Variant::Int32(v)) => Some(Variant::Float64(f64::from(*v))),
+        (VariantType::Int32, Variant::Int64(v)) => i32::try_from(*v).ok().map(Variant::Int32),
+        (VariantType::Int64, Variant::Int32(v)) => Some(Variant::Int64(i64::from(*v))),
         _ => None,
     }
+}
+
+fn normalize_color_sequence_variant(cs: &rbx_dom_weak::types::ColorSequence) -> Option<rbx_dom_weak::types::ColorSequence> {
+    use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
+    let mut kps: Vec<ColorSequenceKeypoint> = cs
+        .keypoints
+        .iter()
+        .map(|k| {
+            let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+            let c = Color3::new(
+                if k.color.r.is_finite() { k.color.r.clamp(0.0, 1.0) } else { 1.0 },
+                if k.color.g.is_finite() { k.color.g.clamp(0.0, 1.0) } else { 1.0 },
+                if k.color.b.is_finite() { k.color.b.clamp(0.0, 1.0) } else { 1.0 },
+            );
+            ColorSequenceKeypoint::new(t, c)
+        })
+        .collect();
+    kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+    if kps.is_empty() {
+        let white = Color3::new(1.0, 1.0, 1.0);
+        kps.push(ColorSequenceKeypoint::new(0.0, white));
+        kps.push(ColorSequenceKeypoint::new(1.0, white));
+    } else {
+        if kps[0].time > 0.0 {
+            let first = kps[0];
+            kps.insert(0, ColorSequenceKeypoint::new(0.0, first.color));
+        } else {
+            kps[0].time = 0.0;
+        }
+        if kps.last().unwrap().time < 1.0 {
+            let last = *kps.last().unwrap();
+            kps.push(ColorSequenceKeypoint::new(1.0, last.color));
+        } else {
+            kps.last_mut().unwrap().time = 1.0;
+        }
+    }
+    let normalized = ColorSequence { keypoints: kps };
+    (normalized != *cs).then_some(normalized)
+}
+
+fn normalize_number_sequence_variant(ns: &rbx_dom_weak::types::NumberSequence) -> Option<rbx_dom_weak::types::NumberSequence> {
+    use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint};
+    let mut kps: Vec<NumberSequenceKeypoint> = ns
+        .keypoints
+        .iter()
+        .map(|k| {
+            let t = if k.time.is_finite() { k.time.clamp(0.0, 1.0) } else { 0.0 };
+            let v = if k.value.is_finite() { k.value } else { 0.0 };
+            let e = if k.envelope.is_finite() { k.envelope.max(0.0) } else { 0.0 };
+            NumberSequenceKeypoint::new(t, v, e)
+        })
+        .collect();
+    kps.sort_by(|a, b| a.time.total_cmp(&b.time));
+    if kps.is_empty() {
+        kps.push(NumberSequenceKeypoint::new(0.0, 0.0, 0.0));
+        kps.push(NumberSequenceKeypoint::new(1.0, 0.0, 0.0));
+    } else {
+        if kps[0].time > 0.0 {
+            let first = kps[0];
+            kps.insert(0, NumberSequenceKeypoint::new(0.0, first.value, first.envelope));
+        } else {
+            kps[0].time = 0.0;
+        }
+        if kps.last().unwrap().time < 1.0 {
+            let last = *kps.last().unwrap();
+            kps.push(NumberSequenceKeypoint::new(1.0, last.value, last.envelope));
+        } else {
+            kps.last_mut().unwrap().time = 1.0;
+        }
+    }
+    let normalized = NumberSequence { keypoints: kps };
+    (normalized != *ns).then_some(normalized)
 }
 
 fn dom_needs_serialization_sanitization(dom: &WeakDom, roots: &[Ref]) -> bool {
@@ -641,6 +724,12 @@ fn dom_needs_serialization_sanitization(dom: &WeakDom, roots: &[Ref]) -> bool {
         let Some(inst) = dom.get_by_ref(r) else {
             continue;
         };
+        if matches!(inst.class.as_str(), "TextLabel" | "TextButton" | "TextBox")
+            && matches!(inst.properties.get(&ustr("TextScaled")), Some(Variant::Bool(true)))
+            && !matches!(inst.properties.get(&ustr("TextWrapped")), Some(Variant::Bool(true)))
+        {
+            return true;
+        }
         for (name, val) in &inst.properties {
             if coerce_property_for_serialization(inst.class.as_str(), name.as_str(), val).is_some() {
                 return true;
@@ -671,6 +760,12 @@ pub fn sanitize_dom_for_serialization(dom: &mut WeakDom, roots: &[Ref]) {
             .collect();
         for (name, fixed) in updates {
             inst.properties.insert(name, fixed);
+        }
+        if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox")
+            && matches!(inst.properties.get(&ustr("TextScaled")), Some(Variant::Bool(true)))
+            && !matches!(inst.properties.get(&ustr("TextWrapped")), Some(Variant::Bool(true)))
+        {
+            inst.properties.insert(ustr("TextWrapped"), Variant::Bool(true));
         }
         stack.extend_from_slice(inst.children());
     }
@@ -2181,6 +2276,7 @@ impl Document {
                 let class = self.dom.get_by_ref(*r)?.class;
                 screen_insets_twin(class.as_str(), name.as_str(), value)
                     .or_else(|| lighting_time_twin(class.as_str(), name.as_str(), value))
+                    .or_else(|| text_scaled_twin(class.as_str(), name.as_str(), value))
                     .or_else(|| {
                         let twin = content_twin(name.as_str())?;
                         let v = match value {
@@ -2277,6 +2373,7 @@ impl Document {
             let class = inst.class.as_str();
             screen_insets_twin(class, name.as_str(), &value)
                 .or_else(|| lighting_time_twin(class, name.as_str(), &value))
+                .or_else(|| text_scaled_twin(class, name.as_str(), &value))
                 .or_else(|| {
                     let twin = content_twin(name.as_str())?;
                     let v = match &value {
@@ -5227,6 +5324,20 @@ pub fn lighting_time_twin(class: &str, name: &str, value: &Variant) -> Option<(&
     }
 }
 
+
+/// In Roblox Studio, enabling `TextScaled` on a `TextLabel`, `TextButton`, or
+/// `TextBox` also enables `TextWrapped` so scaled text replicates consistently.
+pub fn text_scaled_twin(class: &str, name: &str, value: &Variant) -> Option<(&'static str, Variant)> {
+    if matches!(class, "TextLabel" | "TextButton" | "TextBox")
+        && name == "TextScaled"
+        && matches!(value, Variant::Bool(true))
+    {
+        Some(("TextWrapped", Variant::Bool(true)))
+    } else {
+        None
+    }
+}
+
 /// The Content twin newer files keep a legacy asset-id property in
 /// (MeshId → MeshContent …). Roblox treats the pair as one property: setting
 /// either changes both.
@@ -7133,5 +7244,100 @@ mod binary_salvage_tests {
             .filter_map(|&r| repaired.get_by_ref(r).map(|i| i.name.as_str()))
             .collect();
         assert_eq!(names, vec!["FirstPart", "SecondPart"]);
+    }
+
+
+    #[test]
+    fn text_scaled_and_uigradient_binary_round_trip() {
+        use rbx_dom_weak::types::{
+            Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint,
+            Vector2,
+        };
+
+        let mut doc = Document::new_place();
+        let sg = doc.find_child(doc.dom.root_ref(), "StarterGui").unwrap();
+        let gui = doc.insert(sg, InstanceBuilder::new("ScreenGui").with_name("Hud"));
+        let lbl = doc.insert(gui, InstanceBuilder::new("TextLabel").with_name("Title"));
+        let btn = doc.insert(gui, InstanceBuilder::new("TextButton").with_name("Action"));
+        let box_ref = doc.insert(gui, InstanceBuilder::new("TextBox").with_name("Input"));
+        let grad = doc.insert(lbl, InstanceBuilder::new("UIGradient").with_name("Grad"));
+
+        doc.set_props(
+            "Enable TextScaled",
+            vec![
+                (lbl, ustr("TextScaled"), Variant::Bool(true)),
+                (btn, ustr("TextScaled"), Variant::Bool(true)),
+                (box_ref, ustr("TextScaled"), Variant::Bool(true)),
+            ],
+            None,
+        );
+        // Verify TextWrapped twin was automatically set when enabling TextScaled.
+        assert_eq!(doc.prop(lbl, "TextWrapped"), Some(Variant::Bool(true)));
+
+        let expected_color = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(0.5, Color3::new(0.0, 1.0, 0.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+            ],
+        };
+        let expected_transp = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(0.5, 0.4, 0.05),
+                NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+            ],
+        };
+        // Intentionally supply Float64 for Rotation and unsorted/unpinned sequence endpoints
+        // to verify sanitization coerces and normalizes them before rbx_binary export.
+        let unsorted_color = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(1.0, Color3::new(0.0, 0.0, 1.0)),
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(0.5, Color3::new(0.0, 1.0, 0.0)),
+            ],
+        };
+        doc.set_props(
+            "Set UIGradient",
+            vec![
+                (grad, ustr("Color"), Variant::ColorSequence(unsorted_color)),
+                (grad, ustr("Transparency"), Variant::NumberSequence(expected_transp.clone())),
+                (grad, ustr("Offset"), Variant::Vector2(Vector2::new(0.25, -0.5))),
+                (grad, ustr("Rotation"), Variant::Float64(45.0)),
+                (grad, ustr("Enabled"), Variant::Bool(false)),
+            ],
+            None,
+        );
+
+        // 1. Zstd publish path (save_snapshot + rbx_binary::Serializer::Zstd)
+        let (dom, roots) = doc.save_snapshot();
+        let mut zstd_bytes = Vec::new();
+        rbx_binary::Serializer::new()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut zstd_bytes, &dom, &roots)
+            .expect("zstd serialize");
+
+        // 2. Local .rbxl path (encode_all)
+        let local_bytes = doc.encode_all(false).expect("local rbxl serialize");
+
+        for bytes in [&zstd_bytes, &local_bytes] {
+            let loaded = rbx_binary::from_reader(Cursor::new(bytes.as_slice())).expect("decode rbxl");
+            let loaded_lbl = loaded.descendants().find(|i| i.class == "TextLabel" && i.name == "Title").unwrap();
+            assert_eq!(loaded_lbl.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+            assert_eq!(loaded_lbl.properties.get(&ustr("TextWrapped")), Some(&Variant::Bool(true)));
+
+            let loaded_btn = loaded.descendants().find(|i| i.class == "TextButton" && i.name == "Action").unwrap();
+            assert_eq!(loaded_btn.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+
+            let loaded_box = loaded.descendants().find(|i| i.class == "TextBox" && i.name == "Input").unwrap();
+            assert_eq!(loaded_box.properties.get(&ustr("TextScaled")), Some(&Variant::Bool(true)));
+
+            let loaded_grad = loaded.descendants().find(|i| i.class == "UIGradient" && i.name == "Grad").unwrap();
+            assert_eq!(loaded_grad.properties.get(&ustr("Color")), Some(&Variant::ColorSequence(expected_color.clone())));
+            assert_eq!(loaded_grad.properties.get(&ustr("Transparency")), Some(&Variant::NumberSequence(expected_transp.clone())));
+            assert_eq!(loaded_grad.properties.get(&ustr("Offset")), Some(&Variant::Vector2(Vector2::new(0.25, -0.5))));
+            assert_eq!(loaded_grad.properties.get(&ustr("Rotation")), Some(&Variant::Float32(45.0)));
+            assert_eq!(loaded_grad.properties.get(&ustr("Enabled")), Some(&Variant::Bool(false)));
+        }
     }
 }

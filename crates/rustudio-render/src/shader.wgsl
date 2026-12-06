@@ -1824,10 +1824,13 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         // Neon glows at its own colour, unlit (and blooms). See-through
         // Neon blends the same radiance (neon_over_scene below).
         c = base * base * NEON_GLOW;
-    } else if (spec_pred(2u, g.perf.x < 1.5)) {
+    } else if (spec_pred(2u, g.perf.x < 1.5) && !(SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5)) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
         // environment BRDF, sky reflections, sun highlight or local lights.
+        // Glass (kind == 3) keeps its own composite path below (pipe_glass has
+        // no hardware alpha blend, so skipping is_glass would overwrite pixels
+        // with opaque darkened diffuse at quality levels 1..=14).
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
         let shadow = select(1.0, sun_shadow(in.world, normalize(in.normal)), ndl > 0.0);

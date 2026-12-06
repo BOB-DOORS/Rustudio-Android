@@ -5606,7 +5606,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let xf = model_pivot(&*world(lua)?, r);
         return Ok(Some(cframe_value(lua, xf)?));
     }
-    if class == "Attachment" && matches!(key, "Rotation" | "WorldRotation") {
+    if doc::is_a(class, "Attachment") && matches!(key, "Rotation" | "WorldRotation") {
         // Older names of Orientation / WorldOrientation.
         let canon = if key == "Rotation" { "Orientation" } else { "WorldOrientation" };
         return index_alias(lua, r, canon);

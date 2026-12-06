@@ -1652,7 +1652,10 @@ fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     let is = |b: &str| rustudio_core::doc::is_a(&class, b);
     Ok(if is("BasePart") {
         Some(part_xform(lua, t)?)
-    } else if class == "Attachment" {
+    } else if class == "Bone" {
+        let w = world(lua)?;
+        Some(rustudio_core::attachment::world(w.d(), t, true).unwrap_or_else(|| rustudio_core::attachment::local(w.d(), t, true)))
+    } else if is("Attachment") {
         let (local, part) = attachment_frames(lua, t)?;
         Some(compose(&part, &local))
     } else if class == "Camera" {

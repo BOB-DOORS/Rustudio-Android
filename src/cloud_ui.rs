@@ -1697,17 +1697,32 @@ impl CloudUi {
         self.conflict = None;
         self.save_pending = true;
         let avatar_type = doc_avatar_type(doc);
+        let doc_dir = doc.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let (mut dom, roots) = doc.save_snapshot();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
             let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
-                // Upload any local imported `rbxtemp://rustudio/import/...` meshes,
+                // Upload any local imported `rbxtemp://rustudio/...` or local-file meshes,
                 // textures, and audio to Roblox before serializing so published
-                // MeshParts never render invisible in live Roblox games.
-                let uploaded_count = materialize_local_assets_for_publish(&api, None, &mut dom);
+                // Decals, ImageLabels, MeshParts, and SurfaceAppearances render visibly.
+                let group_id = job
+                    .origin
+                    .as_ref()
+                    .filter(|o| o.creator_type == rustudio_account::CreatorKind::Group && o.creator_id > 0)
+                    .map(|o| o.creator_id);
+                let (uploaded_count, warnings) = materialize_local_assets_for_publish_with_dir(
+                    &api,
+                    group_id,
+                    &mut dom,
+                    doc_dir.as_deref(),
+                );
+                for warn in warnings {
+                    let _ = tx.send(Msg::Log(Level::Warn, warn));
+                }
                 if uploaded_count > 0 {
+                    rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
                     let _ = tx.send(Msg::Log(
                         Level::Info,
                         format!("Uploaded {uploaded_count} local imported asset(s) to Roblox before publishing"),
@@ -8933,25 +8948,109 @@ mod saved_terrain_tests {
     }
 }
 
-/// Uploads any local `rbxtemp://rustudio/import/...` meshes, textures, and audio
-/// referenced in `dom` to Roblox and rewrites their `Content`/`ContentId` properties
-/// to real `rbxassetid://<id>` URIs so imported MeshParts render visibly in live games.
+/// Returns whether `uri` points to a local Rustudio generated asset
+/// (`rbxtemp://rustudio/...`) or local filesystem path (`file://...` or raw path)
+/// that must be uploaded to Roblox before publishing a place.
+fn is_local_uploadable_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    !trimmed.is_empty()
+        && (trimmed.starts_with("rbxtemp://rustudio/") || rustudio_core::assets::is_local_path(trimmed))
+}
+
+/// Reads local asset bytes for a `rbxtemp://rustudio/...` generated asset or a
+/// local filesystem path (optionally relative to `doc_dir`).
+fn read_local_asset_bytes(uri: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u8>> {
+    let trimmed = uri.trim();
+    if trimmed.starts_with("rbxtemp://") {
+        return rustudio_core::assets::generated(trimmed).map(|b| (*b).clone());
+    }
+    if rustudio_core::assets::is_local_path(trimmed) {
+        let resolved = rustudio_core::assets::resolve(trimmed, doc_dir)?;
+        return std::fs::read(resolved).ok();
+    }
+    None
+}
+
+/// Normalizes image bytes for Roblox upload: preserves valid PNG and JPEG
+/// payloads and converts WebP/BMP/TGA/other formats to PNG so Roblox accepts
+/// every imported texture reliably.
+fn prepare_image_upload_bytes(bytes: Vec<u8>) -> (&'static str, &'static str, Vec<u8>) {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return ("texture.png", "image/png", bytes);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return ("texture.jpg", "image/jpeg", bytes);
+    }
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let mut png = Vec::new();
+        if img
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .is_ok()
+            && !png.is_empty()
+        {
+            return ("texture.png", "image/png", png);
+        }
+    }
+    ("texture.png", "image/png", bytes)
+}
+
+fn publish_content_twin(prop: &str) -> Option<&'static str> {
+    rustudio_core::doc::content_twin(prop).or(match prop {
+        "EmissiveMask" => Some("EmissiveMaskContent"),
+        "BaseTextureId" => Some("BaseTextureContent"),
+        "OverlayTextureId" => Some("OverlayTextureContent"),
+        "FallbackImage" => Some("FallbackImageContent"),
+        _ => None,
+    })
+}
+
+fn publish_legacy_names(prop: &str) -> Vec<&'static str> {
+    let mut out = rustudio_core::doc::content_legacy_names(prop);
+    if out.is_empty() {
+        match prop {
+            "EmissiveMaskContent" => out.push("EmissiveMask"),
+            "BaseTextureContent" => out.push("BaseTextureId"),
+            "OverlayTextureContent" => out.push("OverlayTextureId"),
+            "FallbackImageContent" => out.push("FallbackImage"),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Uploads any local `rbxtemp://rustudio/...` or local-file meshes, textures,
+/// and audio referenced in `dom` to Roblox and rewrites BOTH their legacy
+/// `ContentId` and modern `*Content` (`Variant::Content`) properties to real
+/// `rbxassetid://<id>` URIs so imported assets render visibly in Roblox Studio
+/// and live Roblox games.
+#[allow(dead_code)]
 pub(crate) fn materialize_local_assets_for_publish(
     api: &rustudio_account::cloud::CloudApi,
     group_id: Option<u64>,
     dom: &mut rbx_dom_weak::WeakDom,
 ) -> usize {
+    materialize_local_assets_for_publish_with_dir(api, group_id, dom, None).0
+}
+
+pub(crate) fn materialize_local_assets_for_publish_with_dir(
+    api: &rustudio_account::cloud::CloudApi,
+    group_id: Option<u64>,
+    dom: &mut rbx_dom_weak::WeakDom,
+    doc_dir: Option<&std::path::Path>,
+) -> (usize, Vec<String>) {
     use rbx_dom_weak::types::{Content, ContentId, Variant};
     use std::collections::HashMap;
 
-    const LOCAL_PREFIX: &str = "rbxtemp://rustudio/import/";
     const PROP_KINDS: &[(&str, &str)] = &[
+        // Meshes
         ("MeshId", "Mesh"),
         ("MeshContent", "Mesh"),
+        // Decals, Textures, MeshParts, SpecialMesh, FileMesh, ParticleEmitter, Beam, Trail, Tool
         ("TextureID", "Image"),
         ("TextureId", "Image"),
         ("TextureContent", "Image"),
         ("Texture", "Image"),
+        // SurfaceAppearance / MaterialVariant / Decal PBR
         ("ColorMap", "Image"),
         ("ColorMapContent", "Image"),
         ("NormalMap", "Image"),
@@ -8960,11 +9059,60 @@ pub(crate) fn materialize_local_assets_for_publish(
         ("RoughnessMapContent", "Image"),
         ("MetalnessMap", "Image"),
         ("MetalnessMapContent", "Image"),
+        ("EmissiveMask", "Image"),
         ("EmissiveMaskContent", "Image"),
+        // GUI images (ImageLabel, ImageButton, ScrollingFrame, ImageHandleAdornment, AdGui)
         ("Image", "Image"),
         ("ImageContent", "Image"),
+        ("HoverImage", "Image"),
+        ("HoverImageContent", "Image"),
+        ("PressedImage", "Image"),
+        ("PressedImageContent", "Image"),
+        ("TopImage", "Image"),
+        ("TopImageContent", "Image"),
+        ("MidImage", "Image"),
+        ("MidImageContent", "Image"),
+        ("BottomImage", "Image"),
+        ("BottomImageContent", "Image"),
+        ("FallbackImage", "Image"),
+        ("FallbackImageContent", "Image"),
+        // Sky
+        ("SkyboxBk", "Image"),
+        ("SkyboxBackContent", "Image"),
+        ("SkyboxDn", "Image"),
+        ("SkyboxDownContent", "Image"),
+        ("SkyboxFt", "Image"),
+        ("SkyboxFrontContent", "Image"),
+        ("SkyboxLf", "Image"),
+        ("SkyboxLeftContent", "Image"),
+        ("SkyboxRt", "Image"),
+        ("SkyboxRightContent", "Image"),
+        ("SkyboxUp", "Image"),
+        ("SkyboxUpContent", "Image"),
+        ("SunTextureId", "Image"),
+        ("SunTextureContent", "Image"),
+        ("MoonTextureId", "Image"),
+        ("MoonTextureContent", "Image"),
+        // Clothing & CharacterMesh
+        ("ShirtTemplate", "Image"),
+        ("ShirtTemplateContent", "Image"),
+        ("PantsTemplate", "Image"),
+        ("PantsTemplateContent", "Image"),
+        ("Graphic", "Image"),
+        ("GraphicContent", "Image"),
+        ("BaseTextureId", "Image"),
+        ("BaseTextureContent", "Image"),
+        ("OverlayTextureId", "Image"),
+        ("OverlayTextureContent", "Image"),
+        // Cursors
+        ("CursorIcon", "Image"),
+        ("CursorIconContent", "Image"),
+        ("ActivatedCursorIcon", "Image"),
+        ("ActivatedCursorIconContent", "Image"),
+        // Audio
         ("SoundId", "Audio"),
         ("AudioContent", "Audio"),
+        ("Asset", "Audio"),
     ];
 
     let mut targets: Vec<(rbx_dom_weak::types::Ref, &'static str, &'static str, String)> = Vec::new();
@@ -8980,68 +9128,78 @@ pub(crate) fn materialize_local_assets_for_publish(
                 _ => None,
             };
             if let Some(uri) = uri_opt {
-                if uri.starts_with(LOCAL_PREFIX) {
-                    targets.push((r, prop, kind, uri.to_string()));
+                if is_local_uploadable_uri(uri) {
+                    targets.push((r, prop, kind, uri.trim().to_string()));
                 }
             }
         }
         stack.extend_from_slice(inst.children());
     }
     if targets.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     let mut uploaded: HashMap<String, String> = HashMap::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut count = 0usize;
     for (_, _, kind, uri) in &targets {
-        if uploaded.contains_key(uri) {
+        if uploaded.contains_key(uri) || failed.contains(uri) {
             continue;
         }
-        let Some(bytes) = rustudio_core::assets::generated(uri) else {
+        let Some(bytes) = read_local_asset_bytes(uri, doc_dir) else {
+            let msg = format!("Pre-publish upload skipped for {kind} {uri}: local asset bytes not found");
+            log::warn!("{msg}");
+            warnings.push(msg);
+            failed.insert(uri.clone());
             continue;
         };
-        let (filename, mime) = match *kind {
-            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data"),
-            "Image" => {
-                if bytes.starts_with(b"\xFF\xD8") {
-                    ("texture.jpg", "image/jpeg")
-                } else {
-                    ("texture.png", "image/png")
-                }
-            }
+        let (filename, mime, payload) = match *kind {
+            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data", bytes),
+            "Image" => prepare_image_upload_bytes(bytes),
             "Audio" => {
-                if bytes.starts_with(b"OggS") {
+                let (f, m) = if bytes.starts_with(b"OggS") {
                     ("audio.ogg", "audio/ogg")
                 } else if bytes.starts_with(b"RIFF") {
                     ("audio.wav", "audio/wav")
                 } else {
                     ("audio.mp3", "audio/mpeg")
-                }
+                };
+                (f, m, bytes)
             }
             _ => continue,
         };
         let display_name = uri
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or("ImportedAsset");
-        match api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &bytes) {
+        let upload_res = if *kind == "Image" {
+            api.upload_image(display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+        } else {
+            api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+        };
+        match upload_res {
             Ok(asset_id) => {
                 uploaded.insert(uri.clone(), format!("rbxassetid://{asset_id}"));
                 count += 1;
             }
             Err(err) => {
-                log::warn!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+                let msg = format!("Pre-publish upload failed for {kind} {uri}: {}", err.0);
+                log::warn!("{msg}");
+                warnings.push(msg);
+                failed.insert(uri.clone());
             }
         }
     }
 
     if uploaded.is_empty() {
-        return 0;
+        return (0, warnings);
     }
     for (r, prop, _, uri) in targets {
         let Some(new_uri) = uploaded.get(&uri) else { continue };
         let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        let class_name = inst.class.as_str().to_string();
         let key = rbx_dom_weak::ustr(prop);
         let new_val = match inst.properties.get(&key) {
             Some(Variant::ContentId(_)) => Some(Variant::ContentId(ContentId::from(new_uri.clone()))),
@@ -9052,6 +9210,255 @@ pub(crate) fn materialize_local_assets_for_publish(
         if let Some(v) = new_val {
             inst.properties.insert(key, v);
         }
+        // Keep legacy ContentId and modern *Content twins strictly in sync so
+        // Roblox Studio and live Roblox clients never read a stale/empty twin.
+        if let Some(twin) = publish_content_twin(prop) {
+            let twin_key = rbx_dom_weak::ustr(twin);
+            let twin_val = match inst.properties.get(&twin_key) {
+                Some(Variant::ContentId(_)) => Variant::ContentId(ContentId::from(new_uri.clone())),
+                _ => Variant::Content(Content::from_uri(new_uri.clone())),
+            };
+            inst.properties.insert(twin_key, twin_val);
+        }
+        for legacy in publish_legacy_names(prop) {
+            let legacy_key = rbx_dom_weak::ustr(legacy);
+            if inst.properties.contains_key(&legacy_key)
+                || rustudio_core::doc::has_prop(&class_name, legacy)
+            {
+                inst.properties
+                    .insert(legacy_key, Variant::ContentId(ContentId::from(new_uri.clone())));
+            }
+        }
     }
-    count
+    (count, warnings)
+}
+
+#[cfg(test)]
+mod publish_asset_tests {
+    use super::*;
+    use rbx_dom_weak::types::{Content, ContentId, Variant};
+    use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
+    use rustudio_account::mock::{MockReply, MockRequest, MockServer};
+    use rustudio_account::session::{Cookie, Profile, Session};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn mock_cloud_api(server: &MockServer) -> CloudApi {
+        let session = Session::unchecked(
+            Cookie::new("mock-session-not-a-real-cookie").unwrap(),
+            Profile {
+                id: 1,
+                name: "tester".into(),
+                display_name: "Tester".into(),
+            },
+        );
+        CloudApi::new(session, Endpoints::mock(&server.base), None)
+    }
+
+    #[test]
+    fn materialize_discovers_all_texture_and_image_props_and_syncs_content_twins() {
+        let next_id = Arc::new(AtomicU64::new(5000));
+        let next_srv = next_id.clone();
+        let server = MockServer::start(Arc::new(move |req: &MockRequest| {
+            let path = req.path.as_str();
+            if req.method == "POST" && path == "/apis/assets/user-auth/v1/assets" {
+                let body_str = String::from_utf8_lossy(&req.body);
+                let json_start = body_str
+                    .find("Content-Type: application/json\r\n\r\n")
+                    .expect("multipart request json")
+                    + "Content-Type: application/json\r\n\r\n".len();
+                let json_end = body_str[json_start..]
+                    .find("\r\n--")
+                    .map(|i| json_start + i)
+                    .expect("multipart boundary");
+                let payload: serde_json::Value =
+                    serde_json::from_str(&body_str[json_start..json_end]).expect("valid json");
+                // Must NEVER send invalid assetType "Image" — Roblox requires "Decal".
+                assert_eq!(payload["assetType"], "Decal");
+                let decal_id = next_srv.fetch_add(1, Ordering::SeqCst);
+                return MockReply::json(
+                    200,
+                    &format!(r#"{{"done":true,"response":{{"assetId":"{decal_id}"}}}}"#),
+                );
+            }
+            if let Some(id_str) = path.strip_prefix("/assetdelivery/v2/assetId/") {
+                let host = req.header("host").unwrap_or("");
+                return MockReply::json(
+                    200,
+                    &format!(
+                        r#"{{"locations":[{{"location":"http://{host}/cdn/decal-{id_str}"}}]}}"#
+                    ),
+                );
+            }
+            if let Some(id_str) = path.strip_prefix("/cdn/decal-") {
+                let decal_id: u64 = id_str.parse().unwrap();
+                let image_id = decal_id + 100_000;
+                let xml = format!(
+                    r#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id={image_id}</url></Content></Properties></Item></roblox>"#
+                );
+                return MockReply {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "application/xml".into())],
+                    body: xml.into_bytes(),
+                };
+            }
+            MockReply::json(404, "{}")
+        }))
+        .unwrap();
+
+        // Build a valid 1x1 PNG in memory and a 1x1 BMP on disk (to test file:// + PNG normalization)
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let mut bmp_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut bmp_bytes), image::ImageFormat::Bmp)
+            .unwrap();
+
+        let uri_decal = "rbxtemp://rustudio/import/test_mat/decal_1";
+        let uri_tex = "rbxtemp://rustudio/import/test_mat/tex_2";
+        let uri_img = "rbxtemp://rustudio/import/test_mat/img_3";
+        let uri_mesh_tex = "rbxtemp://rustudio/fbx/test_mat/4.tex";
+        let uri_pbr_color = "rbxtemp://rustudio/import/test_mat/pbr_color";
+        let uri_pbr_normal = "rbxtemp://rustudio/import/test_mat/pbr_normal";
+        let uri_sky = "rbxtemp://rustudio/import/test_mat/sky_bk";
+        let uri_shirt = "rbxtemp://rustudio/import/test_mat/shirt";
+        for u in [
+            uri_decal,
+            uri_tex,
+            uri_img,
+            uri_mesh_tex,
+            uri_pbr_color,
+            uri_pbr_normal,
+            uri_sky,
+            uri_shirt,
+        ] {
+            rustudio_core::assets::register_generated(u, png_bytes.clone());
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustudio_publish_tex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let bmp_path = tmp_dir.join("local_button.bmp");
+        std::fs::write(&bmp_path, &bmp_bytes).unwrap();
+        let file_uri = format!("file://{}", bmp_path.display());
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+
+        // 1. Decal with ONLY legacy Texture set (no TextureContent yet)
+        let decal = dom.insert(
+            ws,
+            InstanceBuilder::new("Decal")
+                .with_property("Texture", Variant::ContentId(ContentId::from(uri_decal))),
+        );
+        // 2. Texture with ONLY modern TextureContent set (no legacy Texture yet)
+        let texture = dom.insert(
+            ws,
+            InstanceBuilder::new("Texture")
+                .with_property("TextureContent", Variant::Content(Content::from_uri(uri_tex))),
+        );
+        // 3. ImageLabel with both Image & ImageContent
+        let img_label = dom.insert(
+            ws,
+            InstanceBuilder::new("ImageLabel")
+                .with_property("Image", Variant::ContentId(ContentId::from(uri_img)))
+                .with_property("ImageContent", Variant::Content(Content::from_uri(uri_img))),
+        );
+        // 4. ImageButton with file:// BMP on HoverImage
+        let img_btn = dom.insert(
+            ws,
+            InstanceBuilder::new("ImageButton")
+                .with_property("HoverImage", Variant::ContentId(ContentId::from(file_uri.clone()))),
+        );
+        // 5. MeshPart with rbxtemp://rustudio/fbx/... TextureID
+        let mesh_part = dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("TextureID", Variant::ContentId(ContentId::from(uri_mesh_tex))),
+        );
+        // 6. SurfaceAppearance with ColorMap & NormalMapContent
+        let sa = dom.insert(
+            ws,
+            InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", Variant::ContentId(ContentId::from(uri_pbr_color)))
+                .with_property(
+                    "NormalMapContent",
+                    Variant::Content(Content::from_uri(uri_pbr_normal)),
+                ),
+        );
+        // 7. Sky & Shirt
+        let sky = dom.insert(
+            ws,
+            InstanceBuilder::new("Sky")
+                .with_property("SkyboxBk", Variant::ContentId(ContentId::from(uri_sky))),
+        );
+        let shirt = dom.insert(
+            ws,
+            InstanceBuilder::new("Shirt")
+                .with_property("ShirtTemplate", Variant::ContentId(ContentId::from(uri_shirt))),
+        );
+
+        let api = mock_cloud_api(&server);
+        let (uploaded_count, warnings) =
+            materialize_local_assets_for_publish_with_dir(&api, None, &mut dom, Some(&tmp_dir));
+
+        for u in [
+            uri_decal,
+            uri_tex,
+            uri_img,
+            uri_mesh_tex,
+            uri_pbr_color,
+            uri_pbr_normal,
+            uri_sky,
+            uri_shirt,
+        ] {
+            rustudio_core::assets::unregister_generated(u);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(uploaded_count, 9);
+
+        let assert_resolved_pair = |inst_ref: rbx_dom_weak::types::Ref, legacy: &str, content: &str| {
+            let inst = dom.get_by_ref(inst_ref).unwrap();
+            let leg_uri = match inst.properties.get(&ustr(legacy)) {
+                Some(Variant::ContentId(c)) => c.as_str().to_string(),
+                other => panic!("{}.{legacy} expected ContentId, got {other:?}", inst.class),
+            };
+            let cnt_uri = match inst.properties.get(&ustr(content)) {
+                Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
+                other => panic!("{}.{content} expected Content, got {other:?}", inst.class),
+            };
+            assert!(
+                leg_uri.starts_with("rbxassetid://105"),
+                "{}.{legacy} should be resolved Image ID (>=105000), got {leg_uri}",
+                inst.class
+            );
+            assert_eq!(leg_uri, cnt_uri, "{}.{legacy} and {content} must match", inst.class);
+        };
+
+        assert_resolved_pair(decal, "Texture", "TextureContent");
+        assert_resolved_pair(texture, "Texture", "TextureContent");
+        assert_resolved_pair(img_label, "Image", "ImageContent");
+        assert_resolved_pair(img_btn, "HoverImage", "HoverImageContent");
+        assert_resolved_pair(mesh_part, "TextureID", "TextureContent");
+        assert_resolved_pair(sa, "ColorMap", "ColorMapContent");
+        assert_resolved_pair(sa, "NormalMap", "NormalMapContent");
+        assert_resolved_pair(sky, "SkyboxBk", "SkyboxBackContent");
+        assert_resolved_pair(shirt, "ShirtTemplate", "ShirtTemplateContent");
+
+        // Verify the rewritten DOM serializes cleanly to binary .rbxl
+        let roots = vec![ws];
+        rustudio_core::doc::sanitize_dom_for_serialization(&mut dom, &roots);
+        let mut rbxl = Vec::new();
+        rbx_binary::Serializer::new()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut rbxl, &dom, &roots)
+            .expect("rewritten DOM must serialize cleanly to binary .rbxl");
+        assert!(!rbxl.is_empty());
+    }
 }

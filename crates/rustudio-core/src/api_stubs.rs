@@ -4243,7 +4243,7 @@ pub static STUBS: [Stub; 4618] = [
     Stub { class: "UIFlexItem", member: "GrowRatio", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "UIFlexItem", member: "ItemLineAlignment", kind: Kind::Property, read_only: false, default: "Enum.ItemLineAlignment.Automatic" },
     Stub { class: "UIFlexItem", member: "ShrinkRatio", kind: Kind::Property, read_only: false, default: "0" },
-    Stub { class: "UIGradient", member: "Color", kind: Kind::Property, read_only: false, default: "ColorSequence.new(Color3.new())" },
+    Stub { class: "UIGradient", member: "Color", kind: Kind::Property, read_only: false, default: "ColorSequence.new(Color3.new(1, 1, 1))" },
     Stub { class: "UIGradient", member: "Enabled", kind: Kind::Property, read_only: false, default: "true" },
     Stub { class: "UIGradient", member: "Offset", kind: Kind::Property, read_only: false, default: "Vector2.new()" },
     Stub { class: "UIGradient", member: "Rotation", kind: Kind::Property, read_only: false, default: "0" },

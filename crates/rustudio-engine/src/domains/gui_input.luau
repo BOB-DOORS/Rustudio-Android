@@ -3620,6 +3620,7 @@ get["BillboardGui.CurrentDistance"] = function(b)
     local a = b.Adornee or b.Parent
     local pos
     if isa(a, "BasePart") then pos = a.Position
+    elseif isa(a, "Bone") then pos = a.TransformedWorldCFrame.Position
     elseif isa(a, "Attachment") then pos = a.WorldPosition
     elseif isa(a, "Model") then
         local okp, piv = pcall(function() return a:GetPivot() end)
@@ -3704,6 +3705,7 @@ local holds = {}
 local function prompt_pos(p)
     local a = p.Parent
     if isa(a, "BasePart") then return a.Position end
+    if isa(a, "Bone") then return a.TransformedWorldCFrame.Position end
     if isa(a, "Attachment") then return a.WorldPosition end
     if isa(a, "Model") then
         local ok, piv = pcall(function() return a:GetPivot() end)

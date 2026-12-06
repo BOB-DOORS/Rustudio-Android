@@ -65,6 +65,8 @@ pub struct Persist {
     pub creations_cat: usize,
     pub group: Option<u64>,
     pub inv_query: String,
+    pub catalog_subcat: usize,
+    pub catalog_query: String,
     /// Scroll offset per view key.
     pub scroll: HashMap<String, f32>,
     pub banner_closed: bool,
@@ -86,6 +88,8 @@ impl Default for Persist {
             creations_cat: 0,
             group: None,
             inv_query: String::new(),
+            catalog_subcat: 0,
+            catalog_query: String::new(),
             scroll: HashMap::new(),
             banner_closed: false,
             recent_local: Vec::new(),
@@ -973,14 +977,25 @@ impl Toolbox {
         ListReq { source: Source::Home(section.to_string()), ..ListReq::store(Kind::Model, "") }
     }
 
+    /// The Catalog (Marketplace Accessories) tab's list.
+    pub fn catalog_req(&self) -> ListReq {
+        let sub = categories::CATALOG_SUBCATS
+            .get(self.st.catalog_subcat)
+            .and_then(|c| c.id);
+        ListReq::catalog(sub, &self.st.catalog_query)
+    }
+
     /// The Inventory / Recent / Creations tab's list.
     pub fn tab_req(&self, tab: Tab) -> Option<ListReq> {
+        if tab == Tab::Catalog {
+            return Some(self.catalog_req());
+        }
         let cats = categories::list_cats(tab);
         let i = match tab {
             Tab::Inventory => self.st.inv_cat,
             Tab::Recent => self.st.recent_cat,
             Tab::Creations => self.st.creations_cat,
-            Tab::Store => return None,
+            Tab::Store | Tab::Catalog => return None,
         };
         let c = cats.get(i).copied().unwrap_or(cats[0]);
         let group = if c.group { Some(self.st.group?) } else { None };
@@ -1061,6 +1076,16 @@ impl Toolbox {
     /// `toolbox:search:<category>:<query>`.
     pub fn deep_search(&mut self, cat: &str, q: &str) -> Result<ListReq, String> {
         let c = categories::find(cat).ok_or_else(|| format!("unknown Toolbox category '{cat}'"))?;
+        if c.key == "catalog" {
+            self.st.tab = Tab::Catalog;
+            self.st.catalog_query = q.trim().to_string();
+            self.ui.catalog_draft = self.st.catalog_query.clone();
+            self.ui.catalog_draft_synced = true;
+            self.ui.catalog_detail = None;
+            let r = self.catalog_req();
+            self.ensure(&r);
+            return Ok(r);
+        }
         self.st.tab = Tab::Store;
         self.st.nav = vec![Nav::Home];
         if c.key != "models" {

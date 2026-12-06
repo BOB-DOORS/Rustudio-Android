@@ -405,6 +405,8 @@ struct Hit {
     /// lets the finger through, as Roblox's thumbstick frame relies on.
     active: bool,
     scrolling: bool,
+    /// Nearest enclosing scrolling-enabled ScrollingFrame ancestor (if any).
+    scroll_ancestor: Option<Ref>,
     page_layout: Option<Ref>,
     drag: bool,
     painted: bool,

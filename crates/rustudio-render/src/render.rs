@@ -1045,6 +1045,113 @@ mod transparent_order_tests {
             assert_eq!(transparent_order(kind, 1.0, kind, 1.0), Ordering::Equal);
         }
     }
+
+    #[test]
+    fn glass_transparency_transitions_update_pass_slots_and_raw_consistently() {
+        use super::{
+            draw_key, pass_of, shows, to_raw, update_item_slots, Batch, Item, ItemState, Pass,
+            PartDraw, RefSet, StaticLayout, HIDDEN,
+        };
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::Ref;
+        use rustudio_core::math::Xform;
+
+        let make_glass = |transparency: f32| PartDraw {
+            xf: Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: Mat3::IDENTITY },
+            size: Vec3::new(4.0, 4.0, 1.0),
+            color: [0.5, 0.7, 0.9],
+            alpha: 1.0 - transparency,
+            mesh: super::MeshKind::Block,
+            material: 3.0,
+            placeholder: false,
+            hover: false,
+            reflectance: 0.0,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: super::TexMode::None,
+            uvt: PartDraw::NO_UVT,
+            emissive: [0.0; 3],
+            tex_albedo: 1.0,
+            surfaces: 0,
+            material_id: 1568,
+            mat_layer: 2,
+            surface_tint: None,
+            cast_shadow: true,
+        };
+
+        // 0.0 transparency -> Opaque pass, kind == 3.
+        let d0 = make_glass(0.0);
+        assert_eq!(pass_of(&d0), Some(Pass::Opaque));
+        assert!(shows(&d0));
+        let raw0 = to_raw(&d0, 0.0);
+        assert_eq!(raw0.extra[0] as u32 & 7, 3);
+        assert!((raw0.color[3] - 1.0).abs() < 1e-5);
+
+        // Start as a settled Static opaque Glass part (as in Edit or Playtest start).
+        let r = Ref::new();
+        let mut st = StaticLayout::default();
+        st.raw.push(raw0);
+        st.radii.push(3.0);
+        st.batches.push(Batch {
+            pass: Pass::Opaque,
+            key: draw_key(&d0),
+            start: 0,
+            count: 1,
+            lo: Vec3::new(-2.0, 2.0, -0.5),
+            hi: Vec3::new(2.0, 6.0, 0.5),
+            has_hidden: false,
+        });
+        let mut item = Item {
+            draws: vec![d0],
+            bias: 0.0,
+            state: ItemState::Static(vec![0]),
+            moved: std::time::Instant::now(),
+        };
+        let mut per_frame = RefSet::default();
+        let mut pending = 0usize;
+
+        // Change Transparency 0.0 -> 0.5: must move out of Static into per_frame blended Glass pass.
+        let d5 = make_glass(0.5);
+        assert_eq!(pass_of(&d5), None);
+        assert!(shows(&d5));
+        let raw5 = to_raw(&d5, 0.0);
+        assert_eq!(raw5.extra[0] as u32 & 7, 3);
+        assert!((raw5.color[3] - 0.5).abs() < 1e-5);
+
+        let same_place = pass_of(&item.draws[0]) == pass_of(&d5) && shows(&item.draws[0]) == shows(&d5);
+        let static_ok = pass_of(&d5).is_some();
+        item.draws = vec![d5];
+        update_item_slots(r, &mut item, &mut st, &mut per_frame, &mut pending, same_place, static_ok);
+        assert!(matches!(item.state, ItemState::Dynamic));
+        assert!(per_frame.contains(&r), "transparent Glass must enter per_frame for glass_scene split pass");
+        assert_eq!(st.raw[0].size, HIDDEN.size, "old static opaque slot must be hidden");
+        assert!(st.batches[0].has_hidden);
+
+        // Change Transparency 0.5 -> 0.8: remains Dynamic in per_frame with alpha 0.2.
+        let d8 = make_glass(0.8);
+        assert_eq!(pass_of(&d8), None);
+        let raw8 = to_raw(&d8, 0.0);
+        assert_eq!(raw8.extra[0] as u32 & 7, 3);
+        assert!((raw8.color[3] - 0.2).abs() < 1e-5);
+        item.draws = vec![d8];
+        update_item_slots(r, &mut item, &mut st, &mut per_frame, &mut pending, true, false);
+        assert!(per_frame.contains(&r));
+
+        // Change Transparency 0.8 -> 0.0: returns to Opaque pass classification.
+        let d_back = make_glass(0.0);
+        assert_eq!(pass_of(&d_back), Some(Pass::Opaque));
+        item.draws = vec![d_back];
+        update_item_slots(r, &mut item, &mut st, &mut per_frame, &mut pending, false, true);
+        assert!(per_frame.contains(&r));
+
+        // Verify WGSL shader routes Glass (kind == 3) to the is_glass composite path
+        // even at Low/Medium quality detail (g.perf.x < 1.5, used in Playtest quality 1..=14).
+        let src = include_str!("shader.wgsl");
+        assert!(
+            src.contains("spec_pred(2u, g.perf.x < 1.5) && !(SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5)"),
+            "shader.wgsl must exclude Glass (kind == 3) from the g.perf.x < 1.5 branch"
+        );
+    }
 }
 
 fn shows(p: &PartDraw) -> bool {

@@ -194,7 +194,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         || (doc::is_a(c, "Attachment")
             && matches!(
                 key,
-                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position" | "Orientation"
+                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "WorldRotation"
+                    | "Position" | "Orientation" | "Rotation"
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ))
         || (doc::is_a(c, "BasePart")
@@ -259,7 +260,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         set_attachment: doc::is_a(c, "Attachment")
             && matches!(
                 key,
-                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position" | "Orientation"
+                "WorldCFrame" | "WorldPosition" | "WorldOrientation"
+                    | "Position" | "Orientation" | "Rotation"
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ),
         set_part: doc::is_a(c, "BasePart")

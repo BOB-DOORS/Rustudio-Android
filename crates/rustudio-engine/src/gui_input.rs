@@ -599,8 +599,8 @@ impl Gui {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
             _ => false,
         };
-        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scrollbar == b.scrollbar;
-        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.scrollbar == b.scrollbar;
+        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
+        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
         let (n_shape, n_hit) = if screen {
             (
                 (k.shapes.len() != shapes.len()).then_some(usize::MAX).or_else(|| k.shapes.iter().zip(shapes).position(|(a, b)| !same_shape(a, b))),
@@ -1969,6 +1969,7 @@ impl Gui {
                             z: 0,
                             turn: 0.0,
                             interactable: true,
+                            scroll_ancestor: None,
                         },
                     );
                     drop(walk_scope);
@@ -1999,7 +2000,7 @@ impl Gui {
                             replaying: 0,
                             table_cells: HashMap::new(),
                         };
-                        w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0, interactable: true });
+                        w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0, interactable: true, scroll_ancestor: None });
                         let (items2, hits2, boxes2) = (std::mem::take(&mut w.items), std::mem::take(&mut w.hits), std::mem::take(&mut w.boxes));
                         self.memo_off = false;
                         self.no_cache = saved.0;
@@ -2040,7 +2041,7 @@ impl Gui {
                                 }
                             }
                         }
-                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.aff.same(&b.aff) && a.scrollbar == b.scrollbar;
+                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.aff.same(&b.aff) && a.scroll_ancestor == b.scroll_ancestor && a.scrollbar == b.scrollbar;
                         if bad.is_none() && (hits.len() != hits2.len() || !hits.iter().zip(&hits2).all(|(a, b)| same_hit(a, b))) {
                             bad = Some(format!("hits {} / {}", hits.len(), hits2.len()));
                         }
@@ -2235,6 +2236,7 @@ impl Gui {
                     sink: h.sink,
                     active: h.active,
                     scrolling: h.scrolling,
+                    scroll_ancestor: h.scroll_ancestor,
                     page_layout: h.page_layout,
                     drag: h.drag,
                     painted: h.painted,
@@ -2414,7 +2416,7 @@ impl Gui {
     /// consumes scroll / pointer input (an Active/sink object, ScrollingFrame, or UIPageLayout).
     pub fn sinks_wheel_at(&self, p: Pos2) -> bool {
         self.hits.iter().rev().any(|h| {
-            (h.sink || h.scrolling || h.page_layout.is_some())
+            (h.sink || h.scrolling || h.scroll_ancestor.is_some() || h.page_layout.is_some())
                 && point_in_quad(&h.quad, p)
                 && h.clip.is_none_or(|c| point_in_quad(&c, p))
         })
@@ -2618,7 +2620,10 @@ impl Gui {
                     let scroll = if dragging.is_some() {
                         None
                     } else {
-                        all_under[occlude_idx..].iter().rev().find(|h| h.scrolling).map(|h| h.r)
+                        under
+                            .iter()
+                            .rev()
+                            .find_map(|h| h.scrolling.then_some(h.r).or(h.scroll_ancestor))
                     };
                     if let Some(sf) = scroll {
                         // (a finger landing stops the canvas gliding)
@@ -2781,10 +2786,17 @@ impl Gui {
     }
 
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
+        let has_wheel_event = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO))
+        });
         let pointer_active = self.dragging.is_some()
             || self.scrollbar_drag.is_some()
             || self.pressed[0].is_some()
             || self.pressed[1].is_some()
+            || has_wheel_event
             || ctx.input(|i| {
                 i.pointer.primary_down()
                     || i.pointer.secondary_down()
@@ -3238,7 +3250,7 @@ impl Gui {
             // Mouse activity hides the keyboard/gamepad selection cursor (matching Roblox).
             super::share().selection_visible = false;
         }
-        if any_wheel && resp.hovered() {
+        if any_wheel && (resp.hovered() || self.pointer_override.is_some_and(|p| rect.contains(p))) {
             // Every object under the pointer hears the notch (MouseWheelForward
             // / Backward and InputChanged with a MouseWheel InputObject).
             if wheel_y != 0.0 {
@@ -3262,12 +3274,16 @@ impl Gui {
                     }
                 }
             }
-            if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
+            if let Some(sf_r) = under
+                .iter()
+                .rev()
+                .find_map(|h| h.scrolling.then_some(h.r).or(h.scroll_ancestor))
+            {
                 if point_delta != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::ScrollDrag(sf.r, [-point_delta.x, -point_delta.y]));
+                    self.events.push(GuiEvent::ScrollDrag(sf_r, [-point_delta.x, -point_delta.y]));
                 }
                 if notch_wheel != egui::Vec2::ZERO {
-                    self.events.push(GuiEvent::Scroll(sf.r, [-notch_wheel.x, -notch_wheel.y]));
+                    self.events.push(GuiEvent::Scroll(sf_r, [-notch_wheel.x, -notch_wheel.y]));
                 }
                 took = true;
                 self.last_wheel_sunk = true;
@@ -3889,11 +3905,13 @@ impl Gui {
             if !r.is_positive() {
                 continue;
             }
-            if !is_slider_or_drag && !scrolling_hits.is_empty() {
-                let inside_scroll = scrolling_hits.iter().any(|sf| {
-                    point_in_quad(&sf.quad, r.center())
-                        && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
-                });
+            if !is_slider_or_drag {
+                let inside_scroll = h.scroll_ancestor.is_some()
+                    || (!scrolling_hits.is_empty()
+                        && scrolling_hits.iter().any(|sf| {
+                            point_in_quad(&sf.quad, r.center())
+                                && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
+                        }));
                 if inside_scroll {
                     continue;
                 }
@@ -3997,16 +4015,9 @@ fn place_3d(
     };
     let (base, half_ext) = if doc::is_a(&host_class, "BasePart") {
         (part_position(host)?, part_half(host))
-    } else if host_class == "Attachment" {
-        let pxf = xform_of(d, d.dom.get_by_ref(host)?.parent())?;
-        let cf = match d.prop(host, "CFrame") {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => Xform {
-                pos: Vec3::ZERO,
-                rot: Mat3::IDENTITY,
-            },
-        };
-        (pxf.apply(cf.pos), Vec3::ZERO)
+    } else if doc::is_a(&host_class, "Attachment") {
+        let xf = rustudio_core::attachment::world(d, host, host_class == "Bone")?;
+        (xf.pos, Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
         (*model_centers.entry(host).or_insert_with(|| {
             let mut lo = Vec3::splat(f32::INFINITY);
@@ -4800,6 +4811,7 @@ mod touch_scroll_tests {
             sink: button,
             active: button,
             scrolling,
+            scroll_ancestor: None,
             page_layout: None,
             drag: false,
             painted: true,
@@ -4968,6 +4980,7 @@ mod direct_drag_rects_tests {
             sink: false,
             active: false,
             scrolling: false,
+            scroll_ancestor: None,
             page_layout: None,
             drag: false,
             painted: true,
@@ -5012,5 +5025,111 @@ mod direct_drag_rects_tests {
             "Active-only container Frame must not hijack direct_drag_rects"
         );
         assert_eq!(rects, vec![btn_rect, drag_rect, sb_rect]);
+    }
+
+    #[test]
+    fn mouse_wheel_over_child_button_bubbles_to_scrolling_frame() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let sf = Ref::new();
+        let btn = Ref::new();
+
+        let mut sf_hit = mk_hit(sf, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        sf_hit.scrolling = true;
+        sf_hit.active = true;
+        sf_hit.sink = true;
+
+        let mut btn_hit = mk_hit(btn, Rect::from_min_size(Pos2::new(30.0, 30.0), egui::vec2(160.0, 40.0)));
+        btn_hit.button = true;
+        btn_hit.active = true;
+        btn_hit.sink = true;
+        btn_hit.scroll_ancestor = Some(sf);
+
+        let mut gui = Gui::default();
+        gui.hits.extend([sf_hit, btn_hit]);
+        gui.pointer_override = Some(Pos2::new(80.0, 50.0));
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(vp);
+        raw.events.push(egui::Event::PointerMoved(Pos2::new(80.0, 50.0)));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = ui.interact(vp, ui.id().with("vp"), egui::Sense::click_and_drag());
+            let took = gui.input(ui.ctx(), &resp, vp);
+            assert!(took, "mouse wheel over child button must be consumed by ScrollingFrame");
+        });
+        out.textures_delta.clear();
+
+        assert!(gui.wheel_sunk(), "wheel_sunk must be true");
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Scroll(r, [_, dy]) if *r == sf && *dy > 0.0)),
+            "expected GuiEvent::Scroll on enclosing ScrollingFrame, got {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn touch_drag_over_active_frame_and_button_inside_scrolling_frame_bubbles_scroll() {
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let sf = Ref::new();
+        let card = Ref::new();
+        let btn = Ref::new();
+        let modal = Ref::new();
+
+        let mut sf_hit = mk_hit(sf, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        sf_hit.scrolling = true;
+
+        // Active child Frame inside ScrollingFrame (must NOT block scroll bubbling).
+        let mut card_hit = mk_hit(card, Rect::from_min_size(Pos2::new(30.0, 30.0), egui::vec2(180.0, 60.0)));
+        card_hit.active = true;
+        card_hit.sink = true;
+        card_hit.scroll_ancestor = Some(sf);
+
+        let mut btn_hit = mk_hit(btn, Rect::from_min_size(Pos2::new(40.0, 40.0), egui::vec2(120.0, 40.0)));
+        btn_hit.button = true;
+        btn_hit.active = true;
+        btn_hit.sink = true;
+        btn_hit.scroll_ancestor = Some(sf);
+
+        let mut gui = Gui::default();
+        gui.hits.extend([sf_hit.clone(), card_hit, btn_hit]);
+
+        // Dragging on the child button inside the Active Frame must scroll the enclosing ScrollingFrame.
+        let t = |state: TouchState, x: f32, y: f32| GuiTouch { id: 7, state, pos: Pos2::new(x, y) };
+        gui.touch_input(&[t(TouchState::Begin, 80.0, 55.0)], vp);
+        gui.touch_input(&[t(TouchState::Change, 80.0, 30.0)], vp);
+        gui.touch_input(&[t(TouchState::End, 80.0, 30.0)], vp);
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(r, [_, dy]) if *r == sf && *dy > 0.0)),
+            "expected ScrollDrag on enclosing ScrollingFrame, got {:?}",
+            gui.events
+        );
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click", _) if *r == btn)),
+            "dragging to scroll must not fire button click"
+        );
+
+        // A modal Active Frame NOT inside the ScrollingFrame (scroll_ancestor = None) still blocks background scroll.
+        let mut modal_hit = mk_hit(modal, Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(200.0, 200.0)));
+        modal_hit.active = true;
+        modal_hit.sink = true;
+        gui.hits.clear();
+        gui.events.clear();
+        gui.hits.extend([sf_hit, modal_hit]);
+
+        gui.touch_input(&[t(TouchState::Begin, 80.0, 55.0)], vp);
+        gui.touch_input(&[t(TouchState::Change, 80.0, 30.0)], vp);
+        gui.touch_input(&[t(TouchState::End, 80.0, 30.0)], vp);
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..))),
+            "modal Active Frame outside ScrollingFrame must block background scroll: {:?}",
+            gui.events
+        );
     }
 }

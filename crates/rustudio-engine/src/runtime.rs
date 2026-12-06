@@ -2776,7 +2776,8 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
     if doc::is_a(class, "Attachment")
         && matches!(
             key,
-            "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position" | "Orientation"
+            "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "WorldRotation"
+            | "Position" | "Orientation" | "Rotation"
             | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
         )
     {
@@ -2787,7 +2788,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 return Ok(Some(crate::ltypes::LCFrame(worldf).into_lua(lua)?))
             }
             "WorldPosition" => worldf.pos,
-            "WorldOrientation" => worldf.orientation_deg(),
+            "WorldOrientation" | "WorldRotation" => worldf.orientation_deg(),
             "Position" => local.pos,
             "Axis" => local.rot.x_axis,
             "SecondaryAxis" => local.rot.y_axis,

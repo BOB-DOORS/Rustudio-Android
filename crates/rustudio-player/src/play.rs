@@ -2351,6 +2351,10 @@ impl Game {
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(on));
             }
         }
+        // Align & scale all character accessories (R15 HeadScale/Body*Scale,
+        // HairAttachment/HatAttachment/AttachmentPoint, AccessoryWeld C0/C1)
+        // before Rig::read snapshots attachment offsets.
+        hum_glue::sync_character_accessories(&mut self.doc, m, rig_type);
         let (start, start_yaw) = self.character_spawn_point();
         self.play_here = None;
         let mut ch = self.character_at(m, rig_type, humanoid, start, start_yaw);

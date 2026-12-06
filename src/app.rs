@@ -3230,6 +3230,26 @@ impl Editor {
                             self.beta_features_changed = true;
                         }
 
+                        let mut vsync = crate::studio_settings::flag("Rendering", "VSync", true);
+                        if card(
+                            ui,
+                            &mut vsync,
+                            "VSync",
+                            "Synchronizes frame presentation to display refresh (AutoVsync) to prevent tearing. Turn off for uncapped AutoNoVsync / Immediate FPS. Requires restart.",
+                        ) {
+                            crate::studio_settings::set(
+                                "Rendering",
+                                "VSync",
+                                crate::studio_settings::Val::Bool(vsync),
+                            );
+                            rs::set_choice(
+                                "present",
+                                if vsync { "fifo" } else { "novsync" },
+                                if cfg!(target_os = "android") { "novsync" } else { "mailbox" },
+                            );
+                            self.beta_features_changed = true;
+                        }
+
                         let mut live_data = rs::live_data_now();
                         if card(
                             ui,
@@ -4152,6 +4172,32 @@ impl Editor {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(if self.fps >= 0.5 { format!("{:.0} fps", self.fps) } else { "idle".into() }).color(theme::current().text_dim));
+                ui.separator();
+                let mut vsync = crate::studio_settings::flag("Rendering", "VSync", true);
+                let resp = ui
+                    .checkbox(&mut vsync, RichText::new("VSync").small().color(theme::current().text_dim))
+                    .on_hover_text(if vsync {
+                        "VSync: On (AutoVsync / FIFO). Click to switch to uncapped AutoNoVsync (applies on restart)."
+                    } else {
+                        "VSync: Off (AutoNoVsync / Uncapped). Click to enable AutoVsync (applies on restart)."
+                    });
+                if resp.changed() {
+                    crate::studio_settings::set(
+                        "Rendering",
+                        "VSync",
+                        crate::studio_settings::Val::Bool(vsync),
+                    );
+                    rustudio_core::rustudio_settings::set_choice(
+                        "present",
+                        if vsync { "fifo" } else { "novsync" },
+                        if cfg!(target_os = "android") { "novsync" } else { "mailbox" },
+                    );
+                    self.info(if vsync {
+                        "VSync enabled (AutoVsync). Restart to apply presentation mode."
+                    } else {
+                        "VSync disabled (AutoNoVsync / Uncapped). Restart to apply presentation mode."
+                    });
+                }
             });
         });
     }
@@ -5922,7 +5968,13 @@ impl RustudioApp {
         // second are its idleness, not its frame rate.
         // (a frame longer than this follows an idle pause, not slow drawing)
         const IDLE_PAUSE_S: f32 = 0.25;
-        let continuous = ed.game.play.is_some() || ctx.requested_repaint_last_pass();
+        let workspace_active = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
+        let continuous = ed.game.play.is_some()
+            || ed.game.is_starting_play()
+            || ed.ui.anim.playing
+            || ed.ui.smart_bones.shake.active
+            || workspace_active
+            || ctx.requested_repaint_last_pass();
         let is_idle_gap = !continuous && dt >= IDLE_PAUSE_S;
         if dt > 0.0 && !is_idle_gap && dt < 2.0 {
             let prev_dt = if ed.fps > 0.5 { 1.0 / ed.fps } else { dt };
@@ -7090,7 +7142,8 @@ impl RustudioApp {
                 ed.game.last_render_target[0],
                 ed.game.last_render_target[1],
             );
-            if ed.game.play.is_some() || dt < 0.25 {
+            let workspace_visible = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
+            if ed.game.play.is_some() || workspace_visible || dt < 0.25 {
                 ed.perf_overlay.record_frame_auto_gpu(dt * 1000.0, work_ms);
             }
         }
@@ -7119,9 +7172,14 @@ impl RustudioApp {
             self.watchdog.complete();
             return;
         }
-        if ed.drag.is_some()
+        let workspace_active = !ed.on_start_page() && !ed.place_loading() && !ed.ui.viewport_hidden;
+        let fps_cap = rustudio_core::rustudio_settings::fps_limit();
+        let has_input = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+        let high_priority_repaint = ed.drag.is_some()
             || ed.game.play.is_some()
+            || ed.game.is_starting_play()
             || ed.ui.anim.playing
+            || ed.ui.smart_bones.shake.active
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
             || ed.game.textures.decoding()
@@ -7129,13 +7187,28 @@ impl RustudioApp {
             || ed.game.asset_gen != ed.game.draws_asset_gen
             || ed.game.lighting.lightgrid_pending()
             || ed.game.renderer.as_ref().is_some_and(|r| r.has_stale_shadows())
-            || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
+            || has_input
             || ed.harness.run.screenshot.is_some()
             || ed.harness.selftest.is_some()
             || ed.game.account.busy()
             || ed.asset_picker.busy()
-        {
-            ctx.request_repaint();
+            || (workspace_active && ed.plugins.needs_idle_tick());
+        if high_priority_repaint || workspace_active || fps_cap.is_some() {
+            // Keep Playtest, animations/Test Shake, active plugins, configured FPS caps,
+            // and the visible Workspace viewport continuously ticking so the scene never
+            // drops to idle or freezes when there is no pointer/touch input.
+            #[cfg(target_os = "android")]
+            if let Some(cap) = fps_cap.filter(|&c| c > 0.0 && !has_input && ed.drag.is_none()) {
+                let period = std::time::Duration::from_secs_f32((1.0 / cap).clamp(0.001, 0.2));
+                ctx.request_repaint_after(period);
+            } else {
+                ctx.request_repaint();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = fps_cap;
+                ctx.request_repaint();
+            }
         } else if ed.fps >= 0.5 {
             ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }

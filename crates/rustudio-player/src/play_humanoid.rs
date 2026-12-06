@@ -47,6 +47,316 @@ pub(super) fn scriptable_camera_focus(cd: &mut Document) {
     cd.mark_prop(cam, ustr("Focus"));
 }
 
+
+/// Synchronizes every `Accoutrement` (`Accessory` / `Hat`) under `model` with
+/// Roblox's exact attachment and R15 automatic scaling rules:
+/// 1. When `rig_type == RigType::R15` and `Humanoid.AutomaticScalingEnabled` is
+///    enabled (default `true`), scales each accessory `Handle` (its `Size`,
+///    `SpecialMesh` `Scale`/`Offset`, child `Attachment` positions, and legacy
+///    `AttachmentPoint` position) idempotently to match its target body part's
+///    scale (`Part.Size / Part.OriginalSize`, or `HeadScale` / `Body*Scale`).
+/// 2. Computes the exact Roblox handle transform:
+///    `handle.CFrame = character_part.CFrame * char_attachment.CFrame * handle_attachment.CFrame.inverse()`
+///    (falling back to `Head.CFrame * CFrame.new(0, Head.Size.y * 0.5, 0) * Accessory.AttachmentPoint.inverse()`
+///    when `Handle` has no child `Attachment` matching any character body part).
+/// 3. Keeps `Handle.CFrame` and any `AccessoryWeld` `C0`/`C1` (whether
+///    `Part0 = Handle, Part1 = body_part` or inverted `Part0 = body_part, Part1 = Handle`)
+///    aligned so hair and accessories never float or offset.
+pub(super) fn sync_character_accessories(doc: &mut Document, model: Ref, rig_type: RigType) {
+    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    let compose = |a: &Xform, b: &Xform| Xform {
+        pos: a.pos + a.rot * b.pos,
+        rot: a.rot * b.rot,
+    };
+    let cframe_of = |doc: &Document, r: Ref, prop: &str| match doc.prop(r, prop) {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+        _ => ident,
+    };
+    let vec3_of = |doc: &Document, r: Ref, prop: &str| match doc.prop(r, prop) {
+        Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
+        _ => None,
+    };
+    let rbx_v3 = |v: Vec3| rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z);
+    let child_named = |doc: &Document, parent: Ref, name: &str| -> Option<Ref> {
+        doc.dom.get_by_ref(parent)?.children().iter().copied().find(|c| {
+            doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
+        })
+    };
+
+    let model_children: Vec<Ref> = doc
+        .dom
+        .get_by_ref(model)
+        .map(|m| m.children().to_vec())
+        .unwrap_or_default();
+
+    let humanoid = model_children
+        .iter()
+        .copied()
+        .find(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"));
+    let auto_scale = rig_type == RigType::R15
+        && humanoid.is_none_or(|h| {
+            !matches!(doc.prop(h, "AutomaticScalingEnabled"), Some(Variant::Bool(false)))
+        });
+    let hum_num = |name: &str| -> f32 {
+        humanoid
+            .and_then(|h| child_named(doc, h, name))
+            .and_then(|nv| match doc.prop(nv, "Value") {
+                Some(Variant::Float64(v)) if v.is_finite() && v > 0.0 => Some(v as f32),
+                Some(Variant::Float32(v)) if v.is_finite() && v > 0.0 => Some(v),
+                _ => None,
+            })
+            .unwrap_or(1.0)
+    };
+    let head_scale = hum_num("HeadScale");
+    let body_scale = Vec3::new(
+        hum_num("BodyWidthScale"),
+        hum_num("BodyHeightScale"),
+        hum_num("BodyDepthScale"),
+    );
+
+    let body_parts: Vec<Ref> = model_children
+        .iter()
+        .copied()
+        .filter(|c| doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BasePart")))
+        .collect();
+    let head_ref = body_parts
+        .iter()
+        .copied()
+        .find(|p| doc.dom.get_by_ref(*p).is_some_and(|i| i.name == "Head"));
+
+    let mut body_atts: HashMap<String, (Ref, Xform)> = HashMap::new();
+    for &p in &body_parts {
+        let kids: Vec<Ref> = doc
+            .dom
+            .get_by_ref(p)
+            .map(|i| i.children().to_vec())
+            .unwrap_or_default();
+        for c in kids {
+            if let Some(i) = doc.dom.get_by_ref(c) {
+                if i.class == "Attachment" {
+                    body_atts.insert(i.name.clone(), (p, cframe_of(doc, c, "CFrame")));
+                }
+            }
+        }
+    }
+
+    let part_scale = |doc: &Document, part: Ref| -> Vec3 {
+        let is_head = doc.dom.get_by_ref(part).is_some_and(|i| i.name == "Head");
+        if let (Some(sz), Some(orig)) = (
+            vec3_of(doc, part, "Size"),
+            child_named(doc, part, "OriginalSize").and_then(|o| vec3_of(doc, o, "Value")),
+        ) {
+            if orig.x.abs() > 1e-4 && orig.y.abs() > 1e-4 && orig.z.abs() > 1e-4 {
+                return Vec3::new(sz.x / orig.x, sz.y / orig.y, sz.z / orig.z);
+            }
+        }
+        if is_head {
+            Vec3::splat(head_scale)
+        } else {
+            body_scale
+        }
+    };
+
+    let accessories: Vec<Ref> = model_children
+        .iter()
+        .copied()
+        .filter(|c| doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "Accoutrement")))
+        .collect();
+
+    for acc in accessories {
+        let Some(handle) = child_named(doc, acc, "Handle")
+            .filter(|h| doc.class_of(*h).is_some_and(|k| doc::is_a(&k, "BasePart")))
+        else {
+            continue;
+        };
+        let handle_kids: Vec<Ref> = doc
+            .dom
+            .get_by_ref(handle)
+            .map(|h| h.children().to_vec())
+            .unwrap_or_default();
+        let matched_att: Option<(Ref, Ref, Xform)> = handle_kids
+            .iter()
+            .copied()
+            .filter(|c| doc.class_of(*c).is_some_and(|k| k == "Attachment"))
+            .find_map(|h_att| {
+                let name = doc.dom.get_by_ref(h_att)?.name.clone();
+                let (part, char_att_cf) = body_atts.get(&name)?;
+                Some((*part, h_att, *char_att_cf))
+            });
+
+        let target_part = matched_att.map(|(p, _, _)| p).or(head_ref);
+        let Some(target_part) = target_part else {
+            continue;
+        };
+
+        // 1. Apply idempotent R15 automatic scaling to the Handle, SpecialMesh,
+        //    child Attachments, and legacy AttachmentPoint when the target body
+        //    part is scaled.
+        if auto_scale {
+            let sc = part_scale(doc, target_part);
+            if (sc - Vec3::ONE).abs().max_element() > 1e-4 {
+                if let Some(cur_sz) = vec3_of(doc, handle, "Size") {
+                    let orig_sz = match child_named(doc, handle, "OriginalSize")
+                        .and_then(|o| vec3_of(doc, o, "Value"))
+                    {
+                        Some(v) => v,
+                        None => {
+                            doc.dom.insert(
+                                handle,
+                                rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                    .with_name("OriginalSize")
+                                    .with_property("Value", Variant::Vector3(rbx_v3(cur_sz))),
+                            );
+                            cur_sz
+                        }
+                    };
+                    let scaled_sz = orig_sz * sc;
+                    if let Some(h) = doc.dom.get_by_ref_mut(handle) {
+                        h.properties.insert(ustr("Size"), Variant::Vector3(rbx_v3(scaled_sz)));
+                    }
+                    doc.mark_prop(handle, ustr("Size"));
+                }
+
+                for &kid in &handle_kids {
+                    let Some(kclass) = doc.class_of(kid) else { continue };
+                    if kclass == "SpecialMesh" {
+                        let cur_scale = vec3_of(doc, kid, "Scale").unwrap_or(Vec3::ONE);
+                        let orig_scale = match child_named(doc, kid, "OriginalSize")
+                            .and_then(|o| vec3_of(doc, o, "Value"))
+                        {
+                            Some(v) => v,
+                            None => {
+                                doc.dom.insert(
+                                    kid,
+                                    rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                        .with_name("OriginalSize")
+                                        .with_property("Value", Variant::Vector3(rbx_v3(cur_scale))),
+                                );
+                                cur_scale
+                            }
+                        };
+                        let new_scale = orig_scale * sc;
+                        if let Some(m) = doc.dom.get_by_ref_mut(kid) {
+                            m.properties.insert(ustr("Scale"), Variant::Vector3(rbx_v3(new_scale)));
+                        }
+                        doc.mark_prop(kid, ustr("Scale"));
+
+                        if let Some(cur_off) = vec3_of(doc, kid, "Offset").filter(|o| o.length_squared() > 1e-8) {
+                            let orig_off = match child_named(doc, kid, "OriginalOffset")
+                                .and_then(|o| vec3_of(doc, o, "Value"))
+                            {
+                                Some(v) => v,
+                                None => {
+                                    doc.dom.insert(
+                                        kid,
+                                        rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                            .with_name("OriginalOffset")
+                                            .with_property("Value", Variant::Vector3(rbx_v3(cur_off))),
+                                    );
+                                    cur_off
+                                }
+                            };
+                            let new_off = orig_off * sc;
+                            if let Some(m) = doc.dom.get_by_ref_mut(kid) {
+                                m.properties.insert(ustr("Offset"), Variant::Vector3(rbx_v3(new_off)));
+                            }
+                            doc.mark_prop(kid, ustr("Offset"));
+                        }
+                    } else if kclass == "Attachment" {
+                        let mut att_cf = cframe_of(doc, kid, "CFrame");
+                        let orig_pos = match child_named(doc, kid, "OriginalPosition")
+                            .and_then(|o| vec3_of(doc, o, "Value"))
+                        {
+                            Some(v) => v,
+                            None => {
+                                doc.dom.insert(
+                                    kid,
+                                    rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                        .with_name("OriginalPosition")
+                                        .with_property("Value", Variant::Vector3(rbx_v3(att_cf.pos))),
+                                );
+                                att_cf.pos
+                            }
+                        };
+                        att_cf.pos = orig_pos * sc;
+                        if let Some(a) = doc.dom.get_by_ref_mut(kid) {
+                            a.properties.insert(ustr("CFrame"), Variant::CFrame(att_cf.to_cframe()));
+                        }
+                        doc.mark_prop(kid, ustr("CFrame"));
+                    }
+                }
+
+                if matched_att.is_none() {
+                    let mut ap = cframe_of(doc, acc, "AttachmentPoint");
+                    let orig_ap = match child_named(doc, acc, "OriginalAttachmentPos")
+                        .and_then(|o| vec3_of(doc, o, "Value"))
+                    {
+                        Some(v) => v,
+                        None => {
+                            doc.dom.insert(
+                                acc,
+                                rbx_dom_weak::InstanceBuilder::new("Vector3Value")
+                                    .with_name("OriginalAttachmentPos")
+                                    .with_property("Value", Variant::Vector3(rbx_v3(ap.pos))),
+                            );
+                            ap.pos
+                        }
+                    };
+                    ap.pos = orig_ap * sc;
+                    if let Some(a) = doc.dom.get_by_ref_mut(acc) {
+                        a.properties.insert(ustr("AttachmentPoint"), Variant::CFrame(ap.to_cframe()));
+                    }
+                    doc.mark_prop(acc, ustr("AttachmentPoint"));
+                }
+            }
+        }
+
+        // 2. Compute exact Roblox attachment transform:
+        //    handle.CFrame = character_part.CFrame * char_attachment.CFrame * handle_attachment.CFrame.inverse()
+        let (char_att_cf, handle_att_cf) = match matched_att {
+            Some((_, h_att, c_cf)) => (c_cf, cframe_of(doc, h_att, "CFrame")),
+            None => {
+                let half_y = vec3_of(doc, target_part, "Size").map(|sz| sz.y * 0.5).unwrap_or(0.5);
+                let c_cf = Xform { pos: Vec3::Y * half_y, rot: Mat3::IDENTITY };
+                let h_cf = cframe_of(doc, acc, "AttachmentPoint");
+                (c_cf, h_cf)
+            }
+        };
+
+        let part_cf = cframe_of(doc, target_part, "CFrame");
+        let handle_world = compose(&compose(&part_cf, &char_att_cf), &handle_att_cf.inverse());
+        if let Some(h) = doc.dom.get_by_ref_mut(handle) {
+            h.properties.insert(ustr("CFrame"), Variant::CFrame(handle_world.to_cframe()));
+        }
+        doc.mark_prop(handle, ustr("CFrame"));
+
+        // 3. Keep AccessoryWeld C0/C1 aligned with Part0/Part1 orientation (never inverted).
+        if let Some(weld) = child_named(doc, handle, "AccessoryWeld")
+            .filter(|w| doc.class_of(*w).is_some_and(|k| matches!(k.as_str(), "Weld" | "ManualWeld" | "Motor6D")))
+        {
+            let p0 = match doc.prop(weld, "Part0") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            };
+            let p1 = match doc.prop(weld, "Part1") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            };
+            let (c0, c1) = if p0 == Some(target_part) && p1 == Some(handle) {
+                (char_att_cf, handle_att_cf)
+            } else {
+                (handle_att_cf, char_att_cf)
+            };
+            if let Some(w) = doc.dom.get_by_ref_mut(weld) {
+                w.properties.insert(ustr("C0"), Variant::CFrame(c0.to_cframe()));
+                w.properties.insert(ustr("C1"), Variant::CFrame(c1.to_cframe()));
+            }
+            doc.mark_prop(weld, ustr("C0"));
+            doc.mark_prop(weld, ustr("C1"));
+        }
+    }
+}
+
 /// The controller's state between frames (also kept in the physics world's
 /// copy while the body exists; the world can be rebuilt under it).
 pub(crate) struct HumDyn {
@@ -1095,6 +1405,38 @@ impl Game {
                 *x = *h;
             }
         }
+        let acc_count = self
+            .doc
+            .dom
+            .get_by_ref(model)
+            .map(|m| {
+                m.children()
+                    .iter()
+                    .filter(|&&c| self.doc.class_of(c).is_some_and(|k| doc::is_a(&k, "Accoutrement")))
+                    .count()
+            })
+            .unwrap_or(0);
+        let needs_acc_sync = self.play.as_ref().is_some_and(|s| {
+            let has_late = parts.iter().any(|(r, _)| !s.physics.skip.contains(r));
+            let acc_changed = s.character.as_ref().is_some_and(|ch| ch.accessories_seen != acc_count);
+            has_late || acc_changed
+        });
+        if needs_acc_sync {
+            let rig_type = self
+                .play
+                .as_ref()
+                .and_then(|s| s.character.as_ref())
+                .map(|ch| ch.rig_type)
+                .unwrap_or(RigType::R15);
+            sync_character_accessories(&mut self.doc, model, rig_type);
+            for (r, x) in parts.iter_mut() {
+                if let Some(updated) = rustudio_render::scene::xform_of(&self.doc, *r) {
+                    if !held.contains_key(r) {
+                        *x = updated;
+                    }
+                }
+            }
+        }
         let Some(s) = self.play.as_mut() else { return };
         // Claim late descendants before the physics sync. Otherwise the
         // character body can collide with a duplicate in the loose world.
@@ -1104,8 +1446,14 @@ impl Game {
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
                 ch.rig.refresh_attached(&self.doc, model);
+                ch.accessories_seen = acc_count;
             }
             s.physics.refresh(late);
+        } else if let Some(ch) = s.character.as_mut() {
+            if ch.accessories_seen != acc_count {
+                ch.rig.refresh_attached(&self.doc, model);
+                ch.accessories_seen = acc_count;
+            }
         }
         if s.physics.has_humanoid(model) {
             s.physics.refresh_humanoid(&self.doc, model, root, &parts);
@@ -2068,5 +2416,177 @@ mod script_moves_player_character_tests {
         );
         // The server still has it solid.
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
+    }
+}
+
+#[cfg(test)]
+mod accessory_placement_tests {
+    use super::*;
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    fn cf_xf(pos: Vec3, rot: Mat3) -> Variant {
+        Variant::CFrame(Xform { pos, rot }.to_cframe())
+    }
+
+    fn xf_mul(a: &Xform, b: &Xform) -> Xform {
+        Xform { pos: a.pos + a.rot * b.pos, rot: a.rot * b.rot }
+    }
+
+    #[test]
+    fn hair_attachment_exact_world_placement_and_r15_head_scale() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        let hum = dom.insert(
+            model,
+            InstanceBuilder::new("Humanoid")
+                .with_name("Humanoid")
+                .with_property("AutomaticScalingEnabled", Variant::Bool(true)),
+        );
+        dom.insert(
+            hum,
+            InstanceBuilder::new("NumberValue")
+                .with_name("HeadScale")
+                .with_property("Value", Variant::Float64(1.5)),
+        );
+
+        let head_rot = Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let head_xf = Xform { pos: Vec3::new(2.0, 5.0, -3.0), rot: head_rot };
+        // Head already scaled 1.5x from OriginalSize (1.2, 1.2, 1.2) -> (1.8, 1.8, 1.8),
+        // with HairAttachment scaled 1.5x to (0, 0.9, 0).
+        let head = dom.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.8, 1.8, 1.8)))
+                .with_property("CFrame", Variant::CFrame(head_xf.to_cframe())),
+        );
+        dom.insert(
+            head,
+            InstanceBuilder::new("Vector3Value")
+                .with_name("OriginalSize")
+                .with_property("Value", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.2, 1.2, 1.2))),
+        );
+        let char_hair_att_xf = Xform {
+            pos: Vec3::new(0.0, 0.9, 0.0),
+            rot: Mat3::from_rotation_x(0.1),
+        };
+        dom.insert(
+            head,
+            InstanceBuilder::new("Attachment")
+                .with_name("HairAttachment")
+                .with_property("CFrame", Variant::CFrame(char_hair_att_xf.to_cframe())),
+        );
+
+        // Unscaled Hair Accessory with Handle + HairAttachment + inverted AccessoryWeld.
+        let acc = dom.insert(model, InstanceBuilder::new("Accessory").with_name("TestHair"));
+        let handle = dom.insert(
+            acc,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Handle")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("CFrame", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
+        );
+        let handle_att_rot = Mat3::from_rotation_z(-0.2);
+        let handle_att = dom.insert(
+            handle,
+            InstanceBuilder::new("Attachment")
+                .with_name("HairAttachment")
+                .with_property("CFrame", cf_xf(Vec3::new(0.0, 0.4, 0.1), handle_att_rot)),
+        );
+        // Simulate an inverted AccessoryWeld (Part0 = Head, Part1 = Handle) with stale C0/C1.
+        let weld = dom.insert(
+            handle,
+            InstanceBuilder::new("Weld")
+                .with_name("AccessoryWeld")
+                .with_property("Part0", Variant::Ref(head))
+                .with_property("Part1", Variant::Ref(handle))
+                .with_property("C0", cf_xf(Vec3::ZERO, Mat3::IDENTITY))
+                .with_property("C1", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
+        );
+
+        let mut doc = Document::empty();
+        doc.dom = dom;
+        sync_character_accessories(&mut doc, model, RigType::R15);
+        // Calling a second time must be idempotent (no double-scaling).
+        sync_character_accessories(&mut doc, model, RigType::R15);
+
+        let scaled_sz = rustudio_render::scene::vec3_of(doc.prop(handle, "Size")).unwrap();
+        assert!((scaled_sz - Vec3::new(3.0, 3.0, 3.0)).length() < 1e-4, "Handle.Size should scale 1.5x, got {scaled_sz:?}");
+
+        let scaled_h_att = match doc.prop(handle_att, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => panic!("missing Handle.HairAttachment.CFrame"),
+        };
+        assert!(
+            (scaled_h_att.pos - Vec3::new(0.0, 0.6, 0.15)).length() < 1e-4,
+            "Handle.HairAttachment.Position should scale 1.5x, got {:?}",
+            scaled_h_att.pos
+        );
+
+        // Verify exact Roblox formula: handle.CFrame = head.CFrame * char_att.CFrame * handle_att.CFrame.inverse()
+        let got_handle = rustudio_render::scene::xform_of(&doc, handle).unwrap();
+        let want_handle = xf_mul(&xf_mul(&head_xf, &char_hair_att_xf), &scaled_h_att.inverse());
+        assert!(
+            (got_handle.pos - want_handle.pos).length() < 1e-4,
+            "Handle world pos {:?} != expected {:?}",
+            got_handle.pos,
+            want_handle.pos
+        );
+        // And the two HairAttachments must coincide in world space!
+        let handle_att_world = xf_mul(&got_handle, &scaled_h_att);
+        let head_att_world = xf_mul(&head_xf, &char_hair_att_xf);
+        assert!(
+            (handle_att_world.pos - head_att_world.pos).length() < 1e-4,
+            "HairAttachment world positions diverged: {:?} vs {:?}",
+            handle_att_world.pos,
+            head_att_world.pos
+        );
+        // Verify inverted AccessoryWeld (Part0 = Head, Part1 = Handle) got C0 = char_att, C1 = handle_att.
+        let w_c0 = match doc.prop(weld, "C0") { Some(Variant::CFrame(c)) => Xform::from_cframe(&c), _ => panic!() };
+        let w_c1 = match doc.prop(weld, "C1") { Some(Variant::CFrame(c)) => Xform::from_cframe(&c), _ => panic!() };
+        assert!((w_c0.pos - char_hair_att_xf.pos).length() < 1e-4);
+        assert!((w_c1.pos - scaled_h_att.pos).length() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_attachment_point_fallback_places_handle_on_head_top() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("R6Avatar"));
+        let head_xf = Xform { pos: Vec3::new(0.0, 4.5, 0.0), rot: Mat3::IDENTITY };
+        dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 1.0, 1.0)))
+                .with_property("CFrame", Variant::CFrame(head_xf.to_cframe())),
+        );
+        let ap = Xform { pos: Vec3::new(0.0, -0.25, 0.1), rot: Mat3::IDENTITY };
+        let acc = dom.insert(
+            model,
+            InstanceBuilder::new("Accessory")
+                .with_name("LegacyHair")
+                .with_property("AttachmentPoint", Variant::CFrame(ap.to_cframe())),
+        );
+        let handle = dom.insert(
+            acc,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0)))
+                .with_property("CFrame", cf_xf(Vec3::ZERO, Mat3::IDENTITY)),
+        );
+
+        let mut doc = Document::empty();
+        doc.dom = dom;
+        sync_character_accessories(&mut doc, model, RigType::R6);
+
+        let got = rustudio_render::scene::xform_of(&doc, handle).unwrap();
+        // Head top is (0, 4.5 + 0.5, 0) = (0, 5.0, 0); ap.inverse().pos = (0, 0.25, -0.1)
+        // => handle world pos = (0, 5.25, -0.1).
+        let want = Vec3::new(0.0, 5.25, -0.1);
+        assert!((got.pos - want).length() < 1e-4, "got {:?}, want {:?}", got.pos, want);
     }
 }

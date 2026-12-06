@@ -79,9 +79,7 @@ const GLOBALS: &[&str] = &[
 
 // ------------------------------------------------------------------ autocomplete catalog
 
-use crate::luau_intellisense::{AcContext, AcItem};
-#[cfg(test)]
-use crate::luau_intellisense::AcKind;
+use crate::luau_intellisense::{AcContext, AcItem, AcKind};
 
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
@@ -199,6 +197,23 @@ fn scrape_dynamic_identifiers(src: &str) -> Vec<String> {
                 }
             }
             continue;
+        }
+        // Anonymous `function(a, b)` callbacks (e.g. `:Connect(function(player, id)`)
+        if let Some(fn_pos) = line.find("function(").or_else(|| line.find("function (")) {
+            let after_fn = &line[fn_pos..];
+            if let Some(open) = after_fn.find('(') {
+                if let Some(close) = after_fn[open + 1..].find(')') {
+                    let params = &after_fn[open + 1..open + 1 + close];
+                    for p in params.split(',') {
+                        let p = p.split(':').next().unwrap_or("").trim();
+                        if p.chars().next().is_some_and(is_ident_start)
+                            && p.chars().all(is_ident_char)
+                        {
+                            push(p);
+                        }
+                    }
+                }
+            }
         }
         // `for i, v in ...` or `for i = 1, 10 do`
         if let Some(rest) = line.strip_prefix("for ") {
@@ -1065,12 +1080,155 @@ struct AutocompleteState {
     open: bool,
     items: Vec<AcItem>,
     selected: usize,
+    /// True once the user explicitly navigates suggestions via arrow keys.
+    user_navigated: bool,
+    /// True when the typed token already exactly matches a locally defined identifier.
+    exact_local_match: bool,
     replace_start: usize,
     /// Cursor index at which the popup was opened/updated.
     cursor: usize,
     /// Screen position for the popup anchor (bottom-left and top-left of caret).
     caret_bottom: Option<egui::Pos2>,
     caret_top: Option<egui::Pos2>,
+    /// Consecutive Backspace presses/deletions.
+    consecutive_backspaces: u8,
+    /// Suppresses on-type autocomplete after 2 consecutive backspaces until
+    /// the user types a non-whitespace identifier char or moves to a new word/line.
+    suppressed_by_backspace: bool,
+    suppressed_line: Option<usize>,
+    suppressed_word_start: Option<usize>,
+}
+
+impl AutocompleteState {
+    fn cursor_line_and_word_start(text: &str, cursor: usize) -> (usize, usize) {
+        let chars: Vec<char> = text.chars().collect();
+        let cur = cursor.min(chars.len());
+        let mut line = 0usize;
+        for &c in &chars[..cur] {
+            if c == '\n' {
+                line += 1;
+            }
+        }
+        let mut ws = cur;
+        while ws > 0 && is_ident_char(chars[ws - 1]) {
+            ws -= 1;
+        }
+        (line, ws)
+    }
+
+    fn is_backspace_edit(
+        prev_text: &str,
+        prev_cursor: Option<usize>,
+        new_text: &str,
+        new_cursor: Option<usize>,
+        backspace_key_pressed: bool,
+    ) -> bool {
+        let prev_chars: Vec<char> = prev_text.chars().collect();
+        let new_chars: Vec<char> = new_text.chars().collect();
+        if backspace_key_pressed && new_chars.len() <= prev_chars.len() {
+            return true;
+        }
+        if let (Some(pc), Some(nc)) = (prev_cursor, new_cursor) {
+            if nc < pc
+                && new_chars.len() < prev_chars.len()
+                && pc <= prev_chars.len()
+                && nc <= new_chars.len()
+                && prev_chars[..nc] == new_chars[..nc]
+            {
+                let suffix_normal = prev_chars[pc..] == new_chars[nc..];
+                let suffix_smart_pair = pc + 1 <= prev_chars.len() && prev_chars[pc + 1..] == new_chars[nc..];
+                if suffix_normal || suffix_smart_pair {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_edit(
+        &mut self,
+        prev_text: &str,
+        prev_cursor: Option<usize>,
+        new_text: &str,
+        new_cursor: Option<usize>,
+        backspace_key_pressed: bool,
+    ) {
+        if Self::is_backspace_edit(prev_text, prev_cursor, new_text, new_cursor, backspace_key_pressed) {
+            self.consecutive_backspaces = self.consecutive_backspaces.saturating_add(1);
+            if self.consecutive_backspaces >= 2 {
+                self.suppressed_by_backspace = true;
+                self.open = false;
+                self.items.clear();
+                self.user_navigated = false;
+                self.exact_local_match = false;
+                if let Some(cur) = new_cursor {
+                    let (line, ws) = Self::cursor_line_and_word_start(new_text, cur);
+                    self.suppressed_line = Some(line);
+                    self.suppressed_word_start = Some(ws);
+                }
+            }
+            return;
+        }
+        self.consecutive_backspaces = 0;
+        if self.suppressed_by_backspace {
+            let chars: Vec<char> = new_text.chars().collect();
+            let typed_ident = new_cursor.is_some_and(|cur| {
+                let c = cur.min(chars.len());
+                c > 0 && is_ident_char(chars[c - 1])
+            });
+            let moved_word_or_line = new_cursor.is_some_and(|cur| {
+                let (line, ws) = Self::cursor_line_and_word_start(new_text, cur);
+                self.suppressed_line != Some(line) || self.suppressed_word_start != Some(ws)
+            });
+            if typed_ident || moved_word_or_line {
+                self.suppressed_by_backspace = false;
+                self.suppressed_line = None;
+                self.suppressed_word_start = None;
+            }
+        }
+    }
+
+    fn record_cursor_move(&mut self, text: &str, cursor: usize) {
+        if cursor != self.cursor {
+            self.consecutive_backspaces = 0;
+        }
+        if self.suppressed_by_backspace {
+            let (line, ws) = Self::cursor_line_and_word_start(text, cursor);
+            if self.suppressed_line != Some(line) || self.suppressed_word_start != Some(ws) {
+                self.suppressed_by_backspace = false;
+                self.suppressed_line = None;
+                self.suppressed_word_start = None;
+            }
+        }
+    }
+
+    fn can_accept_on_enter_or_tab(&self) -> bool {
+        self.open && !self.items.is_empty() && (!self.exact_local_match || self.user_navigated)
+    }
+
+    fn update_from_completions(
+        &mut self,
+        text: &str,
+        cur: usize,
+        ac_ctx: &AcContext,
+        items: Vec<AcItem>,
+        dynamic_locals: &[String],
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        let end = cur.min(chars.len());
+        let start = ac_ctx.replace_start.min(end);
+        let typed: String = chars[start..end].iter().collect();
+        let exact_local = !typed.is_empty()
+            && (dynamic_locals.iter().any(|ident| ident == &typed)
+                || items.iter().any(|it| it.kind == AcKind::Local && it.insert == typed));
+        self.open = true;
+        self.replace_start = ac_ctx.replace_start;
+        self.cursor = cur;
+        self.items = items;
+        self.selected = 0;
+        self.user_navigated = false;
+        self.exact_local_match = exact_local;
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1608,6 +1766,37 @@ impl Editor {
                     }
                 }
 
+                let ac_enabled = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+                let ac_btn = if ac_enabled {
+                    egui::Button::new(RichText::new("AC").size(13.0).strong().color(pal.text_on_accent))
+                        .fill(pal.accent)
+                        .min_size(egui::vec2(40.0, btn_h))
+                } else {
+                    egui::Button::new(RichText::new("AC").size(13.0).color(pal.text_dim))
+                        .fill(pal.pill_bg)
+                        .min_size(egui::vec2(40.0, btn_h))
+                };
+                if ui
+                    .add(ac_btn)
+                    .on_hover_text(if ac_enabled {
+                        "Autocomplete: On (click to disable)"
+                    } else {
+                        "Autocomplete: Off (click to enable)"
+                    })
+                    .clicked()
+                {
+                    let next = !ac_enabled;
+                    crate::studio_settings::set(
+                        "Script Editor",
+                        "Autocomplete",
+                        crate::studio_settings::Val::Bool(next),
+                    );
+                    if !next {
+                        buf.ac.open = false;
+                        buf.ac.items.clear();
+                    }
+                }
+
                 if is_playing {
                     let save_btn = egui::Button::new(
                         RichText::new("Save to Edit").size(13.0).strong().color(pal.text_on_accent),
@@ -2039,22 +2228,33 @@ impl Editor {
                 (Vec::new(), None)
             };
 
+        let ac_enabled = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+        if !ac_enabled {
+            buf.ac.open = false;
+            buf.ac.items.clear();
+        }
+        let backspace_key_pressed = focused && ui.ctx().input(|i| i.key_pressed(egui::Key::Backspace));
+
         // Intercept keyboard navigation for the autocomplete popup BEFORE
         // TextEdit consumes Enter/Tab/Arrows/Escape.
         let mut accept_ac_idx: Option<usize> = None;
-        if focused && buf.ac.open && !buf.ac.items.is_empty() {
+        if focused && ac_enabled && buf.ac.open && !buf.ac.items.is_empty() {
             let count = buf.ac.items.len();
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
                 buf.ac.selected = (buf.ac.selected + 1) % count;
+                buf.ac.user_navigated = true;
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                 buf.ac.selected = (buf.ac.selected + count - 1) % count;
-            } else if ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            }) {
-                accept_ac_idx = Some(buf.ac.selected.min(count - 1));
+                buf.ac.user_navigated = true;
             } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 buf.ac.open = false;
+            } else if buf.ac.can_accept_on_enter_or_tab()
+                && ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                })
+            {
+                accept_ac_idx = Some(buf.ac.selected.min(count - 1));
             }
         }
 
@@ -2897,7 +3097,8 @@ impl Editor {
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     for (idx, item) in buf.ac.items.iter().enumerate() {
-                                        let is_sel = idx == buf.ac.selected;
+                                        let is_sel = idx == buf.ac.selected
+                                            && (!buf.ac.exact_local_match || buf.ac.user_navigated);
                                         let (rect, resp) = ui.allocate_exact_size(
                                             egui::vec2(popup_w - 8.0, row_height),
                                             egui::Sense::click(),
@@ -3028,18 +3229,36 @@ impl Editor {
             st.clone().store(ui.ctx(), editor_id);
         }
 
+        // Track consecutive Backspaces (to suppress autocomplete after 2 backspaces)
+        // and cursor movement to a new word/line (which re-enables autocomplete).
+        if (changed || backspace_key_pressed) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
+            buf.ac.record_edit(&prev_text, prev_cursor, &buf.text, word_end, backspace_key_pressed);
+        } else if let Some(cur) = word_end {
+            buf.ac.record_cursor_move(&buf.text, cur);
+        }
+
         // Manual Ctrl+Space autocomplete trigger (matches Roblox Studio).
-        let manual_ac = ui.ctx().memory(|m| m.has_focus(editor_id))
+        let manual_ac = ac_enabled
+            && ui.ctx().memory(|m| m.has_focus(editor_id))
             && ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space));
+        if manual_ac {
+            buf.ac.suppressed_by_backspace = false;
+            buf.ac.consecutive_backspaces = 0;
+            buf.ac.suppressed_line = None;
+            buf.ac.suppressed_word_start = None;
+        }
         // Update built-in autocomplete candidates whenever text changes or Ctrl+Space is pressed.
-        if (changed || manual_ac) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
-            if let Some(cur) = word_end {
+        if !ac_enabled {
+            buf.ac.open = false;
+            buf.ac.items.clear();
+        } else if (changed || manual_ac) && accept_ac_idx.is_none() && doc_undo_label.is_none() {
+            if buf.ac.suppressed_by_backspace && !manual_ac {
+                buf.ac.open = false;
+                buf.ac.items.clear();
+            } else if let Some(cur) = word_end {
+                let dynamic_locals = scrape_dynamic_identifiers(&buf.text);
                 if let Some((ac_ctx, items)) = build_completions_with_doc(&buf.text, cur, Some(&self.game.doc), Some(r), &buf.completions) {
-                    buf.ac.open = true;
-                    buf.ac.replace_start = ac_ctx.replace_start;
-                    buf.ac.cursor = cur;
-                    buf.ac.items = items;
-                    buf.ac.selected = buf.ac.selected.min(buf.ac.items.len().saturating_sub(1));
+                    buf.ac.update_from_completions(&buf.text, cur, &ac_ctx, items, &dynamic_locals);
                 } else {
                     buf.ac.open = false;
                     buf.ac.items.clear();
@@ -3141,16 +3360,13 @@ impl Editor {
             if let Some(b) = self.scripts.bufs.get_mut(&r) {
                 b.completions = items;
                 // Re-merge plugin items into the open popup if any arrived.
-                if !b.completions.is_empty() && accept_ac_idx.is_none() {
+                if ac_enabled && !b.ac.suppressed_by_backspace && !b.completions.is_empty() && accept_ac_idx.is_none() {
                     if let Some(cur) = word_end {
+                        let dynamic_locals = scrape_dynamic_identifiers(&b.text);
                         if let Some((ac_ctx, merged)) =
                             build_completions_with_doc(&b.text, cur, Some(&self.game.doc), Some(r), &b.completions)
                         {
-                            b.ac.open = true;
-                            b.ac.replace_start = ac_ctx.replace_start;
-                            b.ac.cursor = cur;
-                            b.ac.items = merged;
-                            b.ac.selected = b.ac.selected.min(b.ac.items.len().saturating_sub(1));
+                            b.ac.update_from_completions(&b.text, cur, &ac_ctx, merged, &dynamic_locals);
                         }
                     }
                 }
@@ -3772,5 +3988,83 @@ end";
             InstanceBuilder::new("Script").with_name("RuntimeOnly"),
         );
         assert!(save_script_source_to_edit_doc(&play_doc, &mut edit_doc, runtime_only, "-- test").is_err());
+    }
+
+    #[test]
+    fn autocomplete_two_consecutive_backspaces_suppress_until_new_ident_or_word() {
+        let mut ac = AutocompleteState::default();
+        ac.open = true;
+
+        // 1st backspace: not suppressed yet.
+        ac.record_edit("local iden", Some(10), "local ide", Some(9), true);
+        assert_eq!(ac.consecutive_backspaces, 1);
+        assert!(!ac.suppressed_by_backspace);
+
+        // 2nd consecutive backspace: suppresses and closes popup.
+        ac.record_edit("local ide", Some(9), "local id", Some(8), true);
+        assert_eq!(ac.consecutive_backspaces, 2);
+        assert!(ac.suppressed_by_backspace);
+        assert!(!ac.open);
+
+        // 3rd consecutive backspace (IME-style without Key::Backspace): stays suppressed.
+        ac.record_edit("local id", Some(8), "local i", Some(7), false);
+        assert_eq!(ac.consecutive_backspaces, 3);
+        assert!(ac.suppressed_by_backspace);
+
+        // Typing a non-whitespace identifier char lifts suppression.
+        ac.record_edit("local i", Some(7), "local ix", Some(8), false);
+        assert_eq!(ac.consecutive_backspaces, 0);
+        assert!(!ac.suppressed_by_backspace);
+
+        // Re-trigger 2 backspaces, then move to a new line -> lifts suppression.
+        ac.record_edit("local ix", Some(8), "local i", Some(7), true);
+        ac.record_edit("local i", Some(7), "local ", Some(6), true);
+        assert!(ac.suppressed_by_backspace);
+        ac.record_cursor_move("local \nfoo", 10);
+        assert!(!ac.suppressed_by_backspace);
+    }
+
+    #[test]
+    fn autocomplete_exact_local_identifier_does_not_auto_accept_on_enter_or_tab() {
+        let src = "local function run(id)
+    local idList = {}
+    id";
+        let cur = src.chars().count();
+        let (ac_ctx, items) = build_completions(src, cur, &[]).expect("completions for id");
+        let dynamic = scrape_dynamic_identifiers(src);
+        assert!(dynamic.iter().any(|d| d == "id"), "id must be scraped from parameters");
+
+        let mut ac = AutocompleteState::default();
+        ac.update_from_completions(src, cur, &ac_ctx, items, &dynamic);
+        assert!(ac.open);
+        assert!(ac.exact_local_match, "typed token `id` is an exact local match");
+        assert!(
+            !ac.can_accept_on_enter_or_tab(),
+            "Enter/Tab must not overwrite exact local identifier `id` without explicit navigation"
+        );
+
+        // Explicitly navigating with arrow keys enables Enter/Tab acceptance.
+        ac.user_navigated = true;
+        assert!(ac.can_accept_on_enter_or_tab());
+    }
+
+    #[test]
+    fn autocomplete_studio_setting_alias_and_effect() {
+        let idx = crate::studio_settings::index("Script Editor", "Autocomplete")
+            .expect("Script Editor/Autocomplete alias must resolve");
+        assert!(crate::studio_settings::has_effect(&crate::studio_settings::DEFS[idx]));
+        let orig = crate::studio_settings::flag("Script Editor", "Autocomplete", true);
+        crate::studio_settings::set(
+            "Script Editor",
+            "Autocomplete",
+            crate::studio_settings::Val::Bool(false),
+        );
+        assert!(!crate::studio_settings::flag("Script Editor", "Autocomplete", true));
+        assert!(!crate::studio_settings::flag("Studio", "Enable Autocomplete", true));
+        crate::studio_settings::set(
+            "Script Editor",
+            "Autocomplete",
+            crate::studio_settings::Val::Bool(orig),
+        );
     }
 }

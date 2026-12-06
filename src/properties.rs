@@ -3955,6 +3955,17 @@ fn read_prop_value_doc(
             };
             Some(Variant::Content(rbx_dom_weak::types::Content::from(uri)))
         }
+        "Use2022Materials" if class == "MaterialService" => doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|i| {
+                i.properties
+                    .get(&ustr("Use2022Materials"))
+                    .or_else(|| i.properties.get(&ustr("Use2022MaterialsXml")))
+                    .cloned()
+            })
+            .or_else(|| doc.prop(r, name))
+            .or_else(|| typed_empty(class, name)),
         _ => doc.prop(r, name).or_else(|| typed_empty(class, name)),
     }
 }
@@ -4819,6 +4830,25 @@ fn apply_prop_edit_doc(doc: &mut doc::Document, sel: &[Ref], first: Ref, e: Edit
                 doc.set_props(&format!("Set {name}"), changes, None);
             }
         }
+        Edit::Prop(name, Variant::Bool(on))
+            if name == "Use2022Materials"
+                && sel.iter().any(|r| doc.class_of(*r).as_deref() == Some("MaterialService")) =>
+        {
+            let changes: Vec<_> = sel
+                .iter()
+                .copied()
+                .filter(|r| doc.class_of(*r).as_deref() == Some("MaterialService"))
+                .flat_map(|r| {
+                    [
+                        (r, ustr("Use2022Materials"), Variant::Bool(on)),
+                        (r, ustr("Use2022MaterialsXml"), Variant::Bool(on)),
+                    ]
+                })
+                .collect();
+            if !changes.is_empty() {
+                doc.set_props("Set Use2022Materials", changes, None);
+            }
+        }
         Edit::Prop(name, v) => {
             let targets: Vec<Ref> = sel
                 .iter()
@@ -5679,5 +5709,66 @@ mod tests {
         apply_prop_edit_doc(&mut doc, &[part], part, Edit::Prop("Name".into(), Variant::String("EditablePart".into())));
         assert_eq!(doc.dom.get_by_ref(part).unwrap().name, "EditablePart");
         assert!(doc.revision > before_rev);
+    }
+
+    #[test]
+    fn material_service_properties_editable_and_use2022_sync() {
+        use super::*;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let (mut doc, _ws) = test_doc();
+        let root = doc.dom.root_ref();
+        let ms = doc.insert(
+            root,
+            InstanceBuilder::new("MaterialService")
+                .with_name("MaterialService")
+                .with_property("Use2022MaterialsXml", Variant::Bool(true)),
+        );
+
+        assert_eq!(
+            read_prop_value_doc(&doc, None, ms, "MaterialService", "Use2022Materials"),
+            Some(Variant::Bool(true))
+        );
+
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "Use2022Materials"));
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "GrassName"));
+        assert!(!is_prop_read_only_for_doc(&doc, &[ms], "PlasticName"));
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("Use2022Materials".into(), Variant::Bool(false)),
+        );
+        assert_eq!(doc.prop(ms, "Use2022Materials"), Some(Variant::Bool(false)));
+        assert_eq!(doc.prop(ms, "Use2022MaterialsXml"), Some(Variant::Bool(false)));
+        assert_eq!(
+            read_prop_value_doc(&doc, None, ms, "MaterialService", "Use2022Materials"),
+            Some(Variant::Bool(false))
+        );
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("Use2022Materials".into(), Variant::Bool(true)),
+        );
+        assert_eq!(doc.prop(ms, "Use2022Materials"), Some(Variant::Bool(true)));
+        assert_eq!(doc.prop(ms, "Use2022MaterialsXml"), Some(Variant::Bool(true)));
+
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("GrassName".into(), Variant::String("LushGrass".into())),
+        );
+        apply_prop_edit_doc(
+            &mut doc,
+            &[ms],
+            ms,
+            Edit::Prop("PlasticName".into(), Variant::String("MattePlastic".into())),
+        );
+        assert_eq!(doc.prop(ms, "GrassName"), Some(Variant::String("LushGrass".into())));
+        assert_eq!(doc.prop(ms, "PlasticName"), Some(Variant::String("MattePlastic".into())));
     }
 }

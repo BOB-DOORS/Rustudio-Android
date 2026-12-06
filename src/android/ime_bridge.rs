@@ -430,6 +430,26 @@ fn push_key_tap(events: &mut Vec<Event>, key: Key) {
     });
 }
 
+fn push_commit_text(events: &mut Vec<Event>, s: String) {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized == "\n" {
+        push_key_tap(events, Key::Enter);
+    } else if let Some(prefix) = normalized.strip_suffix('\n') {
+        if !prefix.is_empty() {
+            if prefix.contains('\n') || prefix.chars().count() > 8 {
+                events.push(Event::Paste(prefix.to_string()));
+            } else {
+                events.push(Event::Text(prefix.to_string()));
+            }
+        }
+        push_key_tap(events, Key::Enter);
+    } else if normalized.contains('\n') || normalized.chars().count() > 8 {
+        events.push(Event::Paste(normalized));
+    } else {
+        events.push(Event::Text(normalized));
+    }
+}
+
 fn map_android_modifiers(meta: i32) -> Modifiers {
     const META_SHIFT_ON: i32 = 0x0000_0001;
     const META_ALT_ON: i32 = 0x0000_0002;
@@ -554,18 +574,7 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
     for op in ops {
         match op {
             ImeOp::CommitText(s) => {
-                // Gboard's Enter/Search key sends commitText("\n") on multi-line
-                // InputConnections: emit Key::Enter so single-line search boxes
-                // (Toolbox, Explorer, Properties) submit AND Script Editor gets
-                // normal Enter + Luau auto-indent!
-                if s == "\n" || s == "\r\n" || s == "\r" {
-                    push_key_tap(&mut raw.events, Key::Enter);
-                } else if s.contains('\n') || s.contains('\r') || s.chars().count() > 8 {
-                    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
-                    raw.events.push(Event::Paste(normalized));
-                } else {
-                    raw.events.push(Event::Text(s));
-                }
+                push_commit_text(&mut raw.events, s);
             }
             ImeOp::Delete { before, after } => {
                 for _ in 0..before.clamp(0, 64) {
@@ -911,4 +920,38 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         }
     }
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_text_trailing_newline_emits_text_and_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "tree\n".to_string());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Event::Text("tree".to_string()));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[2], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
+
+    #[test]
+    fn commit_text_trailing_cr_long_prefix_emits_paste_and_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "medieval castle\r".to_string());
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], Event::Paste("medieval castle".to_string()));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[2], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
+
+    #[test]
+    fn commit_text_only_newline_emits_only_enter() {
+        let mut events = Vec::new();
+        push_commit_text(&mut events, "\r\n".to_string());
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], Event::Key { key: Key::Enter, pressed: true, .. }));
+        assert!(matches!(events[1], Event::Key { key: Key::Enter, pressed: false, .. }));
+    }
 }

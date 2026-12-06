@@ -1793,6 +1793,24 @@ impl CloudApi {
         self.upload_asset("Image", display_name, description, group_id, filename, mime, bytes)
     }
 
+    pub fn upload_mesh(
+        &self,
+        display_name: &str,
+        description: &str,
+        group_id: Option<u64>,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        self.upload_asset(
+            "Mesh",
+            display_name,
+            description,
+            group_id,
+            "mesh.mesh",
+            "application/octet-stream",
+            bytes,
+        )
+    }
+
     /// Resolves a Roblox Decal asset ID to its underlying Image asset ID by
     /// fetching the Decal payload from AssetDelivery and extracting its inner
     /// `Texture`/`TextureContent` URI. Returns `decal_asset_id` if the asset
@@ -1887,9 +1905,22 @@ fn upload_asset_with_data(
     // (which regular accounts cannot distribute on Creator Store). For `.rbxm`/`.rbxmx`
     // models/kits, try `Data/Upload.ashx?type=Model` first so it publishes as a standard
     // distributable Model, falling back to v1 if needed.
+    if asset_type.eq_ignore_ascii_case("Mesh") {
+        return upload_mesh_legacy_at(session, data_base, display_name, description, group_id, bytes);
+    }
     if asset_type == "Model" && matches!(mime, "model/x-rbxm" | "model/x-rbxmx" | "application/octet-stream") {
-        if let Ok(id) = upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
-            return Ok(id);
+        match upload_model_legacy_at(session, data_base, display_name, description, group_id, bytes) {
+            Ok(id) => return Ok(id),
+            Err(legacy_err) => {
+                let reason = if cookie.appears_in(&legacy_err.0) || session.cookie().appears_in(&legacy_err.0) {
+                    "redacted"
+                } else {
+                    legacy_err.0.as_str()
+                };
+                eprintln!(
+                    "[rustudio-account] Warn: legacy Upload.ashx model upload failed ({reason}); falling back to Open Cloud v1"
+                );
+            }
         }
     }
     let url = format!("{apis}{ASSETS_PATH}");
@@ -2124,16 +2155,20 @@ pub fn upload_animation_legacy(
     )
 }
 
-fn upload_model_legacy_at(
+#[allow(clippy::too_many_arguments)]
+fn upload_legacy_asset_at(
     session: &Session,
     data_base: &str,
+    legacy_type: &str,
+    allow_comments: bool,
     display_name: &str,
     description: &str,
     group_id: Option<u64>,
     bytes: &[u8],
 ) -> Result<u64> {
+    let comments = if allow_comments { "True" } else { "False" };
     let mut url = format!(
-        "{data_base}/Data/Upload.ashx?assetid=0&type=Model&name={}&description={}&ispublic=False&allowComments=True",
+        "{data_base}/Data/Upload.ashx?assetid=0&type={legacy_type}&name={}&description={}&ispublic=False&allowComments={comments}",
         url_encode_query(display_name),
         url_encode_query(description),
     );
@@ -2141,11 +2176,18 @@ fn upload_model_legacy_at(
         url.push_str(&format!("&groupId={gid}"));
     }
     let (status, text) = session
-        .send_csrf_with_timeout("POST", &url, "application/octet-stream", bytes, Some(Duration::from_secs(120)))
-        .map_err(|e| Error::new(format!("Model legacy upload failed: {}", e.0)))?;
+        .send_csrf_with_timeout_and_user_agent(
+            "POST",
+            &url,
+            "application/octet-stream",
+            bytes,
+            Some(Duration::from_secs(120)),
+            Some(crate::session::ROBLOX_WININET_USER_AGENT),
+        )
+        .map_err(|e| Error::new(format!("{legacy_type} legacy upload failed: {}", e.0)))?;
     if !(200..300).contains(&status) {
         let detail = error_message(&text).unwrap_or(text);
-        return Err(Error::new(format!("Model legacy upload HTTP {status}: {}", detail.trim())));
+        return Err(Error::new(format!("{legacy_type} legacy upload HTTP {status}: {}", detail.trim())));
     }
     let trimmed = text.trim();
     if let Ok(id) = trimmed.parse::<u64>() {
@@ -2165,7 +2207,47 @@ fn upload_model_legacy_at(
             }
         }
     }
-    Err(Error::new("Model legacy upload returned no valid assetId"))
+    Err(Error::new(format!("{legacy_type} legacy upload returned no valid assetId")))
+}
+
+fn upload_model_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Model",
+        true,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
+}
+
+fn upload_mesh_legacy_at(
+    session: &Session,
+    data_base: &str,
+    display_name: &str,
+    description: &str,
+    group_id: Option<u64>,
+    bytes: &[u8],
+) -> Result<u64> {
+    upload_legacy_asset_at(
+        session,
+        data_base,
+        "Mesh",
+        false,
+        display_name,
+        description,
+        group_id,
+        bytes,
+    )
 }
 
 fn upload_animation_legacy_at(
@@ -4103,6 +4185,67 @@ mod tests {
             .upload_asset("Decal", "Icon", "", None, "icon.png", "image/png", b"\x89PNG\r\n\x1a\n")
             .expect("should still succeed with fallback decal id");
         assert_eq!(id, 333444);
+    }
+
+    #[test]
+    fn upload_model_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Model"));
+            assert!(req.path.contains("name=Starter%20Kit"));
+            assert!(req.path.contains("groupId=1234"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"<roblox!model>");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"44556677".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_asset(
+                "Model",
+                "Starter Kit",
+                "Published model",
+                Some(1234),
+                "Starter_Kit.rbxm",
+                "model/x-rbxm",
+                b"<roblox!model>",
+            )
+            .expect("legacy model upload should succeed");
+        assert_eq!(id, 44556677);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn upload_mesh_uses_legacy_upload_ashx_with_roblox_wininet_user_agent() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(req.path.starts_with("/data/Data/Upload.ashx?"));
+            assert!(req.path.contains("type=Mesh"));
+            assert!(req.path.contains("name=CubeMesh"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(req.body.as_slice(), b"version 2.00\n");
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"88990011".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let a = api(&server, None);
+        let id = a
+            .upload_mesh("CubeMesh", "Uploaded from Rustudio", None, b"version 2.00\n")
+            .expect("legacy mesh upload should succeed");
+        assert_eq!(id, 88990011);
+        assert_eq!(server.requests().len(), 1);
     }
 }
 

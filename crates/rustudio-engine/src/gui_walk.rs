@@ -2183,7 +2183,7 @@ impl Walk<'_, '_> {
         self.gui.walk_kids.push(r);
         for c in children(d, r) {
             self.gui.walk_reads.push((c, r));
-            if !d.class_of(c).is_some_and(|k| doc::is_a(&k, "GuiObject")) {
+            if !d.class_of(c).is_some_and(|k| k == "Folder" || k == "Path2D" || doc::is_a(&k, "GuiObject")) {
                 for x in d.subtree(c) {
                     self.gui.walk_reads.push((x, r));
                     self.gui.walk_kids.push(x);
@@ -2615,8 +2615,22 @@ impl Walk<'_, '_> {
         if chat_style {
             content = content.shrink(17.0 * me.scale);
         }
-        if (boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup") && me.aff.is_id() {
-            me.clip = me.clip.intersect(rect);
+        if boolp(d, r, "ClipsDescendants", scrolling) || class == "CanvasGroup" {
+            let clip_rect = if me.aff.is_id() {
+                rect
+            } else {
+                let mut bb = Rect::NOTHING;
+                for c in [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ] {
+                    bb.extend_with(me.aff.apply(c));
+                }
+                bb
+            };
+            me.clip = me.clip.intersect(clip_rect);
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
@@ -3621,10 +3635,12 @@ impl Walk<'_, '_> {
             } else {
                 self.gui.tb_scroll.remove(&r);
             }
-            // Clip overflowing TextBox text/selection/caret to the TextBox bounds.
-            if me.aff.is_id() && (focused || scroll_x > 0.0 || boolp(d, r, "ClipsDescendants", false)) {
-                text_down.clip = me.clip.intersect(rect);
-            }
+        }
+        if is_textbox
+            && me.aff.is_id()
+            && (focused || scroll_x > 0.0 || boolp(d, r, "ClipsDescendants", false))
+        {
+            text_down.clip = me.clip.intersect(rect);
         }
         let pos = Pos2::new(x - scroll_x, y);
         if is_textbox {
@@ -3982,7 +3998,9 @@ impl Walk<'_, '_> {
         // Blinking caret in the focused TextBox (1 physical pixel wide, TextColor3,
         // solid for 0.53s after any input so it stays visible while moving/typing).
         if focused {
-            self.gui.no_cache = Some("focused textbox");
+            if self.gui.focused_textbox_wants_soft_keyboard(d, Some(self.input.rect)) {
+                self.gui.no_cache = Some("focused textbox");
+            }
             let now_s = ui_time(self.ctx);
             let elapsed = (now_s - self.gui.tb_blink).max(0.0);
             let blink_on = ((elapsed / 0.53) as u64) % 2 == 0;
@@ -5252,6 +5270,184 @@ mod layout_tests {
 
             let btn_hit = walk.hits.iter().find(|h| h.r == child_btn).expect("child button hit");
             assert_eq!(btn_hit.scroll_ancestor, Some(sf_y), "child button must record enclosing ScrollingFrame");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn focused_textbox_selection_clipped_when_wrapped_and_scaled() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let tb_wrapped = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("TextBox")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 24)))
+                .with_property("Text", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string())
+                .with_property("TextSize", 16.0f32)
+                .with_property("TextWrapped", true)
+                .with_property("TextScaled", false),
+        );
+        let tb_scaled = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("TextBox")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 50)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 24)))
+                .with_property("Text", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string())
+                .with_property("TextWrapped", false)
+                .with_property("TextScaled", true),
+        );
+        let cases = [
+            (tb_wrapped, Rect::from_min_size(Pos2::new(10.0, 10.0), egui::vec2(60.0, 24.0))),
+            (tb_scaled, Rect::from_min_size(Pos2::new(10.0, 50.0), egui::vec2(60.0, 24.0))),
+        ];
+        let sel_col = Color32::from_rgba_unmultiplied(107, 161, 249, 255);
+        for (tb, expected) in cases {
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            gui.focus = Some(tb);
+            gui.tb_sel = 1;
+            gui.tb_cursor = 25;
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 200.0));
+            let mut input = DrawIn {
+                render_state: None,
+                doc: &doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: false,
+                fixed_step: true,
+                roots: Default::default(),
+            };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let mut walk = Walk {
+                    gui: &mut gui,
+                    ctx,
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    table_cells: HashMap::new(),
+                };
+                walk.children(
+                    parent,
+                    rect,
+                    Down {
+                        aff: Aff::ID,
+                        clip: rect,
+                        alpha: 1.0,
+                        tint: [1.0; 3],
+                        scale: 1.0,
+                        z: 0,
+                        turn: 0.0,
+                        interactable: true,
+                        scroll_ancestor: None,
+                    },
+                );
+                let sel_items: Vec<&Item> = walk
+                    .items
+                    .iter()
+                    .filter(|it| matches!(&it.shape, Shape::Rect(rs) if rs.fill == sel_col))
+                    .collect();
+                assert!(!sel_items.is_empty());
+                for it in sel_items {
+                    assert!(it.clip.min.x >= expected.min.x - 0.01);
+                    assert!(it.clip.min.y >= expected.min.y - 0.01);
+                    assert!(it.clip.max.x <= expected.max.x + 0.01);
+                    assert!(it.clip.max.y <= expected.max.y + 0.01);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn rotated_clips_descendants_clips_to_transformed_aabb() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let rot_frame = doc.dom.insert(
+            parent,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40)))
+                .with_property("Rotation", 90.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 0.0f32),
+        );
+        let _inner = doc.dom.insert(
+            rot_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+                .with_property("BackgroundTransparency", 0.0f32),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx,
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(
+                parent,
+                rect,
+                Down {
+                    aff: Aff::ID,
+                    clip: rect,
+                    alpha: 1.0,
+                    tint: [1.0; 3],
+                    scale: 1.0,
+                    z: 0,
+                    turn: 0.0,
+                    interactable: true,
+                    scroll_ancestor: None,
+                },
+            );
+            assert!(walk.items.len() >= 2);
+            let child_clip = walk.items.last().unwrap().clip;
+            assert!((child_clip.min.x - 120.0).abs() < 0.5);
+            assert!((child_clip.max.x - 160.0).abs() < 0.5);
+            assert!((child_clip.min.y - 80.0).abs() < 0.5);
+            assert!((child_clip.max.y - 160.0).abs() < 0.5);
         });
         out.textures_delta.clear();
     }

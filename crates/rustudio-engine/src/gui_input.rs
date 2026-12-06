@@ -409,6 +409,10 @@ impl Gui {
     /// GUIs: src/plugin_host/widgets_ui.rs). Keeps the BillboardGuis /
     /// SurfaceGuis under CoreGui and the handle adornments under CoreGui or
     /// Workspace (Studio draws a plugin's handles in the edit view).
+    pub fn has_synced(&self) -> bool {
+        self.roots_doc != 0
+    }
+
     pub fn sync_plugin(&mut self, d: &Document, marks: &doc::Marks) {
         let _p = rustudio_core::bench::scope("gui_roots_plugin");
         self.cache_marks(d, marks);
@@ -3255,7 +3259,10 @@ impl Gui {
             // Mouse activity hides the keyboard/gamepad selection cursor (matching Roblox).
             super::share().selection_visible = false;
         }
-        if any_wheel && (resp.hovered() || self.pointer_override.is_some_and(|p| rect.contains(p))) {
+        if any_wheel
+            && (self.pointer_override.is_some_and(|p| rect.contains(p))
+                || pointer.is_some_and(|p| ctx.layer_id_at(p).is_none_or(|l| l == resp.layer_id)))
+        {
             // Every object under the pointer hears the notch (MouseWheelForward
             // / Backward and InputChanged with a MouseWheel InputObject).
             if wheel_y != 0.0 {
@@ -3886,13 +3893,33 @@ impl Gui {
     /// can route drags on them directly into `Mode::Press` instead of `Mode::Scroll`.
     pub fn direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
         let mut out = Vec::new();
-        let scrolling_hits: Vec<&Hit> = self.hits.iter().filter(|h| h.scrolling).collect();
+        let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
+        let scrolling_hits: Vec<(&Hit, Rect)> = self
+            .hits
+            .iter()
+            .filter(|h| h.scrolling)
+            .map(|h| {
+                let mut sr = Rect::NOTHING;
+                for &p in &h.quad {
+                    sr.extend_with(p);
+                }
+                if let Some(c) = h.clip {
+                    let mut cr = Rect::NOTHING;
+                    for &p in &c {
+                        cr.extend_with(p);
+                    }
+                    sr = sr.intersect(cr);
+                }
+                (h, sr.intersect(clip_rect))
+            })
+            .collect();
         for h in &self.hits {
             if h.scrolling || h.textbox {
                 continue;
             }
             let is_slider_or_drag = h.drag || h.scrollbar.is_some();
-            if !is_slider_or_drag && !h.button {
+            let is_active_panel = !is_slider_or_drag && !h.button && h.active && h.painted;
+            if !is_slider_or_drag && !h.button && !is_active_panel {
                 continue;
             }
             let mut r = Rect::NOTHING;
@@ -3913,13 +3940,93 @@ impl Gui {
             if !is_slider_or_drag {
                 let inside_scroll = h.scroll_ancestor.is_some()
                     || (!scrolling_hits.is_empty()
-                        && scrolling_hits.iter().any(|sf| {
+                        && scrolling_hits.iter().any(|(sf, _)| {
                             point_in_quad(&sf.quad, r.center())
                                 && sf.clip.is_none_or(|c| point_in_quad(&c, r.center()))
                         }));
                 if inside_scroll {
                     continue;
                 }
+                if is_active_panel {
+                    if r.width() * r.height() > clip_area * 0.65 {
+                        continue;
+                    }
+                    if scrolling_hits.iter().any(|(_, sr)| sr.is_positive() && sr.intersects(r)) {
+                        continue;
+                    }
+                }
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    pub fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
+        let mut out = self.direct_drag_rects(clip_rect);
+        let guard = opaque_core_panels().lock().ok();
+        let core_key = (self as *const Gui as usize, self.roots_doc);
+        let Some(core_set) = guard.as_deref().and_then(|m| m.get(&core_key)) else {
+            return out;
+        };
+        if core_set.is_empty() {
+            return out;
+        }
+        let clip_area = (clip_rect.width() * clip_rect.height()).max(1.0);
+        let scrolling_hits: Vec<(&Hit, Rect)> = self
+            .hits
+            .iter()
+            .filter(|h| h.scrolling)
+            .map(|h| {
+                let mut sr = Rect::NOTHING;
+                for &p in &h.quad {
+                    sr.extend_with(p);
+                }
+                if let Some(c) = h.clip {
+                    let mut cr = Rect::NOTHING;
+                    for &p in &c {
+                        cr.extend_with(p);
+                    }
+                    sr = sr.intersect(cr);
+                }
+                (h, sr.intersect(clip_rect))
+            })
+            .collect();
+        for h in &self.hits {
+            if h.scrolling
+                || h.textbox
+                || h.drag
+                || h.scrollbar.is_some()
+                || h.button
+                || (h.active && h.painted)
+            {
+                continue;
+            }
+            if !h.painted || !core_set.contains(&h.r) {
+                continue;
+            }
+            let mut r = Rect::NOTHING;
+            for &p in &h.quad {
+                r.extend_with(p);
+            }
+            if let Some(c) = h.clip {
+                let mut cr = Rect::NOTHING;
+                for &p in &c {
+                    cr.extend_with(p);
+                }
+                r = r.intersect(cr);
+            }
+            r = r.intersect(clip_rect);
+            if !r.is_positive() || r.width() * r.height() > clip_area * 0.65 {
+                continue;
+            }
+            let overlaps_scroll = h.scroll_ancestor.is_some()
+                || scrolling_hits.iter().any(|(sf, sr)| {
+                    (sr.is_positive() && sr.intersects(r))
+                        || (point_in_quad(&sf.quad, r.center())
+                            && sf.clip.is_none_or(|c| point_in_quad(&c, r.center())))
+                });
+            if overlaps_scroll {
+                continue;
             }
             out.push(r);
         }

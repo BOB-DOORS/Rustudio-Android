@@ -9155,7 +9155,7 @@ pub(crate) fn materialize_local_assets_for_publish_with_dir(
             continue;
         };
         let (filename, mime, payload) = match *kind {
-            "Mesh" => ("mesh.mesh", "model/x-file-mesh-data", bytes),
+            "Mesh" => ("mesh.mesh", "application/octet-stream", bytes),
             "Image" => prepare_image_upload_bytes(bytes),
             "Audio" => {
                 let (f, m) = if bytes.starts_with(b"OggS") {
@@ -9176,6 +9176,8 @@ pub(crate) fn materialize_local_assets_for_publish_with_dir(
             .unwrap_or("ImportedAsset");
         let upload_res = if *kind == "Image" {
             api.upload_image(display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
+        } else if *kind == "Mesh" {
+            api.upload_mesh(display_name, "Uploaded from Rustudio", group_id, &payload)
         } else {
             api.upload_asset(kind, display_name, "Uploaded from Rustudio", group_id, filename, mime, &payload)
         };
@@ -9460,5 +9462,57 @@ mod publish_asset_tests {
             .serialize(&mut rbxl, &dom, &roots)
             .expect("rewritten DOM must serialize cleanly to binary .rbxl");
         assert!(!rbxl.is_empty());
+    }
+
+    #[test]
+    fn materialize_uploads_mesh_via_legacy_upload_ashx_not_open_cloud_mesh() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| {
+            assert_eq!(req.method, "POST");
+            assert!(
+                req.path.starts_with("/data/Data/Upload.ashx?"),
+                "mesh upload must use Data/Upload.ashx, got {}",
+                req.path
+            );
+            assert!(req.path.contains("type=Mesh"));
+            assert_eq!(req.header("user-agent"), Some("Roblox/WinInet"));
+            assert_eq!(req.header("content-type"), Some("application/octet-stream"));
+            MockReply {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/plain".into())],
+                body: b"888001".to_vec(),
+            }
+        }))
+        .unwrap();
+
+        let uri_mesh = "rbxtemp://rustudio/import/test_mesh/cube.mesh";
+        rustudio_core::assets::register_generated(uri_mesh, b"version 2.00\n".to_vec());
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let mesh_part = dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", Variant::ContentId(ContentId::from(uri_mesh))),
+        );
+
+        let api = mock_cloud_api(&server);
+        let (uploaded_count, warnings) =
+            materialize_local_assets_for_publish_with_dir(&api, None, &mut dom, None);
+
+        rustudio_core::assets::unregister_generated(uri_mesh);
+
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(uploaded_count, 1);
+        assert_eq!(server.requests().len(), 1);
+        let inst = dom.get_by_ref(mesh_part).unwrap();
+        assert_eq!(
+            inst.properties.get(&ustr("MeshId")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://888001")))
+        );
+        assert_eq!(
+            inst.properties.get(&ustr("MeshContent")),
+            Some(&Variant::Content(Content::from_uri("rbxassetid://888001")))
+        );
     }
 }

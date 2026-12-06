@@ -83,6 +83,9 @@ pub struct UiState {
     pub catalog_search_focused: bool,
     /// Active detail view asset id inside the Catalog tab.
     pub catalog_detail: Option<u64>,
+    pub inv_draft: String,
+    pub inv_draft_synced: bool,
+    pub inv_debounce_at: Option<std::time::Instant>,
 }
 
 /// Column counts the store drew (per kind of row), and the panel width.
@@ -421,7 +424,7 @@ impl Editor {
         let search_rect = ui
             .horizontal(|ui| {
                 ui.add_space(4.0);
-                let w = (ui.available_width() - 70.0).max(60.0);
+                let w = (ui.available_width() - 104.0).max(60.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
                 let pal = current_pal();
                 ui.painter().rect(r, 6.0, pal.input_bg, Stroke::new(1.0, if self.toolbox.ui.search_focused { pal.accent } else { pal.border }), StrokeKind::Inside);
@@ -436,9 +439,6 @@ impl Editor {
                     let (cat, q) = (self.toolbox.current_cat(), self.toolbox.st.query.clone());
                     self.toolbox.want_suggestions(cat.as_deref(), &q);
                 }
-                if sr_click.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    submit = Some(self.toolbox.st.query.clone());
-                }
                 if !self.toolbox.st.query.is_empty() {
                     let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
                     let x = ui.interact(xr, ui.id().with("tbclear"), Sense::click());
@@ -450,6 +450,10 @@ impl Editor {
                             cmds.push(Cmd::Back);
                         }
                     }
+                }
+                let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.st.query.trim().is_empty(), "Search");
+                if sr_click.clicked() || submit_btn.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    submit = Some(self.toolbox.st.query.clone());
                 }
                 if icon_button(ui, "bookmark", 28.0, false, "Saved: your saved Creator Store items").clicked() {
                     cmds.push(Cmd::Url("https://create.roblox.com/store/saved".into()));
@@ -773,7 +777,8 @@ impl Editor {
 
     fn results_req(&self, cat: &str, query: &str, tile: Option<&str>) -> ListReq {
         match cat.strip_prefix("home:") {
-            Some(section) => super::Toolbox::home_req(section),
+            Some(section) if query.trim().is_empty() => super::Toolbox::home_req(section),
+            Some(_) => self.toolbox.store_req("models", query, tile),
             None => self.toolbox.store_req(cat, query, tile),
         }
     }
@@ -810,7 +815,7 @@ impl Editor {
                     ui.add(egui::Label::new(egui::RichText::new(b).size(12.5).color(current_pal().text_muted)).wrap());
                 }
             }
-            if !cat.starts_with("home:") {
+            if !cat.starts_with("home:") || !query.trim().is_empty() {
                 ed.filter_pills(ui, kind);
             }
             let l = ed.toolbox.list(&req).cloned().unwrap_or_default();
@@ -1580,7 +1585,7 @@ impl Editor {
         let mut submit_text: Option<String> = None;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let w = (ui.available_width() - 8.0).max(80.0);
+            let w = (ui.available_width() - 42.0).max(80.0);
             let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
             let pal = current_pal();
             ui.painter().rect(
@@ -1601,9 +1606,6 @@ impl Editor {
                 .vertical_align(egui::Align::Center);
             let resp = ui.put(text_r, te);
             self.toolbox.ui.catalog_search_focused = resp.has_focus();
-            if sr_click.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                submit_text = Some(self.toolbox.ui.catalog_draft.clone());
-            }
             if !self.toolbox.ui.catalog_draft.is_empty() {
                 let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
                 let x = ui.interact(xr, ui.id().with("tbcatalog_clear"), Sense::click());
@@ -1613,6 +1615,10 @@ impl Editor {
                     self.toolbox.st.catalog_query.clear();
                     self.toolbox.ui.scroll_to_top = true;
                 }
+            }
+            let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.ui.catalog_draft.trim().is_empty(), "Search");
+            if sr_click.clicked() || submit_btn.clicked() || ((resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                submit_text = Some(self.toolbox.ui.catalog_draft.clone());
             }
         });
         // Direct numeric Asset ID quick-insert bar
@@ -1695,8 +1701,24 @@ impl Editor {
                 }
             });
             if tab == Tab::Inventory {
-                let te = egui::TextEdit::singleline(&mut self.toolbox.st.inv_query).hint_text("Search").desired_width(ui.available_width() - 8.0);
-                ui.add(te);
+                if !self.toolbox.ui.inv_draft_synced {
+                    self.toolbox.ui.inv_draft = self.toolbox.st.inv_query.clone();
+                    self.toolbox.ui.inv_draft_synced = true;
+                }
+                let te_w = (ui.available_width() - 42.0).max(60.0);
+                let te = egui::TextEdit::singleline(&mut self.toolbox.ui.inv_draft).hint_text("Search").desired_width(te_w);
+                let resp = ui.add(te);
+                let now = std::time::Instant::now();
+                if resp.changed() {
+                    self.toolbox.ui.inv_debounce_at = Some(now);
+                }
+                let submit_btn = icon_button(ui, "search", 28.0, !self.toolbox.ui.inv_draft.trim().is_empty(), "Search");
+                let enter_pressed = (resp.lost_focus() || resp.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !self.toolbox.sync_inv_query(now, submit_btn.clicked() || enter_pressed)
+                    && self.toolbox.ui.inv_debounce_at.is_some()
+                {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                }
             }
         });
         match tab {

@@ -485,6 +485,7 @@ impl ProfileCache {
 /// Realistic browser User-Agent for Roblox session and sign-in calls so
 /// Cloudflare / Roblox WAF doesn't reject requests with HTTP 403.
 pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub(crate) const ROBLOX_WININET_USER_AGENT: &str = "Roblox/WinInet";
 pub(crate) const ROBLOX_ORIGIN: &str = "https://www.roblox.com";
 pub(crate) const ROBLOX_REFERER: &str = "https://www.roblox.com/";
 
@@ -1194,6 +1195,18 @@ impl Session {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<(u16, String)> {
+        self.send_csrf_with_timeout_and_user_agent(method, url, content_type, body, timeout, None)
+    }
+
+    pub(crate) fn send_csrf_with_timeout_and_user_agent(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+    ) -> Result<(u16, String)> {
         let started = Instant::now();
         let deadline = timeout.map(|d| started + d);
         for _ in 0..=CSRF_MAX_RETRIES {
@@ -1203,11 +1216,15 @@ impl Session {
                     return Err(Error::new("Request timed out"));
                 }
             }
-            let _ = ureq::http::Request::builder()
+            let mut check = ureq::http::Request::builder()
                 .method(method)
                 .uri(url)
                 .header("Cookie", self.held().header())
-                .header("Content-Type", content_type)
+                .header("Content-Type", content_type);
+            if let Some(ua) = user_agent {
+                check = check.header("User-Agent", ua);
+            }
+            let _ = check
                 .body(body)
                 .map_err(|_| Error::new("invalid HTTP request"))?;
             let r = crate::http::retry_stale_socket(deadline, |_| {
@@ -1216,6 +1233,9 @@ impl Session {
                     .uri(url)
                     .header("Cookie", self.held().header())
                     .header("Content-Type", content_type);
+                if let Some(ua) = user_agent {
+                    req = req.header("User-Agent", ua);
+                }
                 if let Some(t) = &token {
                     req = req.header("X-CSRF-TOKEN", t);
                 }

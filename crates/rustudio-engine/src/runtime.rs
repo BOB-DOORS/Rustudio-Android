@@ -7844,8 +7844,6 @@ impl Runtime {
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
         while let Some(t) = sched(lua).ok().and_then(|mut s| s.ready.pop_front()) {
             if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
-                // Keep the rest for the next frame. Modern tasks are
-                // in the same ready list, so cancellation can still see them.
                 if let Ok(mut s) = sched(lua) {
                     s.timers.push(t);
                     while s.ready.front().is_some_and(|t| t.legacy) {
@@ -7854,6 +7852,19 @@ impl Runtime {
                     }
                 }
                 continue;
+            }
+            if cfg!(target_os = "android")
+                && !t.legacy
+                && budgeted
+                && started.elapsed() >= Duration::from_millis(12)
+            {
+                if let Ok(mut s) = sched(lua) {
+                    s.timers.push(t);
+                    while let Some(next) = s.ready.pop_front() {
+                        s.timers.push(next);
+                    }
+                }
+                break;
             }
             let args = t
                 .args
@@ -8143,7 +8154,12 @@ impl Runtime {
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
         let lua = &self.lua;
-        for _ in 0..mech::MAX_DISPATCH_ROUNDS {
+        let dispatch_started = Instant::now();
+        let android_budgeted = cfg!(target_os = "android") && !rustudio_core::sim_clock::on();
+        for round in 0..mech::MAX_DISPATCH_ROUNDS {
+            if android_budgeted && round > 0 && dispatch_started.elapsed() >= Duration::from_millis(16) {
+                return;
+            }
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.to_start))

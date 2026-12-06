@@ -441,7 +441,7 @@ pub struct PluginUi {
     view_buttons: [bool; 2],
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
-    layout_sent: HashMap<Ref, GuiBox>,
+    layout_sent_sig: (usize, u64, u64),
     layout_sources_sig: u64,
     ui_rev_seen: u64,
     had_play: bool,
@@ -523,7 +523,7 @@ impl PluginUi {
     /// sliders, buttons, drag handles) so Android touch drags emit Primary instead
     /// of orbiting the 3D camera.
     pub(crate) fn core_direct_drag_rects(&self, clip_rect: Rect) -> Vec<Rect> {
-        self.core.direct_drag_rects(clip_rect)
+        self.core.core_direct_drag_rects(clip_rect)
     }
 
     /// Screen-space rects of visible CoreGui ScrollingFrames so Android touch
@@ -1208,22 +1208,6 @@ impl Editor {
     /// A plugin widget's panel content (`Tab::Plugin(n)`).
     pub fn plugin_widget_ui(&mut self, ui: &mut egui::Ui, n: u32) {
         let rect = ui.available_rect_before_wrap();
-        if cfg!(target_os = "android") {
-            if let Some(slot) = self.plugin_ui.slots.get(n as usize) {
-                if slot.key.contains("Animation") {
-                    // Top timeline & scrubber strip responds immediately to finger drag
-                    // while leaving the lower joint list scrollable.
-                    let scrub_rect = egui::Rect::from_min_max(
-                        rect.min,
-                        egui::Pos2::new(rect.max.x, (rect.min.y + 92.0).min(rect.max.y)),
-                    );
-                    ui.ctx().data_mut(|d| {
-                        d.get_temp_mut_or_default::<Vec<egui::Rect>>(egui::Id::new("egui_dock_separator_rects"))
-                            .push(scrub_rect);
-                    });
-                }
-            }
-        }
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         let ctx = ui.ctx().clone();
         let n = n as usize;
@@ -1607,7 +1591,30 @@ impl Editor {
         // UserInputService after the PluginMouse (F57: Button1Down came
         // before UIS.InputBegan); gameProcessed over CoreGui GUI.
         if pointer.is_some() {
-            // (a press on a handle: after the handle's MouseButton1Down)
+            if !defer_b1_up {
+                let quick_tap = ctx.input(|i| {
+                    let mut saw_down = false;
+                    for e in &i.events {
+                        if let egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } = e
+                        {
+                            if *pressed {
+                                saw_down = true;
+                            } else if saw_down {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if quick_tap {
+                    defer_b1_up = true;
+                    ctx.request_repaint();
+                }
+            }
             let deferred = if defer_b1_up {
                 Some(&mut self.plugin_ui.next_frame_queue)
             } else {
@@ -1837,23 +1844,36 @@ impl Editor {
         let layout = if !any_layout_changed {
             None
         } else if !has_edit_slots && !world {
-            if self.plugin_ui.core.layout != self.plugin_ui.layout_sent {
-                let l = self.plugin_ui.core.layout.clone();
-                self.plugin_ui.layout_sent = l.clone();
-                Some(l)
+            let sig = layout_fingerprint(&self.plugin_ui.core.layout);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
+                Some(self.plugin_ui.core.layout.clone())
             } else {
                 None
             }
         } else {
-            let mut l: HashMap<Ref, GuiBox> = if world { self.game.gui.layout.clone() } else { HashMap::new() };
+            let mut cap = self.plugin_ui.core.layout.len();
+            if world {
+                cap += self.game.gui.layout.len();
+            }
+            for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
+                if s.drawn + 2 >= frame || s.open || s.enabled {
+                    cap += s.gui.layout.len();
+                }
+            }
+            let mut l: HashMap<Ref, GuiBox> = HashMap::with_capacity(cap);
+            if world {
+                l.extend(self.game.gui.layout.iter().map(|(k, v)| (*k, *v)));
+            }
             l.extend(self.plugin_ui.core.layout.iter().map(|(k, v)| (*k, *v)));
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
                 if s.drawn + 2 >= frame || s.open || s.enabled {
                     l.extend(s.gui.layout.iter().map(|(k, v)| (*k, *v)));
                 }
             }
-            if l != self.plugin_ui.layout_sent {
-                self.plugin_ui.layout_sent = l.clone();
+            let sig = layout_fingerprint(&l);
+            if sig != self.plugin_ui.layout_sent_sig {
+                self.plugin_ui.layout_sent_sig = sig;
                 Some(l)
             } else {
                 None
@@ -2137,11 +2157,53 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
 }
 
 /// Fires queued input in the entered edit VM, in order.
+fn layout_fingerprint(map: &HashMap<Ref, GuiBox>) -> (usize, u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for (r, b) in map {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        r.hash(&mut h);
+        b.pos[0].to_bits().hash(&mut h);
+        b.pos[1].to_bits().hash(&mut h);
+        b.size[0].to_bits().hash(&mut h);
+        b.size[1].to_bits().hash(&mut h);
+        b.rot.to_bits().hash(&mut h);
+        b.text.map(|t| [t[0].to_bits(), t[1].to_bits()]).hash(&mut h);
+        b.text_fits.hash(&mut h);
+        b.canvas.map(|c| [c[0].to_bits(), c[1].to_bits()]).hash(&mut h);
+        b.window.map(|w| [w[0].to_bits(), w[1].to_bits()]).hash(&mut h);
+        b.canvas_fit
+            .map(|f| [f.basis[0].to_bits(), f.basis[1].to_bits(), f.floor[0].to_bits(), f.floor[1].to_bits(), f.scale.to_bits()])
+            .hash(&mut h);
+        let v = h.finish();
+        xor_acc ^= v;
+        sum_acc = sum_acc.wrapping_add(v);
+    }
+    (map.len(), xor_acc, sum_acc)
+}
+
 fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mouse: Option<Ref>, gui_service: Option<Ref>) {
     let lua = &rt.lua;
+    let mut pending = false;
     for ev in queue {
-        match ev {
-            In::Gui(evs) => crate::play::game::fire_gui_events(rt, evs, gui_service),
+        let boundary = match ev {
+            In::Gui(evs) => {
+                let has_boundary = evs.iter().any(|e| match e {
+                    rustudio_engine::gui::GuiEvent::Fire(_, name, args) => match *name {
+                        "MouseMoved" | "MouseEnter" | "MouseLeave" => false,
+                        "InputBegan" | "InputChanged" | "InputEnded" => !matches!(
+                            args.first(),
+                            Some(rustudio_engine::gui::GuiArg::Input { button: 0, .. })
+                        ),
+                        _ => true,
+                    },
+                    rustudio_engine::gui::GuiEvent::GuiStateChanged(_) => false,
+                    _ => true,
+                });
+                crate::play::game::fire_gui_events(rt, evs, gui_service);
+                has_boundary
+            }
             In::Uis {
                 state,
                 uit,
@@ -2150,9 +2212,24 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                 delta,
                 gp,
             } => {
-                let Ok(s_state) = lua.create_string(state) else { return; };
-                let Ok(s_uit) = lua.create_string(uit) else { return; };
-                let Ok(s_key) = lua.create_string(&key) else { return; };
+                let Ok(s_state) = lua.create_string(state) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
+                let Ok(s_uit) = lua.create_string(uit) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
+                let Ok(s_key) = lua.create_string(&key) else {
+                    if pending {
+                        rt.dispatch();
+                    }
+                    return;
+                };
                 rt.spawn_global(
                     "__rs_input_event",
                     vec![
@@ -2167,25 +2244,50 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         Value::Boolean(gp),
                     ],
                 );
+                uit != "MouseMovement"
             }
             In::Mouse(name, key) => {
                 if let Some(m) = active_mouse {
                     let args = match key {
                         Some(k) => {
-                            let Ok(s) = lua.create_string(&k) else { return; };
+                            let Ok(s) = lua.create_string(&k) else {
+                                if pending {
+                                    rt.dispatch();
+                                }
+                                return;
+                            };
                             vec![Value::String(s)]
                         }
                         None => vec![],
                     };
                     rt.fire(m, name, args);
                 }
+                !matches!(name, "Move" | "Idle")
             }
-            In::Close(r) => W::close(rt, r),
-            In::Show(r) => rt.set(r, "Enabled", Value::Boolean(true)),
-            In::Focus(r, on) => rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]),
-            In::Drag(r, name) => W::drag_fire(rt, r, name),
-            In::XDrag(r, name) => W::explorer_drag_fire(rt, r, name),
-            In::DragEnd => W::drag_end(lua),
+            In::Close(r) => {
+                W::close(rt, r);
+                true
+            }
+            In::Show(r) => {
+                rt.set(r, "Enabled", Value::Boolean(true));
+                true
+            }
+            In::Focus(r, on) => {
+                rt.fire(r, if on { "WindowFocused" } else { "WindowFocusReleased" }, vec![]);
+                true
+            }
+            In::Drag(r, name) => {
+                W::drag_fire(rt, r, name);
+                true
+            }
+            In::XDrag(r, name) => {
+                W::explorer_drag_fire(rt, r, name);
+                true
+            }
+            In::DragEnd => {
+                W::drag_end(lua);
+                true
+            }
             In::MouseDragEnter(refs) => {
                 if let Some(m) = active_mouse {
                     let alive: Vec<Ref> = match rt.world_mut() {
@@ -2202,6 +2304,7 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         rt.fire(m, "DragEnter", vec![Value::Table(t)]);
                     }
                 }
+                true
             }
             In::ViewportHover(entered) => {
                 let svc = rt.world_mut().and_then(|w| {
@@ -2215,8 +2318,16 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                         vec![],
                     );
                 }
+                false
             }
+        };
+        pending = true;
+        if boundary {
+            rt.dispatch();
+            pending = false;
         }
+    }
+    if pending {
         rt.dispatch();
     }
 }
@@ -2508,38 +2619,41 @@ impl Editor {
             })
         };
         let cached_refs = self.plugin_ui.core.adorn_refs();
-        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() {
-            doc.dom
-                .descendants()
-                .filter(|i| {
-                    matches!(
-                        i.class.as_str(),
-                        "BoxHandleAdornment"
-                            | "SphereHandleAdornment"
-                            | "CylinderHandleAdornment"
-                            | "ConeHandleAdornment"
-                            | "LineHandleAdornment"
-                            | "ImageHandleAdornment"
-                            | "PyramidHandleAdornment"
-                            | "Handles"
-                            | "ArcHandles"
-                            | "WireframeHandleAdornment"
-                    )
-                })
-                .map(|i| i.referent())
-                .collect()
+        let fallback_refs: Vec<Ref> = if cached_refs.is_empty() && !self.plugin_ui.core.has_synced() {
+            let mut out = Vec::new();
+            for top in [doc.find_child(root, "CoreGui"), doc.workspace()].into_iter().flatten() {
+                out.extend(
+                    doc.dom
+                        .descendants_of(top)
+                        .filter(|i| {
+                            matches!(
+                                i.class.as_str(),
+                                "BoxHandleAdornment"
+                                    | "SphereHandleAdornment"
+                                    | "CylinderHandleAdornment"
+                                    | "ConeHandleAdornment"
+                                    | "LineHandleAdornment"
+                                    | "ImageHandleAdornment"
+                                    | "PyramidHandleAdornment"
+                                    | "Handles"
+                                    | "ArcHandles"
+                                    | "WireframeHandleAdornment"
+                            )
+                        })
+                        .map(|i| i.referent()),
+                );
+            }
+            out
         } else {
             Vec::new()
         };
         let adorn_iter: Box<dyn Iterator<Item = Ref> + '_> = if !cached_refs.is_empty() {
             Box::new(cached_refs.iter().copied())
-        } else {
-            if fallback_refs.is_empty() {
-                return false;
-            }
+        } else if !fallback_refs.is_empty() {
             Box::new(fallback_refs.iter().copied())
+        } else {
+            return false;
         };
-        let _ = root;
         for r in adorn_iter {
             let Some(inst) = doc.dom.get_by_ref(r) else { continue };
                 let cls = inst.class.as_str();

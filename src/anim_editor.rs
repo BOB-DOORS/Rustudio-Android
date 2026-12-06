@@ -61,14 +61,11 @@ struct PublishDialog {
 
 /// Serializes the selected top-level instances (e.g. a `KeyframeSequence` or `Model`)
 /// into Roblox binary `.rbxm` bytes for publishing to Roblox Cloud.
-pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec<u8>, String> {
+pub(crate) fn build_publish_dom(doc: &Document, refs: &[Ref]) -> Result<(rbx_dom_weak::WeakDom, Vec<Ref>), String> {
     let top = doc.top_level(refs);
     if top.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
-    // Clone selected roots into a clean temporary DOM and strip `PackageLink`
-    // descendants so published kits/models upload as standard distributable
-    // Models rather than restricted Packages.
     let mut temp = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     let temp_root = temp.root_ref();
     fn copy_without_package_links(
@@ -100,10 +97,20 @@ pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec
     if out_roots.is_empty() {
         return Err("No valid instances to serialize.".into());
     }
+    Ok((temp, out_roots))
+}
+
+pub(crate) fn serialize_publish_dom(dom: &mut rbx_dom_weak::WeakDom, roots: &[Ref]) -> Result<Vec<u8>, String> {
+    rustudio_core::doc::sanitize_dom_for_serialization(dom, roots);
     let mut bytes = Vec::new();
-    rbx_binary::to_writer(&mut bytes, &temp, &out_roots)
+    rbx_binary::to_writer(&mut bytes, dom, roots)
         .map_err(|e| format!("Serialization failed: {e}"))?;
     Ok(bytes)
+}
+
+pub(crate) fn serialize_publish_rbxm(doc: &Document, refs: &[Ref]) -> Result<Vec<u8>, String> {
+    let (mut temp, out_roots) = build_publish_dom(doc, refs)?;
+    serialize_publish_dom(&mut temp, &out_roots)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4495,8 +4502,8 @@ impl Editor {
             }
             return;
         }
-        let bytes = match serialize_publish_rbxm(&self.game.doc, &refs) {
-            Ok(b) => b,
+        let (mut temp_dom, out_roots) = match build_publish_dom(&self.game.doc, &refs) {
+            Ok(v) => v,
             Err(e) => {
                 if let Some(pub_dlg) = self.ui.anim.publish.as_mut() {
                     pub_dlg.status = PublishStatus::Error(e);
@@ -4504,6 +4511,12 @@ impl Editor {
                 return;
             }
         };
+        let doc_dir = self
+            .game
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
 
         let (tx, rx) = mpsc::channel();
         let safe_name: String = name
@@ -4519,17 +4532,37 @@ impl Editor {
                 rustudio_account::cloud::Endpoints::default(),
                 None,
             );
-            let res = api
-                .upload_asset(
-                    asset_type,
-                    &name,
-                    &desc,
-                    creator_group_id,
-                    &filename,
-                    "model/x-rbxm",
-                    &bytes,
-                )
-                .map_err(|e| e.0);
+            if asset_type == "Model" {
+                let (uploaded_count, warnings) =
+                    crate::cloud_ui::materialize_local_assets_for_publish_with_dir(
+                        &api,
+                        creator_group_id,
+                        &mut temp_dom,
+                        doc_dir.as_deref(),
+                    );
+                for warn in warnings {
+                    log::warn!("{warn}");
+                }
+                if uploaded_count > 0 {
+                    log::info!(
+                        "Uploaded {uploaded_count} local asset(s) to Roblox before publishing Model"
+                    );
+                }
+            }
+            let res = match serialize_publish_dom(&mut temp_dom, &out_roots) {
+                Ok(bytes) => api
+                    .upload_asset(
+                        asset_type,
+                        &name,
+                        &desc,
+                        creator_group_id,
+                        &filename,
+                        "model/x-rbxm",
+                        &bytes,
+                    )
+                    .map_err(|e| e.0),
+                Err(e) => Err(e),
+            };
             let _ = tx.send(res);
             repaint_ctx.request_repaint();
         });

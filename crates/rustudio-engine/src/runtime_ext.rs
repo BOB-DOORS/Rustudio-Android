@@ -41,6 +41,8 @@ pub struct Requests {
     pub sits: Vec<(Ref, Ref)>,
     /// Humanoid:SetStateEnabled: (humanoid, state name, enabled).
     pub state_enabled: Vec<(Ref, String, bool)>,
+    /// Tool:Activate / Deactivate: (tool, activated).
+    pub tool_activate: Vec<(Ref, bool)>,
 }
 
 /// What the play session tells scripts each frame.
@@ -6756,12 +6758,16 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             none()
         }
         "Activate" | "Deactivate" => {
-            let ev = if name == "Activate" {
-                "Activated"
-            } else {
-                "Deactivated"
-            };
-            world(lua)?.fire(this, ev, vec![]);
+            let activate = name == "Activate";
+            let mut w = world(lua)?;
+            if activate
+                && matches!(w.d().prop(this, "Enabled"), Some(Variant::Bool(false)))
+            {
+                return none();
+            }
+            let ev = if activate { "Activated" } else { "Deactivated" };
+            w.fire(this, ev, vec![]);
+            w.requests.tool_activate.push((this, activate));
             none()
         }
         "AddTag" | "RemoveTag" | "HasTag" | "GetTags" => {

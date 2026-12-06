@@ -479,27 +479,37 @@ impl Game {
         if mode != RunMode::Play {
             return;
         }
-        let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
-            let r = cd.dom.root_ref();
-            cd.find_child(r, "RunService")
-        });
-        self.with_side(Side::Client, |rt, _, _| {
-            let Some(rs) = crs else { return };
-            if phase == 0 {
-                // (RenderStepped / PreRender fire at the end of the tick,
-                // just before the frame is drawn: Studio draws what the
-                // world was when RenderStepped ended, so the camera a script
-                // placed there and the character it followed are one frame.
-                // Fired before the world steps, the drawn character was one
-                // frame of motion ahead of its camera: feel/README.md.)
-                rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
-            } else {
-                rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
-                rt.fire(rs, "PreSimulation", vec![d.clone()]);
+        let n_clients = self.play.as_ref().map(|s| s.clients.len()).unwrap_or(0);
+        let saved_loaded = self.play.as_ref().map(|s| s.loaded_client).unwrap_or(0);
+        for idx in 0..n_clients {
+            if let Some(s) = self.play.as_mut() {
+                s.swap_loaded_client(idx);
             }
-            rt.dispatch();
-        });
+            let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|cd| {
+                let r = cd.dom.root_ref();
+                cd.find_child(r, "RunService")
+            });
+            self.with_side(Side::Client, |rt, _, _| {
+                let Some(rs) = crs else { return };
+                if phase == 0 {
+                    // (RenderStepped / PreRender fire at the end of the tick,
+                    // just before the frame is drawn: Studio draws what the
+                    // world was when RenderStepped ended, so the camera a script
+                    // placed there and the character it followed are one frame.
+                    // Fired before the world steps, the drawn character was one
+                    // frame of motion ahead of its camera: feel/README.md.)
+                    rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
+                } else {
+                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                    rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    rt.fire(rs, "PreSimulation", vec![d.clone()]);
+                }
+                rt.dispatch();
+            });
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.swap_loaded_client(saved_loaded);
+        }
     }
 
     /// The owning client's writes to its character that the world steps take:
@@ -515,6 +525,21 @@ impl Game {
     /// u/s 0.55 s after release where Studio takes 0.27).
     pub(super) fn hum_client_writes(&mut self, model: Ref) {
         let s = self.play.as_mut().expect("playing");
+        if s.server_authority {
+            // Server Authority: discard client velocity/angular-velocity writes and
+            // skip applying client-owned movers to server character/assemblies.
+            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+                w.velocity_requests.retain(|(r, _)| {
+                    !s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                });
+            }
+            if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
+                let _ = rustudio_physics::physics::live::take_spin_sets_of(cid, |r| {
+                    s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                });
+            }
+            return;
+        }
         let model_c = s.map.s2c.get(&model).copied();
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
@@ -636,8 +661,8 @@ impl Game {
         });
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
+            s.write_pose_all_clients(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
@@ -684,7 +709,11 @@ impl Game {
         let next = server
             .filter(changed)
             .map(|xf| (xf, Side::Server))
-            .or_else(|| client().filter(changed).map(|xf| (xf, Side::Client)));
+            .or_else(|| {
+                (!s.server_authority)
+                    .then(|| client().filter(changed).map(|xf| (xf, Side::Client)))
+                    .flatten()
+            });
         if let Some((xf, side)) = next {
             if rustudio_physics::physics::hum_debug() {
                 eprintln!("HUMDBG teleport from {:?} to {:?} by the {side:?} (client {:?} server {:?})",
@@ -739,6 +768,7 @@ impl Game {
             let script_root = Self::hum_written_root(&self.doc, s);
             let server_now = rustudio_render::scene::xform_of(&self.doc, root);
             let ch = s.character.as_mut().expect("character");
+            let prev_last_root = ch.last_root;
             if ch.dynamic.deferred_server_root.take().is_some() {
                 // (the latest the server put there)
                 if let Some(xf) = server_now {
@@ -758,15 +788,30 @@ impl Game {
             };
             let server_held = anchored(&self.doc, root);
             let client_root = s.map.s2c.get(&root).copied();
-            let client_held = client_root
-                .is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| anchored(cd, c)));
-            let at = if client_held {
-                client_root
-                    .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, c)))
-                    .or_else(|| rustudio_render::scene::xform_of(&self.doc, root))
-                    .or(ch.last_root)
+            let client_held = !s.server_authority
+                && client_root.is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| anchored(cd, c)));
+            let server_at = server_held
+                .then(|| rustudio_render::scene::xform_of(&self.doc, root))
+                .flatten();
+            let client_at = client_held
+                .then(|| {
+                    client_root.and_then(|c| {
+                        s.other_doc
+                            .as_ref()
+                            .and_then(|cd| rustudio_render::scene::xform_of(cd, c))
+                    })
+                })
+                .flatten();
+            let moved_from_last = |xf: Xform| {
+                prev_last_root
+                    .is_none_or(|was| (xf.pos - was.pos).length_squared() > 1e-6)
+            };
+            let at = if let Some(sf) = server_at.filter(|xf| moved_from_last(*xf)) {
+                Some(sf)
+            } else if client_held {
+                client_at.or(server_at).or(ch.last_root)
             } else if server_held {
-                rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
+                server_at.or(ch.last_root)
             } else {
                 None
             };
@@ -1497,7 +1542,13 @@ impl Game {
         };
         // (The body may have just moved to a server write the client copy hasn't
         // had yet: each side against its own value; the server's write first.)
-        moved(server, server_was).map(|xf| (xf, Side::Server)).or_else(|| moved(client, client_was).map(|xf| (xf, Side::Client)))
+        moved(server, server_was)
+            .map(|xf| (xf, Side::Server))
+            .or_else(|| {
+                (!s.server_authority)
+                    .then(|| moved(client, client_was).map(|xf| (xf, Side::Client)))
+                    .flatten()
+            })
     }
 
     /// Just before the world steps (after Stepped / PreSimulation's writes reached
@@ -1580,8 +1631,10 @@ impl Game {
         ch.dynamic.roots_seen = None;
         if let Some((xf, side)) = ch.dynamic.script_root.take() {
             if side == Side::Client {
-                s.physics.teleport_humanoid(model, &xf);
-                root_xf = xf;
+                if !s.server_authority {
+                    s.physics.teleport_humanoid(model, &xf);
+                    root_xf = xf;
+                }
             } else {
                 ch.dynamic.deferred_server_root = Some(xf);
             }
@@ -1625,8 +1678,8 @@ impl Game {
         });
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
+            s.write_pose_all_clients(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
@@ -1641,9 +1694,17 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 if let (Some(c), Some(cdoc)) = (s.map.s2c.get(&humanoid).copied(), s.other_doc.as_mut()) {
                     if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
-                        inst.properties.insert(ustr("FloorMaterial"), v);
+                        inst.properties.insert(ustr("FloorMaterial"), v.clone());
                     }
                     cdoc.mark_prop(c, ustr("FloorMaterial"));
+                }
+                for client in s.clients.iter_mut().flatten() {
+                    if let (Some(c), Some(cdoc)) = (client.map.s2c.get(&humanoid).copied(), client.doc.as_mut()) {
+                        if let Some(inst) = cdoc.dom.get_by_ref_mut(c) {
+                            inst.properties.insert(ustr("FloorMaterial"), v.clone());
+                        }
+                        cdoc.mark_prop(c, ustr("FloorMaterial"));
+                    }
                 }
             }
         }

@@ -1177,6 +1177,22 @@ impl Game {
         let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
             return;
         };
+        // Wait until replication has moved `ct` into the client's character model so
+        // `Tool.Equipped` handlers checking `tool.Parent == character` see the equipped parent.
+        let in_client_char = self.play.as_ref().is_some_and(|s| {
+            let client_model = s
+                .character
+                .as_ref()
+                .filter(|c| !c.dead)
+                .and_then(|c| s.map.s2c.get(&c.model).copied());
+            match (client_model, s.other_doc.as_ref()) {
+                (Some(cm), Some(cd)) => cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm),
+                _ => true,
+            }
+        });
+        if !in_client_char {
+            return;
+        }
         let Some(s) = self.play.as_mut() else { return };
         let mouse = s
             .client
@@ -1332,6 +1348,21 @@ impl Game {
         for e in reqs.explosions {
             if side == Side::Server {
                 self.explode(e);
+            }
+        }
+        for (tool, activated) in reqs.tool_activate {
+            let ev = if activated { "Activated" } else { "Deactivated" };
+            match side {
+                Side::Client => {
+                    if let Some(st) = self.server_of(tool) {
+                        self.with_side(Side::Server, |rt, _, _| rt.fire(st, ev, vec![]));
+                    }
+                }
+                Side::Server => {
+                    if let Some(ct) = self.client_of(tool) {
+                        self.with_side(Side::Client, |rt, _, _| rt.fire(ct, ev, vec![]));
+                    }
+                }
             }
         }
         for (h, state) in reqs.change_state {
@@ -1629,19 +1660,34 @@ impl Game {
     /// destroyed) isn't held any more.
     pub(super) fn check_equipped_tool(&mut self) {
         let Some(s) = self.play.as_ref() else { return };
-        let Some(e) = s.game.equipped.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
-        let held = model.is_some_and(|m| self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m));
-        if !held {
-            let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
-                return;
-            };
-            if let Some(s) = self.play.as_mut() {
-                s.physics.skip.retain(|r| !e.parts.contains(r));
-                s.physics.refresh(e.parts);
+        if let Some(e) = s.game.equipped.as_ref() {
+            let held = model.is_some_and(|m| self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m));
+            if !held {
+                let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.take()) else {
+                    return;
+                };
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.skip.retain(|r| !e.parts.contains(r));
+                    s.physics.refresh(e.parts);
+                }
+                if self.doc.exists(e.tool) {
+                    self.fire_both(e.tool, "Unequipped");
+                }
             }
-            if self.doc.exists(e.tool) {
-                self.fire_both(e.tool, "Unequipped");
+        }
+        // Detect Tools parented directly into the character (`tool.Parent = character`)
+        // without going through `Humanoid:EquipTool`, so `Equipped`, `Activated`,
+        // `Deactivated`, and `Unequipped` all work identically to Roblox.
+        let already_equipped = self.play.as_ref().is_some_and(|s| s.game.equipped.is_some());
+        if !already_equipped {
+            let direct_tool = model.and_then(|m| {
+                self.doc.dom.get_by_ref(m)?.children().iter().copied().find(|&c| {
+                    self.doc.class_of(c).is_some_and(|cls| doc::is_a(&cls, "BackpackItem"))
+                })
+            });
+            if let Some(t) = direct_tool {
+                self.equip_tool(t);
             }
         }
     }
@@ -1650,13 +1696,42 @@ impl Game {
     /// destroyed) isn't held any more.
     pub(super) fn check_client_tool(&mut self) {
         let Some(s) = self.play.as_ref() else { return };
-        let Some(e) = s.game.client_tool.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).and_then(|c| s.map.s2c.get(&c.model).copied());
-        let held = s.other_doc.as_ref().is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)));
-        if !held {
-            self.unequip_client_tool(false);
-        } else {
-            self.follow_client_tool_welds();
+        if let Some(e) = s.game.client_tool.as_ref() {
+            let held = s.other_doc.as_ref().is_some_and(|cd| model.is_some_and(|m| cd.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)));
+            if !held {
+                self.unequip_client_tool(false);
+            } else {
+                self.follow_client_tool_welds();
+            }
+        }
+        // Detect client-side direct parenting (`tool.Parent = character`):
+        // either promote a replicated tool to `equip_tool(server_ref)` or track
+        // a client-only tool via `equip_client_tool(client_ref)`.
+        let (has_client_tool, current_server_tool, direct_client_tool) = match self.play.as_ref() {
+            Some(s) => {
+                let direct = model.and_then(|m| {
+                    let cd = s.other_doc.as_ref()?;
+                    cd.dom.get_by_ref(m)?.children().iter().copied().find(|&c| {
+                        cd.class_of(c).is_some_and(|cls| doc::is_a(&cls, "BackpackItem"))
+                    })
+                });
+                (
+                    s.game.client_tool.is_some(),
+                    s.game.equipped.as_ref().map(|e| e.tool),
+                    direct,
+                )
+            }
+            None => return,
+        };
+        if let Some(ct) = direct_client_tool {
+            if let Some(st) = self.server_of(ct) {
+                if current_server_tool != Some(st) {
+                    self.equip_tool(st);
+                }
+            } else if !has_client_tool {
+                self.equip_client_tool(ct);
+            }
         }
     }
 

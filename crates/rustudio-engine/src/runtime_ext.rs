@@ -1622,10 +1622,12 @@ impl Filter {
 
     fn passes(&self, d: &Document, r: Ref) -> bool {
         if !self.skip_groups.is_empty() {
-            if let Some(Variant::String(g)) = d.prop(r, "CollisionGroup") {
-                if self.skip_groups.contains(&g) {
-                    return false;
-                }
+            let blocked = match d.prop(r, "CollisionGroup") {
+                Some(Variant::String(g)) if !g.is_empty() => self.skip_groups.contains(&g),
+                _ => self.skip_groups.contains("Default"),
+            };
+            if blocked {
+                return false;
             }
         }
         if self.list.is_empty() {
@@ -1736,11 +1738,12 @@ fn overlap_tolerance(v: &Value) -> f32 {
 /// Closest hit along origin + dir (dir's length is the range): (part, point, normal, distance).
 fn cast(
     lua: &Lua,
+    root: Ref,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
-    cast_swept(lua, origin, dir, filter, Vec3::ZERO, None)
+    cast_swept(lua, root, origin, dir, filter, Vec3::ZERO, None)
 }
 
 /// A ray, or with `grow` > 0 a swept shape: each part's box grown by the
@@ -1752,20 +1755,25 @@ fn cast(
 /// shape, and rays test balls / cylinders / wedges exactly too.
 fn cast_swept(
     lua: &Lua,
+    root: Ref,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
     grow: Vec3,
     probe: Option<(u8, Vec3, glam::Mat3)>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
-    let hit = cast_swept_once(lua, origin, dir, filter, grow, probe)?;
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    let hit = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
+    if !is_workspace {
+        return Ok(hit);
+    }
     match hit {
         Some(h) if !queryable(lua, h.0)? => {
             // The cache held a part that is destroyed or out of the
             // Workspace: rebuilt from the tree, then cast again (a query
             // never returns one, as in Studio).
             stale_query_part(lua, h.0, "cast");
-            let again = cast_swept_once(lua, origin, dir, filter, grow, probe)?;
+            let again = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
             Ok(match again {
                 Some(h) if !queryable(lua, h.0)? => None,
                 other => other,
@@ -1818,6 +1826,7 @@ fn stale_query_part(lua: &Lua, r: Ref, query: &str) {
 
 fn cast_swept_once(
     lua: &Lua,
+    root: Ref,
     origin: Vec3,
     dir: Vec3,
     filter: &Filter,
@@ -1977,84 +1986,102 @@ fn cast_swept_once(
             *best = Some((t, *p, normal, touch));
         }
     };
-    // Along the ray a few grid cells at a time; stop once a hit is nearer
-    // than the next stretch.
-    let parts_scope = rustudio_core::bench::scope("ray_parts");
-    {
-        let _q = rustudio_core::bench::scope("ray_query_sync");
-        query_parts(lua)?;
-    }
-    let step = mech::QUERY_GRID_CELL * 4.0;
-    let mut t0 = 0.0f32;
-    let mut scanned_all = false;
-    let mut refs: Vec<Ref> = Vec::new();
-    let mut big_done = false;
-    let ray_lo = origin.min(origin + dir) - grow;
-    let ray_hi = origin.max(origin + dir) + grow;
-    while t0 < len && !scanned_all {
-        let t1 = (t0 + step).min(len);
-        let (a, b) = (ray.at(t0), ray.at(t1));
-        let w = world(lua)?;
-        let d = w.d();
-        let c = lua.app_data_ref::<QueryCache>();
-        refs.clear();
-        let gridded = c.as_ref().is_some_and(|c| c.grid.in_box_into(a.min(b) - grow, a.max(b) + grow, &mut refs));
-        match (gridded, c.as_ref()) {
-            (true, Some(c)) => {
-                // Parts too big for the grid: once per ray, AABB-culled against the ray box.
-                if !big_done {
-                    big_done = true;
-                    refs.extend(c.grid.big.iter().filter_map(|(r, (plo, phi))| {
-                        let overlap = !(plo.is_finite() && phi.is_finite())
-                            || (plo.x <= ray_hi.x
-                                && phi.x >= ray_lo.x
-                                && plo.y <= ray_hi.y
-                                && phi.y >= ray_lo.y
-                                && plo.z <= ray_hi.z
-                                && phi.z >= ray_lo.z);
-                        overlap.then_some(*r)
-                    }));
-                }
-                for r in &refs {
-                    if let Some(p) = c.index.get(r).and_then(|i| c.parts.get(*i)) {
-                        test(p, d, &mut best);
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    if is_workspace {
+        // Along the ray a few grid cells at a time; stop once a hit is nearer
+        // than the next stretch.
+        let parts_scope = rustudio_core::bench::scope("ray_parts");
+        {
+            let _q = rustudio_core::bench::scope("ray_query_sync");
+            query_parts(lua)?;
+        }
+        let step = mech::QUERY_GRID_CELL * 4.0;
+        let mut t0 = 0.0f32;
+        let mut scanned_all = false;
+        let mut refs: Vec<Ref> = Vec::new();
+        let mut big_done = false;
+        let ray_lo = origin.min(origin + dir) - grow;
+        let ray_hi = origin.max(origin + dir) + grow;
+        while t0 < len && !scanned_all {
+            let t1 = (t0 + step).min(len);
+            let (a, b) = (ray.at(t0), ray.at(t1));
+            let w = world(lua)?;
+            let d = w.d();
+            let c = lua.app_data_ref::<QueryCache>();
+            refs.clear();
+            let gridded = c.as_ref().is_some_and(|c| c.grid.in_box_into(a.min(b) - grow, a.max(b) + grow, &mut refs));
+            match (gridded, c.as_ref()) {
+                (true, Some(c)) => {
+                    // Parts too big for the grid: once per ray, AABB-culled against the ray box.
+                    if !big_done {
+                        big_done = true;
+                        refs.extend(c.grid.big.iter().filter_map(|(r, (plo, phi))| {
+                            let overlap = !(plo.is_finite() && phi.is_finite())
+                                || (plo.x <= ray_hi.x
+                                    && phi.x >= ray_lo.x
+                                    && plo.y <= ray_hi.y
+                                    && phi.y >= ray_lo.y
+                                    && plo.z <= ray_hi.z
+                                    && phi.z >= ray_lo.z);
+                            overlap.then_some(*r)
+                        }));
+                    }
+                    for r in &refs {
+                        if let Some(p) = c.index.get(r).and_then(|i| c.parts.get(*i)) {
+                            test(p, d, &mut best);
+                        }
                     }
                 }
-            }
-            _ => {
-                drop(c);
-                let parts = query_parts_cached(lua)?;
-                for p in parts.iter() {
-                    test(p, d, &mut best);
+                _ => {
+                    drop(c);
+                    let parts = query_parts_cached(lua)?;
+                    for p in parts.iter() {
+                        test(p, d, &mut best);
+                    }
+                    scanned_all = true;
                 }
-                scanned_all = true;
+            }
+            if best.is_some_and(|(bt, ..)| bt <= t1) {
+                break;
+            }
+            t0 = t1;
+        }
+        // Terrain: rays meet its surface, sweeps its surface with the shape.
+        {
+            drop(parts_scope);
+            let _t = rustudio_core::bench::scope("ray_terrain");
+            let terrain = match probe {
+                Some(pr) if swept => terrain_sweep(lua, pr, ray.origin, grow, ray.dir, len, filter.ignore_water)?,
+                _ => terrain_hit(lua, ray.origin, ray.dir, len, filter.ignore_water)?,
+            };
+            let passes = terrain.as_ref().is_some_and(|(r, ..)| {
+                world(lua).is_ok_and(|w| filter.passes(w.d(), *r))
+            });
+            if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+                c.terrain_material = None;
+            }
+            if let (true, Some((r, point, n, t, m))) = (passes, terrain) {
+                if best.as_ref().is_none_or(|(bt, ..)| t < *bt) {
+                    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+                        c.terrain_material = Some(m);
+                    }
+                    return Ok(Some((r, point, n, t)));
+                }
             }
         }
-        if best.is_some_and(|(bt, ..)| bt <= t1) {
-            break;
-        }
-        t0 = t1;
-    }
-    // Terrain: rays meet its surface, sweeps its surface with the shape.
-    {
-        drop(parts_scope);
-        let _t = rustudio_core::bench::scope("ray_terrain");
-        let terrain = match probe {
-            Some(pr) if swept => terrain_sweep(lua, pr, ray.origin, grow, ray.dir, len, filter.ignore_water)?,
-            _ => terrain_hit(lua, ray.origin, ray.dir, len, filter.ignore_water)?,
-        };
-        let passes = terrain.as_ref().is_some_and(|(r, ..)| {
-            world(lua).is_ok_and(|w| filter.passes(w.d(), *r))
-        });
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            c.terrain_material = None;
-        }
-        if let (true, Some((r, point, n, t, m))) = (passes, terrain) {
-            if best.as_ref().is_none_or(|(bt, ..)| t < *bt) {
-                if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-                    c.terrain_material = Some(m);
-                }
-                return Ok(Some((r, point, n, t)));
+    } else {
+        let w = world(lua)?;
+        let d = w.d();
+        for i in d.dom.descendants_of(root) {
+            let r = i.referent();
+            if i.class == "Terrain"
+                || !doc::is_a(&i.class, "BasePart")
+                || query_root(d, r) != Some(root)
+            {
+                continue;
+            }
+            if let Some(p) = world_root_part(d, r, &i.class) {
+                test(&p, d, &mut best);
             }
         }
     }
@@ -2222,6 +2249,7 @@ fn query_parts_cached(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
 /// Parts whose bounds overlap an oriented box (as an AABB) or a sphere.
 fn overlap(
     lua: &Lua,
+    root: Ref,
     lo: Vec3,
     hi: Vec3,
     sphere: Option<(Vec3, f32)>,
@@ -2229,7 +2257,11 @@ fn overlap(
     filter: &Filter,
     max: usize,
 ) -> mlua::Result<Vec<Ref>> {
-    let out = overlap_once(lua, lo, hi, sphere, obb, filter, max)?;
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    let out = overlap_once(lua, root, lo, hi, sphere, obb, filter, max)?;
+    if !is_workspace {
+        return Ok(out);
+    }
     let mut stale = None;
     for r in &out {
         if !queryable(lua, *r)? {
@@ -2239,7 +2271,7 @@ fn overlap(
     }
     let Some(r) = stale else { return Ok(out) };
     stale_query_part(lua, r, "overlap");
-    let out = overlap_once(lua, lo, hi, sphere, obb, filter, max)?;
+    let out = overlap_once(lua, root, lo, hi, sphere, obb, filter, max)?;
     let mut keep = Vec::with_capacity(out.len());
     for r in out {
         if queryable(lua, r)? {
@@ -2296,6 +2328,7 @@ fn obb_intersects(
 
 fn overlap_once(
     lua: &Lua,
+    root: Ref,
     lo: Vec3,
     hi: Vec3,
     sphere: Option<(Vec3, f32)>,
@@ -2303,10 +2336,31 @@ fn overlap_once(
     filter: &Filter,
     max: usize,
 ) -> mlua::Result<Vec<Ref>> {
-    query_parts(lua)?;
-    let parts = match near_parts(lua, lo, hi)? {
-        Some(list) => std::rc::Rc::new(list),
-        None => candidates(lua, filter)?,
+    let is_workspace = world(lua)?.d().workspace() == Some(root);
+    let parts = if is_workspace {
+        query_parts(lua)?;
+        match near_parts(lua, lo, hi)? {
+            Some(list) => std::rc::Rc::new(list),
+            None => candidates(lua, filter)?,
+        }
+    } else {
+        let w = world(lua)?;
+        let d = w.d();
+        let list: Vec<QPart> = d
+            .dom
+            .descendants_of(root)
+            .filter_map(|i| {
+                let r = i.referent();
+                if i.class == "Terrain"
+                    || !doc::is_a(&i.class, "BasePart")
+                    || query_root(d, r) != Some(root)
+                {
+                    return None;
+                }
+                world_root_part(d, r, &i.class)
+            })
+            .collect();
+        std::rc::Rc::new(list)
     };
     let w = world(lua)?;
     let d = w.d();
@@ -2344,6 +2398,27 @@ fn overlap_once(
 }
 
 fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<Vec<Ref>> {
+    let tol = overlap_tolerance(params);
+    let filter = match params {
+        Value::Nil => Filter::none(),
+        _ => params_filter_groups(lua, params),
+    };
+    let max = num(&ud_value(params, "MaxParts"))
+        .filter(|n| *n > 0.0)
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX);
+    parts_in_part_with(lua, root, p, &filter, tol, max, false)
+}
+
+fn parts_in_part_with(
+    lua: &Lua,
+    root: Ref,
+    p: Ref,
+    filter: &Filter,
+    tol: f32,
+    max: usize,
+    require_can_touch: bool,
+) -> mlua::Result<Vec<Ref>> {
     let xf = part_xform(lua, p)?;
     let size = part_size(lua, p)?;
     let (probe_kind, is_workspace) = {
@@ -2358,7 +2433,6 @@ fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<V
             d.workspace() == Some(root),
         )
     };
-    let tol = overlap_tolerance(params);
     let probe_size = size + Vec3::splat(tol * 2.0);
     let (lo, hi) = part_aabb(&QPart {
         r: p,
@@ -2371,16 +2445,8 @@ fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<V
         cvx: 0,
         initial: Vec3::ONE,
     });
-    let filter = match params {
-        Value::Nil => Filter::none(),
-        _ => params_filter_groups(lua, params),
-    };
-    let max = num(&ud_value(params, "MaxParts"))
-        .filter(|n| *n > 0.0)
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
     let near = if is_workspace {
-        let refs = overlap(lua, lo, hi, None, None, &filter, usize::MAX)?;
+        let refs = overlap(lua, root, lo, hi, None, None, filter, usize::MAX)?;
         let cache = lua.app_data_ref::<QueryCache>();
         refs.into_iter()
             .filter_map(|r| {
@@ -2395,7 +2461,11 @@ fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<V
             .descendants_of(root)
             .filter_map(|i| {
                 let r = i.referent();
-                if r == p || !doc::is_a(&i.class, "BasePart") || !filter.passes(d, r) {
+                if r == p
+                    || i.class == "Terrain"
+                    || !doc::is_a(&i.class, "BasePart")
+                    || !filter.passes(d, r)
+                {
                     return None;
                 }
                 let q = world_root_part(d, r, &i.class)?;
@@ -2415,6 +2485,7 @@ fn parts_in_part(lua: &Lua, root: Ref, p: Ref, params: &Value) -> mlua::Result<V
             if q.r == p
                 || query_root(d, q.r) != Some(root)
                 || (filter.respect_collide && !q.collide)
+                || (require_can_touch && matches!(d.prop(q.r, "CanTouch"), Some(Variant::Bool(false))))
             {
                 return false;
             }
@@ -3018,8 +3089,9 @@ fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) ->
 /// still catch it, as Roblox's Mouse does), passing `skip` (the player's own
 /// character and held tool).
 pub fn mouse_part_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32, skip: rustc_hash::FxHashSet<Ref>) -> Option<(Ref, f32)> {
+    let ws = world(lua).ok()?.d().workspace()?;
     let filter = Filter { list: skip, ..Filter::none() };
-    cast(lua, origin, dir.normalize_or_zero() * len, &filter).ok().flatten().map(|(r, _, _, t)| (r, t))
+    cast(lua, ws, origin, dir.normalize_or_zero() * len, &filter).ok().flatten().map(|(r, _, _, t)| (r, t))
 }
 
 pub fn mouse_terrain_hit(lua: &Lua, origin: Vec3, dir: Vec3, len: f32) -> Option<(Ref, f32)> {
@@ -5982,13 +6054,47 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "GetScale" => one(Value::Number(1.0)),
         "GetTouchingParts" => {
-            let root = {
+            let has_touched_conn = crate::runtime::hears(lua, this, "Touched");
+            let setup = {
                 let w = world(lua)?;
                 let d = w.d();
-                query_root(d, this).or_else(|| d.workspace())
+                if let Some(root) = query_root(d, this) {
+                    let has_touch_child = d.dom.get_by_ref(this).is_some_and(|inst| {
+                        inst.children().iter().any(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|ch| {
+                                ch.class == "TouchTransmitter" || ch.name == "TouchInterest"
+                            })
+                        })
+                    });
+                    let has_touch_interest = has_touched_conn || has_touch_child;
+                    let can_collide = !matches!(d.prop(this, "CanCollide"), Some(Variant::Bool(false)));
+                    if !has_touch_interest && !can_collide {
+                        None
+                    } else {
+                        let group = match d.prop(this, "CollisionGroup") {
+                            Some(Variant::String(g)) if !g.is_empty() => g,
+                            _ => "Default".to_string(),
+                        };
+                        let mut skip_groups = HashSet::new();
+                        if let Ok(g) = w.groups.lock() {
+                            skip_groups.extend(g.uncollidable_with(&group));
+                        }
+                        let filter = Filter {
+                            respect_collide: !has_touch_interest,
+                            brute_force_all_slow: true,
+                            skip_groups,
+                            ..Filter::none()
+                        };
+                        Some((root, filter, has_touch_interest))
+                    }
+                } else {
+                    None
+                }
             };
-            let parts = match root {
-                Some(root) => parts_in_part(lua, root, this, &Value::Nil)?,
+            let parts = match setup {
+                Some((root, filter, has_touch_interest)) => {
+                    parts_in_part_with(lua, root, this, &filter, 0.0, usize::MAX, has_touch_interest)?
+                }
                 None => Vec::new(),
             };
             one(Value::Table(list(lua, parts)?))
@@ -6018,7 +6124,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Nil => Filter::none(),
                 p => params_filter_groups(lua, &p),
             };
-            match cast(lua, origin, dir, &filter)? {
+            match cast(lua, this, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -6210,7 +6316,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     mech::SHAPECAST_MAX_DISTANCE as i32
                 )));
             }
-            match cast_swept(lua, origin, dir, &filter, grow, probe)? {
+            match cast_swept(lua, this, origin, dir, &filter, grow, probe)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -6307,7 +6413,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 skip_groups: HashSet::new(),
                 ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
             };
-            match cast(lua, origin, dir, &filter)? {
+            match cast(lua, this, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
                     let terrain = lua
                         .app_data_ref::<QueryCache>()
@@ -6356,7 +6462,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 ignore_water: false,
             };
             let max = num(&arg(args, 3)).map(|n| n as usize).unwrap_or(20);
-            let parts = overlap(lua, lo, hi, None, None, &filter, max)?;
+            let parts = overlap(lua, this, lo, hi, None, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
@@ -6376,7 +6482,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .filter(|n| *n > 0.0)
                 .map(|n| n as usize)
                 .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, Some((cf.0, h)), &filter, max)?;
+            let parts = overlap(lua, this, cf.0.pos - ext, cf.0.pos + ext, None, Some((cf.0, h)), &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
@@ -6394,6 +6500,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .unwrap_or(usize::MAX);
             let parts = overlap(
                 lua,
+                this,
                 c - Vec3::splat(r),
                 c + Vec3::splat(r),
                 Some((c, r)),
@@ -6744,28 +6851,27 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, found)?))
         }
         "GetPlayerByUserId" => {
-            let id = match arg(args, 1) {
-                Value::Integer(i) => i as i64,
-                Value::Number(n) => n as i64,
-                Value::String(s) => s
-                    .to_str()
-                    .ok()
-                    .and_then(|t| {
-                        let t = t.trim();
-                        t.parse::<i64>()
-                            .ok()
-                            .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
-                    })
-                    .unwrap_or(-1),
-                _ => -1,
+            let Some(id) = (match arg(args, 1) {
+                Value::Integer(i) => Some(i as i64),
+                Value::Number(n) if n.is_finite() => Some(n as i64),
+                Value::String(s) => s.to_str().ok().and_then(|t| {
+                    let t = t.trim();
+                    t.parse::<i64>()
+                        .ok()
+                        .or_else(|| t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64))
+                }),
+                _ => None,
+            }) else {
+                return one(Value::Nil);
             };
             let found = {
                 let w = world(lua)?;
                 let d = w.d();
                 d.dom.get_by_ref(this).and_then(|i| {
-                    i.children().iter().copied().find(
-                        |p| matches!(d.prop(*p, "UserId"), Some(Variant::Int64(u)) if u == id),
-                    )
+                    i.children().iter().copied().find(|p| {
+                        d.class_of(*p).is_some_and(|c| c == "Player")
+                            && matches!(d.prop(*p, "UserId"), Some(Variant::Int64(u)) if u == id)
+                    })
                 })
             };
             one(opt_ref_value(lua, found)?)
@@ -8442,6 +8548,129 @@ end
         let w = rt.leave();
         assert!(w.output.iter().any(|(_, t)| t.contains("OK")), "output: {:?}", w.output);
         assert_eq!(w.output.len(), 1, "unexpected output/errors: {:?}", w.output);
+    }
+
+    #[test]
+    fn get_touching_parts_parity() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local ps = game:GetService("PhysicsService")
+            ps:RegisterCollisionGroup("GroupA")
+            ps:RegisterCollisionGroup("GroupB")
+            ps:CollisionGroupSetCollidable("GroupA", "GroupB", false)
+
+            -- Part outside Workspace/WorldModel returns {}
+            local orphan = Instance.new("Part")
+            orphan.Position = Vector3.new(120, 50, 0)
+            local wsTarget = Instance.new("Part", workspace)
+            wsTarget.Position = Vector3.new(120, 50, 0)
+            assert(#orphan:GetTouchingParts() == 0, "unparented part must return {}")
+
+            -- CanCollide = false without Touched listener returns {}
+            local probe = Instance.new("Part", workspace)
+            probe.Position = Vector3.new(120, 50, 0)
+            probe.CanCollide = false
+            assert(#probe:GetTouchingParts() == 0, "non-collidable part without Touched must return {}")
+
+            -- Non-collidable candidate with CanTouch = true vs false
+            local noCollideTouch = Instance.new("Part", workspace)
+            noCollideTouch.Position = Vector3.new(120, 50, 0)
+            noCollideTouch.CanCollide = false
+            noCollideTouch.CanTouch = true
+
+            local noTouch = Instance.new("Part", workspace)
+            noTouch.Position = Vector3.new(120, 50, 0)
+            noTouch.CanCollide = true
+            noTouch.CanTouch = false
+
+            -- With Touched listener, CanCollide = false probe finds CanTouch = true parts and skips CanTouch = false
+            local conn = probe.Touched:Connect(function() end)
+            local hits = probe:GetTouchingParts()
+            local hasWs, hasNc, hasNoTouch = false, false, false
+            for _, h in ipairs(hits) do
+                if h == wsTarget then hasWs = true end
+                if h == noCollideTouch then hasNc = true end
+                if h == noTouch then hasNoTouch = true end
+            end
+            assert(hasWs and hasNc and not hasNoTouch, "Touched listener should include CanTouch=true and exclude CanTouch=false")
+            conn:Disconnect()
+
+            -- CollisionGroup uncollidable parts are excluded
+            local gA = Instance.new("Part", workspace)
+            gA.Position = Vector3.new(220, 50, 0)
+            gA.CollisionGroup = "GroupA"
+            local gB = Instance.new("Part", workspace)
+            gB.Position = Vector3.new(220, 50, 0)
+            gB.CollisionGroup = "GroupB"
+            assert(#gA:GetTouchingParts() == 0, "uncollidable collision groups must not touch")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn world_model_spatial_queries_isolated() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local wm = Instance.new("WorldModel", game:GetService("ReplicatedStorage"))
+            local inWm = Instance.new("Part", wm)
+            inWm.Name = "InWM"
+            inWm.Size = Vector3.new(4, 4, 4)
+            inWm.CFrame = CFrame.new(300, 10, 0)
+
+            local inWs = Instance.new("Part", workspace)
+            inWs.Name = "InWS"
+            inWs.Size = Vector3.new(4, 4, 4)
+            inWs.CFrame = CFrame.new(300, 10, 0)
+
+            -- WorldModel:Raycast hits only its own part, not Workspace parts or Terrain
+            local hit = wm:Raycast(Vector3.new(300, 20, 0), Vector3.new(0, -20, 0))
+            assert(hit ~= nil and hit.Instance == inWm, "WorldModel:Raycast should hit InWM")
+
+            local miss = wm:Raycast(Vector3.new(0, 50, 0), Vector3.new(0, -100, 0))
+            assert(miss == nil, "WorldModel:Raycast must not hit Workspace Baseplate/Terrain")
+
+            local sHit = wm:Spherecast(Vector3.new(300, 20, 0), 0.5, Vector3.new(0, -20, 0))
+            assert(sHit ~= nil and sHit.Instance == inWm, "WorldModel:Spherecast should hit InWM")
+
+            local boxHits = wm:GetPartBoundsInBox(CFrame.new(300, 10, 0), Vector3.new(6, 6, 6))
+            assert(#boxHits == 1 and boxHits[1] == inWm, "WorldModel:GetPartBoundsInBox should only return InWM")
+
+            local radHits = wm:GetPartBoundsInRadius(Vector3.new(300, 10, 0), 3)
+            assert(#radHits == 1 and radHits[1] == inWm, "WorldModel:GetPartBoundsInRadius should only return InWM")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn get_player_by_user_id_nil_and_class_check() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        d.dom.insert(
+            players,
+            InstanceBuilder::new("Player")
+                .with_name("Player1")
+                .with_property("UserId", -1_i64),
+        );
+        d.dom.insert(
+            players,
+            InstanceBuilder::new("Folder")
+                .with_name("FakePlayer")
+                .with_property("UserId", 42_i64),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local Players = game:GetService("Players")
+            assert(Players:GetPlayerByUserId(nil) == nil, "GetPlayerByUserId(nil) must return nil")
+            assert(Players:GetPlayerByUserId("not-a-number") == nil, "invalid string must return nil")
+            assert(Players:GetPlayerByUserId(0 / 0) == nil, "NaN must return nil")
+            assert(Players:GetPlayerByUserId(42) == nil, "non-Player child with UserId must not match")
+            local p1 = Players:GetPlayerByUserId(-1)
+            assert(p1 ~= nil and p1.Name == "Player1", "explicit -1 should still match Player1")
+        "#).exec().unwrap();
     }
 }
 

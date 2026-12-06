@@ -507,6 +507,9 @@ struct Signals {
     /// Destroy disconnects these handlers from future fires. A queued
     /// AncestryChanged can still deliver through the last pre-Destroy sequence.
     destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
+    /// Destroy disconnects Destroying handlers from future fires while letting
+    /// a queued Destroying event deliver through the pre-Destroy sequence.
+    destroyed_destroying: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
     /// Signal names indexed by instance so Destroy and GUI listener cleanup
     /// can look up handlers without walking the other instances' signals.
     conn_names: rustc_hash::FxHashMap<Ref, Vec<String>>,
@@ -551,7 +554,11 @@ impl Signals {
 
     fn remove_connections(&mut self, key: &(Ref, String), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list = if retired {
-            self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
+            if key.1 == "Destroying" {
+                self.destroyed_destroying.get_mut(&key.0).map(|(_, list)| list)
+            } else {
+                self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
+            }
         } else {
             self.conns.get_mut(key)
         };
@@ -1179,7 +1186,7 @@ impl UserData for LConn {
                                 {
                                     let mut s = signals(lua)?;
                                     s.remove_connections(&this.key, false, |c| c.id == this.id);
-                                    if this.key.1 == "AncestryChanged" {
+                                    if matches!(this.key.1.as_str(), "AncestryChanged" | "Destroying") {
                                         s.remove_connections(&this.key, true, |c| c.id == this.id);
                                     }
                                 }
@@ -3900,7 +3907,16 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
         };
         // The value it already has: nothing changes and nothing fires
         // (Roblox fires AttributeChanged only on a change).
-        if old.get(name) == var.as_ref() {
+        let same = match (old.get(name), var.as_ref()) {
+            (Some(Variant::String(a)), Some(Variant::BinaryString(b))) => {
+                a.as_bytes() == AsRef::<[u8]>::as_ref(b)
+            }
+            (Some(Variant::BinaryString(a)), Some(Variant::String(b))) => {
+                AsRef::<[u8]>::as_ref(a) == b.as_bytes()
+            }
+            (a, b) => a == b,
+        };
+        if same {
             return Ok(());
         }
         // Rebuild without the key, then add the new value (nil clears it).
@@ -4499,7 +4515,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
             if s.remove_connections(&key, false, remove) {
                 changed.push(key.0);
             }
-            if include_retired && key.1 == "AncestryChanged" {
+            if include_retired && matches!(key.1.as_str(), "AncestryChanged" | "Destroying") {
                 s.remove_connections(&key, true, remove);
             }
         }
@@ -5186,13 +5202,10 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if !listened.is_empty() {
         let mut s = signals(lua)?;
         let cutoff = s.next_id;
-        let mut retired_ancestry = false;
+        let mut retired = false;
         for &x in &listened {
             let Some(mut names) = s.conn_names.remove(&x) else { continue };
             names.retain(|name| {
-                if name == "Destroying" {
-                    return true;
-                }
                 let key = (x, name.clone());
                 if let Some(v) = s.conns.remove(&key) {
                     if name == "AncestryChanged" && !v.is_empty() {
@@ -5201,20 +5214,31 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                                 s.forget_connection(&key, conn.owner);
                             }
                         }
-                        retired_ancestry = true;
+                        retired = true;
+                    } else if name == "Destroying" && !v.is_empty() {
+                        if let Some((_, old)) = s.destroyed_destroying.insert(x, (cutoff, v)) {
+                            for conn in old {
+                                s.forget_connection(&key, conn.owner);
+                            }
+                        }
+                        retired = true;
                     } else {
                         for conn in v {
                             s.forget_connection(&key, conn.owner);
                         }
                     }
                 }
+                if name == "Destroying" {
+                    return s.waiters.contains_key(&key);
+                }
+                s.waiters.remove(&key);
                 false
             });
             if !names.is_empty() {
                 s.conn_names.insert(x, names);
             }
         }
-        if retired_ancestry {
+        if retired {
             s.next_id += 1;
             world(lua)?.conn_seq = s.next_id;
         }
@@ -5411,7 +5435,15 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
-        Value::String(s) => Some(Variant::String(s.to_str()?.to_string())),
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => Some(Variant::String(text.to_string())),
+                Err(_) => Some(Variant::BinaryString(
+                    rbx_dom_weak::types::BinaryString::from(bytes.to_vec()),
+                )),
+            }
+        }
         _ => {
             if let Some(e) = opt_ud::<LEnumItem>(v) {
                 Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
@@ -5674,7 +5706,42 @@ fn call_method_routed(
         "GetPropertyChangedSignal" => {
             let p = arg_str(&args, 1, "string")?;
             let (class, _, _) = inst_meta(lua, this)?;
-            let canon = prop_desc(&class, &p).map_or(p.as_str(), |(c, _, _)| c);
+            let rt = routes::route(class_u, &p, -1);
+            let known_virtual = matches!(
+                p.as_str(),
+                "AbsoluteSize" | "AbsolutePosition" | "AbsoluteRotation"
+                    if doc::is_a(&class, "GuiBase2d")
+            ) || (p == "GuiState" && doc::is_a(&class, "GuiObject"))
+                || (matches!(p.as_str(), "AbsoluteCanvasSize" | "AbsoluteWindowSize")
+                    && doc::is_a(&class, "ScrollingFrame"))
+                || (p == "AbsoluteContentSize" && doc::is_a(&class, "UIGridStyleLayout"))
+                || (p == "PlaybackState" && doc::is_a(&class, "TweenBase"))
+                || (p == "ViewportSize" && doc::is_a(&class, "Camera"))
+                || (p == "TopbarInset" && doc::is_a(&class, "GuiService"))
+                || (p == "Transform" && (doc::is_a(&class, "Bone") || doc::is_a(&class, "Motor6D")))
+                || (p == "LocaleId" && doc::is_a(&class, "Translator"))
+                || (matches!(p.as_str(), "Team" | "Character") && doc::is_a(&class, "Player"))
+                || (matches!(p.as_str(), "TextBounds" | "TextFits" | "ContentText")
+                    && (doc::is_a(&class, "TextLabel")
+                        || doc::is_a(&class, "TextButton")
+                        || doc::is_a(&class, "TextBox")))
+                || (matches!(p.as_str(), "IsPlaying" | "IsLoaded" | "TimeLength" | "PlaybackLoudness")
+                    && doc::is_a(&class, "Sound"))
+                || (matches!(p.as_str(), "MoveDirection" | "FloorMaterial" | "SeatPart")
+                    && doc::is_a(&class, "Humanoid"));
+            let valid_prop = rt.prop.is_some()
+                || rt.special != routes::Special::None
+                || rt.core_special
+                || known_virtual
+                || rustudio_core::api::get()
+                    .and_then(|a| a.lookup(&class, &p))
+                    .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
+                || stubs::lookup(&class, &p)
+                    .is_some_and(|s| s.kind == rustudio_core::api::Kind::Property);
+            if !valid_prop {
+                return Err(rt_err(format!("{p} is not a valid property name.")));
+            }
+            let canon = rt.prop.map_or(p.as_str(), |pi| pi.canon.as_str());
             one(signal(lua, this, &format!("Changed:{canon}"))?)
         }
         "GetAttributeChangedSignal" => {
@@ -5813,8 +5880,13 @@ fn call_method_routed(
             if world(lua)?.side != Side::Server {
                 return Err(rt_err(format!("{name} can only be called from the server")));
             }
-            if name == "FireClient" && opt_inst(&arg(&args, 1)).is_none() {
-                return Err(rt_err("FireClient: player argument must be a Player"));
+            if name == "FireClient" {
+                let is_player = opt_inst(&arg(&args, 1)).is_some_and(|p| {
+                    world(lua).is_ok_and(|w| w.d().class_of(p).is_some_and(|c| c == "Player"))
+                });
+                if !is_player {
+                    return Err(rt_err("FireClient: player argument must be a Player"));
+                }
             }
             // One client: FireClient(player, …) and FireAllClients(…) both reach it,
             // except FireAllClients before any Player has joined has no recipients
@@ -5957,18 +6029,12 @@ end
 function Signal:Connect(fn) return connect(self, fn, false) end
 function Signal:Once(fn) return connect(self, fn, true) end
 Signal.connect = Signal.Connect
--- The calling script (level 3: past this function and the named C method
--- function, cmeta) must sit under an Actor; checked before anything else.
-local getfenv, rawget_, typeof_ = getfenv, rawget, typeof
-local function under_actor(level)
-    local ok, env = pcall(getfenv, level + 1)
-    local s = ok and type(env) == "table" and env.script
-    if typeof_(s) ~= "Instance" then return false end
-    local ok2, a = pcall(function() return s:FindFirstAncestorWhichIsA("Actor") end)
-    return ok2 and a ~= nil
-end
+-- The calling script must sit under an Actor; checked before anything else.
 function Signal:ConnectParallel(fn)
-    if not under_actor(2) then error("Scripts that connect in parallel must be rooted under an Actor.", 0) end
+    local s = __rs_caller_script()
+    if not (s and typeof(s) == "Instance" and s:FindFirstAncestorWhichIsA("Actor") ~= nil) then
+        error("Scripts that connect in parallel must be rooted under an Actor.", 0)
+    end
     return connect(self, fn, false)
 end
 function Signal:Wait()
@@ -6113,7 +6179,7 @@ local function require_impl(m, script)
     local v = loaded[m]
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
     if v ~= nil then return (if v == NIL_RESULT then nil else v) end
-    local co = running()
+    local co = running() or "__main__"
     if loading[m] then
         -- Another script is still loading it (the module yielded): wait for
         -- that, like Roblox. The same thread asking again is a cycle.
@@ -6221,25 +6287,71 @@ local member = __rs_member_check
 function __rs_lua_methods.WaitForChild(self, name, timeout)
     local c = self:FindFirstChild(name)
     if c then return c end
+    if timeout ~= nil then
+        local t = tonumber(timeout)
+        if t == nil then
+            error("Unable to cast " .. typeof(timeout) .. " to float", 0)
+        end
+        timeout = t
+    end
     -- Studio names the instance as it was at the call (a test place's
     -- CharacterAdded handler: 'Player:WaitForChild("Torso")', unparented).
-    local start, warned, full = time(), false, self:GetFullName()
+    local full = self:GetFullName()
+    local target = tostring(name)
     -- Studio's warning names the script line that waits, not this prelude.
     local lvl, src, line = 2, nil, nil
     repeat
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
-    while true do
-        task.wait()
-        c = self:FindFirstChild(name)
-        if c then return c end
-        if timeout and time() - start >= timeout then return nil end
-        if not timeout and not warned and time() - start >= 5 then
-            warned = true
-            rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
+    local tb = debug.traceback(nil, 2)
+    local co = running()
+    local done = false
+    local child_conn, destroy_conn, timer_th
+    local function cleanup()
+        if child_conn then child_conn:Disconnect(); child_conn = nil end
+        if destroy_conn then destroy_conn:Disconnect(); destroy_conn = nil end
+        if timer_th then
+            local th = timer_th
+            timer_th = nil
+            if th ~= running() then
+                task.cancel(th)
+            end
         end
     end
+    local function finish(res)
+        if done then return end
+        done = true
+        cleanup()
+        if coroutine.status(co) == "suspended" then
+            task.spawn(co, res)
+        end
+    end
+    child_conn = self.ChildAdded:Connect(function(child)
+        if not done and child.Name == target then
+            finish(child)
+        end
+    end)
+    destroy_conn = self.Destroying:Connect(function()
+        if not done then
+            done = true
+            cleanup()
+        end
+    end)
+    if timeout ~= nil then
+        timer_th = task.delay(timeout, function()
+            timer_th = nil
+            finish(nil)
+        end)
+    else
+        timer_th = task.delay(5, function()
+            timer_th = nil
+            if not done then
+                rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. target .. "\")'", tb, line)
+            end
+        end)
+    end
+    return yield()
 end
 -- Invoke before the callback exists yields until it is set: a
 -- BindableFunction's Invoke "yields until the corresponding callback is
@@ -6252,6 +6364,9 @@ end
 local function __rs_wait_callback(self, key)
     local cb = __rs_get_callback(self, key)
     while not cb do
+        if __rs_is_destroyed(self) then
+            return nil
+        end
         task.wait()
         cb = __rs_get_callback(self, key)
     end
@@ -6260,11 +6375,13 @@ end
 function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
     local cb = __rs_wait_callback(self, "OnInvoke")
-    return cb(...)
+    if not cb then return nil end
+    return __rs_bindable_copy(cb(__rs_bindable_copy(...)))
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
     local cb = __rs_wait_callback(self, "OnServerInvoke")
+    if not cb then return nil end
     return cb(game:GetService("Players").LocalPlayer, ...)
 end
 function __rs_lua_methods.InvokeClient(self, player, ...)
@@ -7255,6 +7372,22 @@ impl Runtime {
                     .unwrap_or(Value::Nil))
             })?,
         )?;
+        g.set(
+            "__rs_is_destroyed",
+            lua.create_function(|lua, inst: LInst| Ok(world(lua)?.destroyed.contains(&inst.0)))?,
+        )?;
+        g.set(
+            "__rs_bindable_copy",
+            lua.create_function(|lua, args: MultiValue| {
+                let mut out = MultiValue::with_capacity(args.len());
+                let mut seen = HashSet::new();
+                for v in args {
+                    seen.clear();
+                    out.push_back(deep_copy_bindable(lua, &v, &mut seen, 0)?);
+                }
+                Ok(out)
+            })?,
+        )?;
         // Invokes a stored callback with the thread identity that assigned it,
         // returning (true, true, result) on success, (true, false, err) on error,
         // or (false) if no callback is assigned.
@@ -8030,6 +8163,12 @@ impl Runtime {
                             s.forget_connection(&key, conn.owner);
                         }
                     }
+                    for (r, (_, list)) in std::mem::take(&mut s.destroyed_destroying) {
+                        let key = (r, "Destroying".to_string());
+                        for conn in list {
+                            s.forget_connection(&key, conn.owner);
+                        }
+                    }
                 }
                 return;
             }
@@ -8644,6 +8783,11 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
 /// Converts a Lua value for the other VM. Functions, coroutines and other
 /// non-transferable values become nil, as with Roblox remotes.
 pub fn export(v: &Value, depth: usize) -> Xfer {
+    let mut seen = HashSet::new();
+    export_inner(v, depth, &mut seen)
+}
+
+fn export_inner(v: &Value, depth: usize, seen: &mut HashSet<usize>) -> Xfer {
     match v {
         Value::Nil => Xfer::Nil,
         Value::Boolean(b) => Xfer::Bool(*b),
@@ -8653,10 +8797,15 @@ pub fn export(v: &Value, depth: usize) -> Xfer {
         Value::Buffer(b) => Xfer::Buffer(b.to_vec()),
         Value::Vector(_) => Xfer::V3(crate::ltypes::v3_opt(v).map(|x| x.0).unwrap_or_default()),
         Value::Table(t) if depth < 32 => {
+            let ptr = t.to_pointer() as usize;
+            if !seen.insert(ptr) {
+                return Xfer::Nil;
+            }
             let mut out = Vec::new();
             for (k, v) in t.pairs::<Value, Value>().flatten() {
-                out.push((export(&k, depth + 1), export(&v, depth + 1)));
+                out.push((export_inner(&k, depth + 1, seen), export_inner(&v, depth + 1, seen)));
             }
+            seen.remove(&ptr);
             Xfer::Table(out)
         }
         Value::UserData(_) => {
@@ -12345,5 +12494,495 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod luau_scripting_parity_tests {
+    use super::*;
+
+    fn run_play_script(source: &str, steps: &[f64]) -> Vec<(Level, String)> {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script")
+                .with_name("ParityTest")
+                .with_property("Source", source.to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for &dt in steps {
+            rt.step(dt);
+        }
+        rt.leave().output
+    }
+
+    fn assert_ok(out: &[(Level, String)]) {
+        assert!(
+            out.iter().all(|(l, _)| *l != Level::Error),
+            "unexpected error output: {out:?}"
+        );
+        assert!(
+            out.iter().any(|(l, m)| *l == Level::Info && m.starts_with("OK")),
+            "expected OK print in output: {out:?}"
+        );
+    }
+
+    #[test]
+    fn destroy_retires_destroying_and_clears_waiters() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("Target"));
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script")
+                .with_name("T")
+                .with_property(
+                    "Source",
+                    r#"
+                    local p = workspace.Target
+                    local destroyingFired = 0
+                    local dConn = p.Destroying:Connect(function()
+                        destroyingFired += 1
+                    end)
+                    local cConn = p.Changed:Connect(function() end)
+                    task.spawn(function()
+                        p.Changed:Wait()
+                    end)
+                    p:Destroy()
+                    assert(dConn.Connected == false, "Destroying conn must flip Connected=false immediately")
+                    assert(cConn.Connected == false, "Changed conn must flip Connected=false immediately")
+                    task.defer(function()
+                        assert(destroyingFired == 1, "Destroying handler should still deliver once, got " .. tostring(destroyingFired))
+                        print("OK")
+                    end)
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(0.016);
+        let (waiters_left, retired_destroying) = {
+            let sig = signals(&rt.lua).unwrap();
+            (
+                sig.waiters.contains_key(&(part, "Changed".to_string())),
+                sig.destroyed_destroying.len(),
+            )
+        };
+        let out = rt.leave().output;
+        assert_ok(&out);
+        assert!(!waiters_left, "Changed waiter for destroyed part should be removed");
+        assert_eq!(retired_destroying, 0, "destroyed_destroying should clear after dispatch");
+    }
+
+    #[test]
+    fn wait_for_child_event_driven_timeout_and_edit_mode() {
+        let out = run_play_script(
+            r#"
+            local folder = Instance.new("Folder")
+            folder.Parent = workspace
+
+            -- Non-numeric timeout errors cleanly
+            local ok = pcall(function()
+                folder:WaitForChild("Missing", "not-a-number")
+            end)
+            assert(not ok, "non-numeric timeout must error")
+
+            -- Transient child added and immediately removed still wakes WaitForChild
+            local gotTransient = nil
+            task.spawn(function()
+                gotTransient = folder:WaitForChild("Transient", 1)
+            end)
+            local child = Instance.new("Part")
+            child.Name = "Transient"
+            child.Parent = folder
+            child.Parent = nil
+            assert(gotTransient == child, "WaitForChild missed transient child")
+
+            -- Numeric string timeout coerces and returns nil on timeout
+            local timedOut = "unset"
+            task.spawn(function()
+                timedOut = folder:WaitForChild("Never", "0.05")
+            end)
+            task.wait(0.1)
+            assert(timedOut == nil, "WaitForChild timeout should return nil")
+            print("OK")
+            "#,
+            &[0.05, 0.05, 0.05],
+        );
+        assert_ok(&out);
+
+        // Verify timeout also works in Edit mode where time() == 0
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script")
+                .with_name("EditWait")
+                .with_property(
+                    "Source",
+                    r#"
+                    assert(time() == 0)
+                    local f = Instance.new("Folder")
+                    local res = "unset"
+                    task.spawn(function()
+                        res = f:WaitForChild("MissingInEdit", 0.05)
+                    end)
+                    task.wait(0.1)
+                    assert(res == nil, "Edit mode WaitForChild timeout failed")
+                    print("OK")
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(0.05);
+        rt.step(0.05);
+        rt.step(0.05);
+        let out = rt.leave().output;
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn get_property_changed_signal_validates_property() {
+        let out = run_play_script(
+            r#"
+            local p = Instance.new("Part")
+            -- Valid properties (reflected, alias, special, virtual)
+            assert(p:GetPropertyChangedSignal("Position") ~= nil)
+            assert(p:GetPropertyChangedSignal("Name") ~= nil)
+            assert(p:GetPropertyChangedSignal("Parent") ~= nil)
+
+            local frame = Instance.new("Frame")
+            assert(frame:GetPropertyChangedSignal("AbsoluteSize") ~= nil)
+            assert(frame:GetPropertyChangedSignal("AbsolutePosition") ~= nil)
+
+            local att = Instance.new("Attachment")
+            assert(att:GetPropertyChangedSignal("WorldCFrame") ~= nil)
+
+            local iv = Instance.new("IntValue")
+            assert(iv:GetPropertyChangedSignal("Value") ~= nil)
+
+            local lbl = Instance.new("TextLabel")
+            assert(lbl:GetPropertyChangedSignal("Text") ~= nil)
+
+            -- Invalid property names, methods, events, and wrong-class properties must error
+            for _, bad in ipairs({ "NotAProperty", "Destroy", "Touched", "Text" }) do
+                local ok, err = pcall(function()
+                    p:GetPropertyChangedSignal(bad)
+                end)
+                assert(
+                    not ok and string.find(tostring(err), "is not a valid property name.", 1, true),
+                    "expected invalid property error for " .. bad .. ", got: " .. tostring(err)
+                )
+            end
+            print("OK")
+            "#,
+            &[],
+        );
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn set_attribute_binary_string_and_no_spurious_changed() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        let mut attrs = Attributes::new();
+        attrs.insert(
+            "Greeting".to_string(),
+            Variant::BinaryString(rbx_dom_weak::types::BinaryString::from(b"hello".to_vec())),
+        );
+        d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("AttrPart")
+                .with_property("Attributes", Variant::Attributes(attrs)),
+        );
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script")
+                .with_name("AttrTest")
+                .with_property(
+                    "Source",
+                    r#"
+                    local p = workspace.AttrPart
+                    local fired = 0
+                    p.AttributeChanged:Connect(function()
+                        fired += 1
+                    end)
+                    -- Identical bytes as BinaryString must not spuriously fire AttributeChanged
+                    p:SetAttribute("Greeting", "hello")
+                    assert(fired == 0, "spurious AttributeChanged fired=" .. tostring(fired))
+
+                    -- Invalid UTF-8 binary string round-trips cleanly
+                    local raw = "\255\0\254\1"
+                    p:SetAttribute("Bin", raw)
+                    assert(p:GetAttribute("Bin") == raw, "binary string attribute mismatch")
+                    assert(fired == 1, "expected 1 AttributeChanged, got " .. tostring(fired))
+
+                    -- Setting same binary string again does not re-fire
+                    p:SetAttribute("Bin", raw)
+                    assert(fired == 1, "duplicate binary string should not re-fire")
+                    print("OK")
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let out = rt.leave().output;
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn connect_parallel_checks_caller_script_under_actor() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        let actor = d.dom.insert(ws, InstanceBuilder::new("Actor").with_name("MyActor"));
+        let s_outside = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Script")
+                .with_name("Outside")
+                .with_property(
+                    "Source",
+                    r#"
+                    local be = Instance.new("BindableEvent")
+                    local ok, err = pcall(function()
+                        be.Event:ConnectParallel(function() end)
+                    end)
+                    assert(
+                        not ok and string.find(tostring(err), "rooted under an Actor", 1, true),
+                        "expected Actor error, got: " .. tostring(err)
+                    )
+                    print("OUTSIDE_OK")
+                    "#
+                    .to_string(),
+                ),
+        );
+        let s_inside = d.dom.insert(
+            actor,
+            InstanceBuilder::new("Script")
+                .with_name("Inside")
+                .with_property(
+                    "Source",
+                    r#"
+                    local be = Instance.new("BindableEvent")
+                    local ran = false
+                    be.Event:ConnectParallel(function()
+                        ran = true
+                    end)
+                    be:Fire()
+                    assert(ran, "ConnectParallel callback did not run")
+                    print("INSIDE_OK")
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s_outside);
+        rt.run_script(s_inside);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(l, m)| *l == Level::Info && m.starts_with("OUTSIDE_OK")), "{out:?}");
+        assert!(out.iter().any(|(l, m)| *l == Level::Info && m.starts_with("INSIDE_OK")), "{out:?}");
+    }
+
+    #[test]
+    fn bindable_function_invoke_deep_copies_and_aborts_on_destroy() {
+        let out = run_play_script(
+            r#"
+            local bf = Instance.new("BindableFunction")
+            local retTable = { nested = { x = 1 } }
+            bf.OnInvoke = function(arg)
+                arg.nested.x = 999
+                return retTable
+            end
+
+            local input = { nested = { x = 1 } }
+            input.self = input -- cyclic table must not overflow
+            local res = bf:Invoke(input)
+            assert(input.nested.x == 1, "Invoke must deep-copy arguments")
+            assert(res ~= retTable, "Invoke must deep-copy return values")
+            res.nested.x = 42
+            assert(retTable.nested.x == 1, "mutating Invoke result must not mutate callee table")
+
+            -- Destroying BindableFunction aborts waiting Invoke
+            local bf2 = Instance.new("BindableFunction")
+            local aborted = false
+            task.spawn(function()
+                local v = bf2:Invoke(123)
+                assert(v == nil)
+                aborted = true
+            end)
+            bf2:Destroy()
+            task.wait(0.05)
+            assert(aborted, "__rs_wait_callback must abort when BindableFunction is destroyed")
+            print("OK")
+            "#,
+            &[0.05, 0.05],
+        );
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn remote_export_cycle_guard_and_fire_client_validation() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        d.dom.insert(players, InstanceBuilder::new("Player").with_name("Alice"));
+        let s = d.dom.insert(
+            root,
+            InstanceBuilder::new("Script")
+                .with_name("RemoteTest")
+                .with_property(
+                    "Source",
+                    r#"
+                    local re = Instance.new("RemoteEvent")
+                    local part = Instance.new("Part")
+                    local ok, err = pcall(function()
+                        re:FireClient(part, "hi")
+                    end)
+                    assert(
+                        not ok and string.find(tostring(err), "must be a Player", 1, true),
+                        "expected Player validation error, got: " .. tostring(err)
+                    )
+                    local alice = game:GetService("Players"):FindFirstChild("Alice")
+                    local cyc = { a = 1 }
+                    cyc.self = cyc
+                    re:FireClient(alice, cyc)
+                    print("OK")
+                    "#
+                    .to_string(),
+                ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+
+        // Direct Rust-side verification of export() cycle guard + DAG preservation
+        let tbl = rt.lua.create_table().unwrap();
+        let shared = rt.lua.create_table().unwrap();
+        shared.set("k", 7).unwrap();
+        tbl.set("a", shared.clone()).unwrap();
+        tbl.set("b", shared).unwrap();
+        tbl.set("self", tbl.clone()).unwrap();
+        let xfer = export(&Value::Table(tbl), 0);
+        match xfer {
+            Xfer::Table(entries) => {
+                let mut found_self_nil = false;
+                let mut found_tables = 0;
+                for (k, v) in entries {
+                    if matches!(&k, Xfer::Str(b) if b == b"self") {
+                        assert!(matches!(v, Xfer::Nil), "cyclic edge must export as Xfer::Nil");
+                        found_self_nil = true;
+                    } else if matches!(&k, Xfer::Str(b) if b == b"a" || b == b"b") {
+                        assert!(matches!(v, Xfer::Table(_)), "shared DAG subtable must export");
+                        found_tables += 1;
+                    }
+                }
+                assert!(found_self_nil);
+                assert_eq!(found_tables, 2);
+            }
+            other => panic!("expected Xfer::Table, got {other:?}"),
+        }
+
+        let out = rt.leave().output;
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn sibling_signal_disconnect_during_delivery() {
+        let out = run_play_script(
+            r#"
+            local be = Instance.new("BindableEvent")
+            local log = {}
+            local c2
+            be.Event:Connect(function()
+                table.insert(log, "first")
+                c2:Disconnect()
+            end)
+            c2 = be.Event:Connect(function()
+                table.insert(log, "second")
+            end)
+            be.Event:Once(function()
+                table.insert(log, "once")
+            end)
+            be:Fire()
+            assert(#log == 2 and log[1] == "first" and log[2] == "once", "unexpected log: " .. table.concat(log, ","))
+            print("OK")
+            "#,
+            &[],
+        );
+        assert_ok(&out);
+    }
+
+    #[test]
+    fn datatype_parity_udim2_color3_rect_overlap_and_signal_index() {
+        let out = run_play_script(
+            r###"
+            -- UDim2.new(scale, offset)
+            local u = UDim2.new(0.5, 10, 0, 0)
+            assert(math.abs(u.X.Scale - 0.5) < 1e-6 and u.X.Offset == 10)
+            assert(u.Y.Scale == 0 and u.Y.Offset == 0)
+            local u2 = UDim2.new(UDim.new(0.25, 4), UDim.new(0.75, 8))
+            assert(math.abs(u2.X.Scale - 0.25) < 1e-6 and u2.X.Offset == 4)
+            assert(math.abs(u2.Y.Scale - 0.75) < 1e-6 and u2.Y.Offset == 8)
+
+            -- Color3.fromHex
+            local c3 = Color3.fromHex("#f0a")
+            assert(math.abs(c3.R - 1) < 1e-5 and math.abs(c3.G - 0) < 1e-5)
+            assert(Color3.fromHex("ff00aa") == Color3.fromHex("#FF00AA"))
+            for _, bad in ipairs({ "##ff0000", "#1234", "#1234567", "#gggggg", "+12345" }) do
+                assert(not pcall(Color3.fromHex, bad), "fromHex should reject: " .. bad)
+            end
+
+            -- Rect.new
+            local r = Rect.new(Vector2.new(1, 2), Vector2.new(3, 4))
+            assert(r.Min == Vector2.new(1, 2) and r.Max == Vector2.new(3, 4))
+            assert(not pcall(Rect.new, 1, 2), "Rect.new(1, 2) must error")
+            assert(not pcall(Rect.new, Vector2.new(1, 2), 3), "Rect.new(Vector2, number) must error")
+
+            -- OverlapParams must not expose IgnoreWater; RaycastParams must
+            local rp = RaycastParams.new()
+            rp.IgnoreWater = true
+            assert(rp.IgnoreWater == true)
+            local op = OverlapParams.new()
+            assert(not pcall(function() return op.IgnoreWater end), "OverlapParams.IgnoreWater read must error")
+            assert(not pcall(function() op.IgnoreWater = true end), "OverlapParams.IgnoreWater write must error")
+
+            -- LSignal.__index must hide internal keys (__inst, __name, handlers)
+            local p = Instance.new("Part")
+            assert(not pcall(function() return p.Changed.__inst end), "__inst must be hidden")
+            assert(not pcall(function() return p.Changed.__name end), "__name must be hidden")
+            local ugs = UserSettings():GetService("UserGameSettings")
+            assert(not pcall(function() return ugs.Changed.handlers end), "handlers must be hidden")
+            local fired = false
+            local conn = p.Changed:Connect(function() fired = true end)
+            p.Name = "Renamed"
+            assert(fired and conn.Connected)
+            conn:Disconnect()
+
+            print("OK")
+            "###,
+            &[],
+        );
+        assert_ok(&out);
     }
 }
